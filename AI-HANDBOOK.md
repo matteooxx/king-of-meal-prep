@@ -73,15 +73,15 @@ through a trusted LAN or authenticated HTTPS reverse proxy.
 
 ## Checks
 
-Host prerequisites: Python 3.12, GNU `make`, and Node.js 22 (the version CI
+Host prerequisites: Python 3.15, GNU `make`, and Node.js 22 (the version CI
 pins). `make check` is Python tests, a `node --check` pass over first-party
 JavaScript, and the isolated API smoke test. Without `make` or `node` the
-suite cannot run; `python:3.12-slim` ships neither.
+suite cannot run; `python:3.15-slim` ships neither.
 
 Local tree:
 
 ```bash
-python3.12 -m venv .venv
+python3.15 -m venv .venv
 source .venv/bin/activate
 python -m pip install -r requirements.txt
 python scripts/init-local-env.py
@@ -158,7 +158,7 @@ tree.
 
 ```bash
 docker run --rm -v "$PWD":/src:ro -w /work --tmpfs /work:rw,exec,size=2g \
-  python:3.12-slim sh -c '
+  python:3.15-slim sh -c '
     set -e
     apt-get update -qq
     apt-get install -y --no-install-recommends make nodejs

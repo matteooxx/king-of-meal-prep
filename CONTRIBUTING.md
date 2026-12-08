@@ -2,10 +2,10 @@
 
 ## Development Setup
 
-Use Python 3.12 and Node.js 22 or newer:
+Use Python 3.15 and Node.js 22 or newer:
 
 ```bash
-python3.12 -m venv .venv
+python3.15 -m venv .venv
 source .venv/bin/activate
 python -m pip install -r requirements.txt
 make check

@@ -468,7 +468,7 @@ count and subject to daily soft caps.
 Install:
 
 ```bash
-python3.12 -m venv .venv
+python3.15 -m venv .venv
 source .venv/bin/activate
 python -m pip install -r requirements.txt
 ```

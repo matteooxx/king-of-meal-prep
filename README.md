@@ -62,7 +62,7 @@ in place, and the private vulnerability reporting process.
 
 ## Stack
 
-- Python 3.12, Flask, Gunicorn, and SQLite
+- Python 3.15, Flask, Gunicorn, and SQLite
 - Server-rendered HTML with plain JavaScript and CSS
 - Docker or Docker Compose for deployment
 - Local USDA/Open Food Facts nutrition index
@@ -124,7 +124,7 @@ On Linux, the container runs as UID/GID `1000:1000`. Ensure `runtime/` and
 ## Local Development
 
 ```bash
-python3.12 -m venv .venv
+python3.15 -m venv .venv
 source .venv/bin/activate
 python -m pip install -r requirements.txt
 python scripts/init-local-env.py

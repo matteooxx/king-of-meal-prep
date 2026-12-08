@@ -20,7 +20,7 @@ the NAS only needs Git to inspect and push the already-reviewed repository.
 
 ## 2. Test the Release
 
-On a development machine with Python 3.12, Node.js, and Docker:
+On a development machine with Python 3.15, Node.js, and Docker:
 
 ```bash
 make check
