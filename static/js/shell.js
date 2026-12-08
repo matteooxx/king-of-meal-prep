@@ -1,4 +1,4 @@
-// Profile drawer + sign-out. Lives at the shell level so every page gets it.
+// Profile drawer. Lives at the shell level so every page gets it.
 (function () {
   const $ = (id) => document.getElementById(id);
   let returnFocus = null;
@@ -63,24 +63,6 @@
     }
   }
 
-  async function signout() {
-    try {
-      await king.fetchJSON("/api/logout", { method: "POST", body: "{}" });
-    } catch {}
-    Object.keys(localStorage).forEach((key) => {
-      if (
-        key.startsWith("king-shopping") ||
-        key.startsWith("king-cook-progress-")
-      ) {
-        localStorage.removeItem(key);
-      }
-    });
-    if ("caches" in window) {
-      caches.keys().then((keys) => keys.forEach((key) => caches.delete(key)));
-    }
-    window.location.href = "/login";
-  }
-
   function applyTheme(choice) {
     localStorage.setItem("king-theme", choice);
     const dark = choice === "system"
@@ -112,8 +94,6 @@
     if (c) c.addEventListener("click", closeDrawer);
     const o = $("drawerOverlay");
     if (o) o.addEventListener("click", closeDrawer);
-    const s = $("signoutBtn");
-    if (s) s.addEventListener("click", signout);
     const theme = localStorage.getItem("king-theme") || "dark";
     applyTheme(theme);
     document.querySelectorAll("[data-theme-choice]").forEach((button) => {

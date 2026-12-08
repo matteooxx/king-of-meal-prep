@@ -5,6 +5,30 @@ versioning from the first public release.
 
 ## Unreleased
 
+### Removed
+
+- **Sign-in is gone.** There is no account, password, login page, password
+  reset, or sign-out any more: every page and API route answers whoever can
+  reach the port. The network boundary is now the only access control, so run
+  the app only on loopback, on a private network of trusted devices, or behind
+  a reverse proxy that authenticates requests. Read `SECURITY.md` before
+  upgrading a deployment that other people can reach.
+- `ADMIN_USER`, `ADMIN_PASS_HASH`, and `SESSION_INACTIVITY_HOURS` are no
+  longer read; they can be deleted from `runtime/app.env`. `SECRET_KEY` is
+  still required. `scripts/init-local-env.py` no longer asks for a password.
+- The `bcrypt` dependency, the password-reset email, and the "Security &
+  Access" settings section (canonical URL, change password, sign out
+  everywhere).
+
+### Changed
+
+- Schema version 8 drops the `reset_tokens` table and the `auth_epoch` and
+  `public_base_url` settings. The migration is automatic and keeps a copy of
+  the database first; an older release cannot open a version 8 database.
+- The CSRF token now comes from `GET /api/csrf-token` instead of `/api/me`.
+  Writes without the token and the `X-Requested-With` header answer `403`,
+  with no exemptions; requests for an untrusted host name still answer `400`.
+
 ## 2.3.2 - 2026-12-08
 
 ### Security

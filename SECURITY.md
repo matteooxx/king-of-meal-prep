@@ -14,13 +14,21 @@ version, reproduction steps, impact, and any suggested mitigation.
 
 ## Deployment Boundary
 
-King of Meal Prep is a single-account private application. It should listen on
-loopback, a private network, or behind an authenticated HTTPS reverse proxy. It
-is not designed as a public multi-tenant service.
+King of Meal Prep is a single-household private application with **no
+sign-in**. Anyone who can open a connection to it can read and change
+everything (recipes, pantry, body profile, exports, backups) and can use the
+stored provider keys, although their values are never returned. The network
+boundary is the only access control.
+
+It must therefore listen only on loopback, on a private network whose every
+device you trust (for example a personal VPN or tailnet), or behind a reverse
+proxy that authenticates each request itself. It is not designed as a public or
+multi-tenant service, and it must never be reachable from the internet
+directly.
 
 Production deployments should:
 
-- set a random `SECRET_KEY` and bcrypt `ADMIN_PASS_HASH`;
+- set a random `SECRET_KEY` (it signs the cookie that holds the CSRF token);
 - set `FORCE_HTTPS=true` behind exactly one trusted proxy;
 - restrict `TRUSTED_HOSTS` to the real hostname plus local health-check names;
 - keep `runtime/app.env`, SQLite files, and backups mode `0600`;
@@ -31,12 +39,12 @@ Production deployments should:
 
 ## Existing Controls
 
-- HttpOnly, Secure-in-HTTPS, SameSite=Strict session cookies
-- inactivity expiry and global session revocation epoch
-- per-session CSRF token plus requested-with validation
-- bcrypt password hashes and hashed, single-use reset tokens
-- login, reset, OCR, generation, and barcode-lookup rate limits
-- exact trusted-host validation and defensive response headers
+- per-session CSRF token plus requested-with validation on every write, held
+  in an HttpOnly, Secure-in-HTTPS, SameSite=Strict cookie, so a web page open
+  in a browser that can reach the app cannot change data through it
+- exact trusted-host validation (which also stops DNS rebinding) and defensive
+  response headers; no CORS header is ever sent
+- OCR, generation, and barcode-lookup rate limits
 - parameterized SQL, foreign keys, explicit state transactions, and ledgers
 - SSRF-resistant recipe fetching with DNS/IP validation, connection pinning,
   redirect revalidation, proxy bypass, response limits, and timeouts
@@ -57,7 +65,7 @@ Never commit or attach:
 
 - `runtime/app.env` or any `.env` file;
 - databases, WAL/SHM files, backups, nutrition datasets, or exports;
-- API keys, SMTP credentials, password hashes, session cookies, or reset links;
+- API keys, SMTP credentials, or session cookies;
 - logs or screenshots containing household, pantry, body-profile, or network
   details.
 

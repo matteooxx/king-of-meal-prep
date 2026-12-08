@@ -1,4 +1,4 @@
-const CACHE = "king-static-v7";
+const CACHE = "king-static-v8";
 const ASSETS = [
   "/static/css/app.css",
   "/static/js/app.js",

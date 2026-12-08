@@ -484,22 +484,13 @@ CREATE TABLE IF NOT EXISTS shopping_checks (
   PRIMARY KEY (week_start, item_key)
 );
 
-CREATE TABLE IF NOT EXISTS reset_tokens (
-  token_hash TEXT PRIMARY KEY,
-  created_at TEXT NOT NULL,
-  expires_at TEXT NOT NULL,
-  used_at TEXT,
-  request_ip TEXT
-);
-CREATE INDEX IF NOT EXISTS idx_reset_tokens_expiry ON reset_tokens(expires_at);
-
 CREATE TABLE IF NOT EXISTS migration_history (
   version INTEGER PRIMARY KEY,
   applied_at TEXT NOT NULL
 );
 """
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 
 
 # Default values for the long tail of editable knobs. Inserted into
@@ -532,13 +523,6 @@ KV_DEFAULTS: dict[str, object] = {
     "training_delta_per_slot": None,
     "weekday_set": ["mon", "tue", "wed", "thu", "fri"],
     "setup_completed_at": None,
-    # Bumped on every logout / password change / password reset so that any
-    # session cookie issued before that point is rejected by check_auth(),
-    # even though Flask cookies are stateless. See auth.py:check_auth.
-    "auth_epoch": 1,
-    # Public base URL for password-reset links. Set this in /settings to your
-    # tailnet HTTPS URL; do NOT trust request.host_url (Host-header injection).
-    "public_base_url": "",
 }
 
 
@@ -1040,6 +1024,15 @@ def _migration_7(c: sqlite3.Connection) -> None:
         )
 
 
+def _migration_8(c: sqlite3.Connection) -> None:
+    """Sign-in was removed: drop what only it used."""
+    c.execute("DROP INDEX IF EXISTS idx_reset_tokens_expiry")
+    c.execute("DROP TABLE IF EXISTS reset_tokens")
+    c.execute(
+        "DELETE FROM settings_kv WHERE key IN ('auth_epoch', 'public_base_url')"
+    )
+
+
 MIGRATIONS = {
     1: _migration_1,
     2: _migration_2,
@@ -1048,6 +1041,7 @@ MIGRATIONS = {
     5: _migration_5,
     6: _migration_6,
     7: _migration_7,
+    8: _migration_8,
 }
 
 

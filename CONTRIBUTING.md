@@ -25,7 +25,7 @@ network access.
 - Validate every API field and reject unknown fields.
 - Preserve nutrition source, match basis, and confidence when changing recipe
   or capture persistence.
-- Keep portable exports free of secrets and transient authentication/provider
+- Keep portable exports free of secrets and transient provider
   data; treat full-backup format changes as a compatibility boundary.
 - Do not send body profile, pantry contents, meal history, or credentials to an
   external model.

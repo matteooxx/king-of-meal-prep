@@ -13,14 +13,16 @@ nutrition estimates should not be used as medical advice.
 
 Read this before installing it anywhere.
 
-The application has one administrator account and one household profile. There
-is no multi-user isolation and no tenant separation. It stores recipes, pantry
-contents, meal history, purchase prices, body measurements, and nutrition
-targets, so treat any deployment as private data.
+The application has **no sign-in** and one household profile. Whoever can reach
+its port can read and change everything; there is no account, no multi-user
+isolation, and no tenant separation. It stores recipes, pantry contents, meal
+history, purchase prices, body measurements, and nutrition targets, so treat
+any deployment as private data and the network boundary as its only lock.
 
-Run it on loopback, on a trusted private network, or behind an authenticated
-HTTPS reverse proxy. Do not expose the reference Compose port directly to the
-internet. Behind a proxy, set `FORCE_HTTPS=true` and restrict `TRUSTED_HOSTS`
+Run it on loopback, on a private network where you trust every device (a
+personal VPN or tailnet), or behind an HTTPS reverse proxy that authenticates
+each request. Never expose the reference Compose port to the internet or to a
+shared network. Behind a proxy, set `FORCE_HTTPS=true` and restrict `TRUSTED_HOSTS`
 to the real hostname plus local health-check names.
 
 [`SECURITY.md`](SECURITY.md) documents the threat model, the controls already
@@ -89,12 +91,12 @@ docker compose run --rm nutrition
 docker compose up -d app
 ```
 
-Open <http://127.0.0.1:5002>. The first login opens the setup wizard, which
+Open <http://127.0.0.1:5002>. The first visit opens the setup wizard, which
 creates the household profile and nutrition targets.
 
 The reference Compose file binds to `127.0.0.1` by default. `KING_BIND_ADDRESS`
-can widen that, but only do so once an authenticated HTTPS boundary is in front
-of the service.
+can widen that, but the app does not ask who is calling: only do so once an
+authenticating HTTPS boundary or a private network is in front of the service.
 
 The default nutrition job downloads USDA data only. Open Food Facts adds broad
 barcode coverage but downloads a very large global export; read the nutrition
@@ -144,7 +146,7 @@ docker build -t king-of-meal-prep:local .
 ```
 
 `make check` runs the unit suite, first-party JavaScript syntax checks, and an
-isolated authenticated API smoke test.
+isolated API smoke test.
 
 ## Security
 

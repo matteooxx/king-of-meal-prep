@@ -265,51 +265,6 @@
         }
       });
     },
-    security: (body) => {
-      const base = data.kv.public_base_url?.value || "";
-      body.innerHTML = `
-        <div class="field">
-          <label for="publicBaseUrl">Canonical HTTPS URL</label>
-          <input id="publicBaseUrl" type="url" value="${king.escapeHTML(base)}" placeholder="https://mealprep.example.com">
-        </div>
-        <button class="btn btn-primary" data-act="base-save" type="button">Save URL</button>
-        <hr class="hr-dotted">
-        <div class="field"><label for="currentPassword">Current password</label><input id="currentPassword" type="password" autocomplete="current-password"></div>
-        <div class="field"><label for="newPassword">New password</label><input id="newPassword" type="password" autocomplete="new-password" minlength="8"></div>
-        <button class="btn btn-primary" data-act="password-save" type="button">Change password</button>
-        <button class="btn" data-act="logout-all" type="button">Sign out everywhere</button>`;
-      body.querySelector('[data-act="base-save"]').addEventListener("click", async () => {
-        try {
-          const value = body.querySelector("#publicBaseUrl").value.trim();
-          const result = await king.fetchJSON("/api/settings/kv/public_base_url", {
-            method: "PATCH", body: JSON.stringify({ value }),
-          });
-          data.kv.public_base_url = { value: result.value, is_default: false };
-          king.toast("Canonical URL saved.", "success");
-        } catch (error) { king.toast(error.message, "error"); }
-      });
-      body.querySelector('[data-act="password-save"]').addEventListener("click", async () => {
-        try {
-          await king.fetchJSON("/api/change-password", {
-            method: "POST",
-            body: JSON.stringify({
-              current: body.querySelector("#currentPassword").value,
-              new: body.querySelector("#newPassword").value,
-            }),
-          });
-          body.querySelector("#currentPassword").value = "";
-          body.querySelector("#newPassword").value = "";
-          king.toast("Password changed.", "success");
-        } catch (error) { king.toast(error.message, "error"); }
-      });
-      body.querySelector('[data-act="logout-all"]').addEventListener("click", async () => {
-        try {
-          await king.fetchJSON("/api/logout-all", { method: "POST", body: "{}" });
-        } finally {
-          window.location.href = "/login";
-        }
-      });
-    },
     secrets: (body) => {
       const env = data.env;
       const row = (k, secret = false) => {

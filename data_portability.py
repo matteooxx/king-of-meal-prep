@@ -59,8 +59,6 @@ PORTABLE_TABLES = (
     "translations",
 )
 PRIVATE_SETTING_KEYS = {
-    "auth_epoch",
-    "public_base_url",
     "setup_completed_at",
 }
 BLOB_COLUMNS = {

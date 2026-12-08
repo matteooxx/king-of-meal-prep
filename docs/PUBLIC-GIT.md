@@ -89,8 +89,7 @@ Check for:
 - public or private IP addresses tied to the deployment;
 - NAS pool, dataset, host, account, or cloud identifiers;
 - screenshots containing recipes, pantry stock, body metrics, or browser data;
-- logs, fixtures, database dumps, backups, portable exports, cookies, and
-  reset links.
+- logs, fixtures, database dumps, backups, portable exports, and cookies.
 
 Generic examples such as `mealprep.example.com` and `/mnt/pool/apps/...` are
 acceptable.
@@ -162,7 +161,7 @@ In the repository settings:
    read-only default.
 
 The committed `.github/workflows/ci.yml` runs correctness tests, an
-authenticated API smoke test, JavaScript syntax checks, `pip-audit`, and a
+API smoke test, JavaScript syntax checks, `pip-audit`, and a
 container build. It does not publish an image or deploy the application.
 
 ## 8. Create the First Release

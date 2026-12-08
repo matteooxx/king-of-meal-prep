@@ -3,22 +3,9 @@
 from __future__ import annotations
 
 import argparse
-import getpass
 import os
-import re
 import secrets
 from pathlib import Path
-
-import bcrypt
-
-
-def _password() -> str:
-    first = getpass.getpass("Admin password: ")
-    if len(first) < 12:
-        raise SystemExit("password must contain at least 12 characters")
-    if first != getpass.getpass("Confirm password: "):
-        raise SystemExit("passwords do not match")
-    return first
 
 
 def main() -> int:
@@ -29,7 +16,6 @@ def main() -> int:
         default=Path("runtime/app.env"),
         help="destination environment file",
     )
-    parser.add_argument("--username", default="admin")
     parser.add_argument(
         "--force",
         action="store_true",
@@ -37,19 +23,11 @@ def main() -> int:
     )
     args = parser.parse_args()
 
-    if not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", args.username):
-        raise SystemExit("username contains unsupported characters")
     if args.output.exists() and not args.force:
         raise SystemExit(f"{args.output} already exists; refusing to overwrite it")
 
-    password_hash = bcrypt.hashpw(
-        _password().encode("utf-8"), bcrypt.gensalt()
-    ).decode("ascii")
     values = {
-        "ADMIN_USER": args.username,
-        "ADMIN_PASS_HASH": password_hash,
         "SECRET_KEY": secrets.token_urlsafe(48),
-        "SESSION_INACTIVITY_HOURS": "24",
         "FORCE_HTTPS": "false",
         "TRUSTED_HOSTS": "localhost,127.0.0.1",
         "GEMINI_API_KEY": "",

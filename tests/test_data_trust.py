@@ -1192,6 +1192,67 @@ class MigrationTests(unittest.TestCase):
             ).fetchone()
         )
 
+    def test_schema_seven_loses_the_sign_in_tables_and_settings(self):
+        db.close_thread_conn()
+        for path in _DATA.glob("data.db*"):
+            path.unlink()
+        legacy = sqlite3.connect(os.environ["DB_PATH"])
+        legacy.executescript(db.SCHEMA)
+        legacy.executescript(
+            """
+            CREATE TABLE reset_tokens (
+              token_hash TEXT PRIMARY KEY, created_at TEXT NOT NULL,
+              expires_at TEXT NOT NULL, used_at TEXT, request_ip TEXT
+            );
+            CREATE INDEX idx_reset_tokens_expiry ON reset_tokens(expires_at);
+            INSERT INTO reset_tokens (token_hash, created_at, expires_at)
+            VALUES ('old-hash', '2026-07-18', '2026-07-19');
+            INSERT INTO settings_kv (key, value_json, updated_at, is_default)
+            VALUES ('auth_epoch', '4', '2026-07-18', 0),
+                   ('public_base_url', '"https://old.example"', '2026-07-18', 0),
+                   ('timezone', '"Europe/Rome"', '2026-07-18', 0);
+            PRAGMA user_version = 7;
+            """
+        )
+        legacy.commit()
+        legacy.close()
+
+        db.init()
+
+        connection = db._conn()
+        self.assertEqual(
+            connection.execute("PRAGMA user_version").fetchone()[0], 8
+        )
+        self.assertIsNone(
+            connection.execute(
+                "SELECT name FROM sqlite_master WHERE name IN "
+                "('reset_tokens', 'idx_reset_tokens_expiry')"
+            ).fetchone()
+        )
+        self.assertEqual(
+            [
+                row[0] for row in connection.execute(
+                    "SELECT key FROM settings_kv WHERE key IN "
+                    "('auth_epoch', 'public_base_url')"
+                )
+            ],
+            [],
+        )
+        # Unrelated settings survive, and the pre-migration copy exists.
+        self.assertEqual(db.kv_get("timezone"), "Europe/Rome")
+        self.assertEqual(
+            len(list((_DATA / "backups").glob("data.db.pre-v7-to-v8.*"))), 1
+        )
+
+    def test_fresh_schema_has_no_sign_in_tables(self):
+        reset_database()
+        self.assertIsNone(
+            db._conn().execute(
+                "SELECT name FROM sqlite_master WHERE name = 'reset_tokens'"
+            ).fetchone()
+        )
+        self.assertIsNone(db.kv_get("auth_epoch"))
+
 
 if __name__ == "__main__":
     unittest.main()

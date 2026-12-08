@@ -5,7 +5,8 @@ upgrading, and recovering King of Meal Prep.
 
 ## 1. Product Boundary
 
-King of Meal Prep is a single-account household application. It combines:
+King of Meal Prep is a single-household application with no sign-in: the
+network it listens on is its access boundary (section 6). It combines:
 
 - profile-based calorie and macro targets;
 - weekly meal planning and training-day adjustments;
@@ -48,7 +49,6 @@ directory and temporary filesystem are writable.
 | Path | Responsibility |
 | --- | --- |
 | `app.py` | Flask pages, API routes, request validation, headers, health |
-| `auth.py` | login, session revocation, password change/reset |
 | `db.py` | schema, migrations, settings, connection and transaction layer |
 | `meal_service.py` | guarded cook/undo and meal-slot transitions |
 | `prepared.py` | prepared batches and reversible movement ledger |
@@ -92,7 +92,9 @@ commit, CI artifact, issue, or screenshot.
 
 ### Application Schema
 
-The SQLite schema version is `7`. Version `7` adds durable per-100 g
+The SQLite schema version is `8`. Version `8` removes what only the former
+sign-in used: the `reset_tokens` table and the `auth_epoch` and
+`public_base_url` settings. Version `7` added durable per-100 g
 nutrition columns (`ean`, `kcal_100g`, `protein_100g`, `carbs_100g`,
 `fat_100g`, `fiber_100g`, `nutrition_source`, `nutrition_confidence`,
 `nutrition_basis`) to `pantry_items`, and traceable pantry-food logging
@@ -137,9 +139,8 @@ Inventory and compensation:
 - `prepared_movements`
 - `shopping_checks`
 
-Security and maintenance:
+Maintenance:
 
-- `reset_tokens`
 - `migration_history`
 
 SQLite uses WAL mode, foreign keys, a five-second busy timeout, and one
@@ -353,12 +354,10 @@ Pages:
 - `/recipes`, `/recipes/<id>`, `/recipes/<id>/cook`
 - `/pantry`, `/shopping`, `/scan`
 - `/settings`, `/setup`
-- `/login`, `/reset-password`
 
 API groups:
 
-- `/api/login`, `/api/logout`, `/api/logout-all`, `/api/me`
-- `/api/change-password`, `/api/forgot-password`, `/api/reset-password`
+- `/api/csrf-token`
 - `/api/settings/*`
 - `/api/recipes/*`
 - `/api/pantry/*`, `/api/pantry/<id>/consume-portion`,
@@ -371,36 +370,42 @@ API groups:
 - `/api/data/backup`, `/api/data/backup/validate`
 - `/api/llm/budget`
 
-`GET /health` is unauthenticated and returns readiness for both SQLite
+`GET /health` returns readiness for both SQLite
 databases plus the schema version. It returns `503` when either database is not
 readable.
 
-Every state-changing authenticated API request requires:
+Every state-changing API request requires:
 
 ```text
 X-Requested-With: XMLHttpRequest
-X-CSRF-Token: <token returned by /api/me>
+X-CSRF-Token: <token returned by /api/csrf-token>
 ```
+
+together with the session cookie that `/api/csrf-token` set. A write without
+them answers `403`.
 
 Unknown fields are rejected. Validation failures use HTTP `422`; stale or
 invalid state transitions use `409`.
 
-## 6. Authentication and Secrets
+## 6. Access Boundary and Secrets
 
-The app has one configured admin username and bcrypt password hash. Flask
-session cookies are HttpOnly and SameSite=Strict. HTTPS deployments also set
-Secure and HSTS.
+The app has no sign-in, no account, and no password. Every page and every API
+route answers whoever can reach the port. Access is decided entirely outside
+the app: a loopback bind, a private network of trusted devices, or a reverse
+proxy that authenticates each request. Sign-in was removed in schema `8`
+because the reference deployment is reachable only over a personal tailnet,
+where it added moving parts without adding a boundary.
 
-Sessions carry a global authentication epoch. Password change, password reset,
-or "log out all" advances the epoch and invalidates older cookies.
+Two request checks remain, and they are what keeps a web page open in the
+owner's browser from acting on the app:
 
-Password reset tokens:
-
-- are generated with a cryptographic random source;
-- are stored only as SHA-256 hashes;
-- expire after 30 minutes;
-- are single use;
-- require an explicitly configured HTTPS `public_base_url`.
+- writes need `X-Requested-With` plus the per-session CSRF token. The token
+  lives in a Flask session cookie that is HttpOnly and SameSite=Strict (and
+  Secure with HSTS under HTTPS), signed with `SECRET_KEY`. The cookie
+  identifies a browser session, not a person. No CORS header is sent, so
+  another origin can neither read the token nor send the custom headers;
+- requests for a host name outside `TRUSTED_HOSTS` are refused with `400`,
+  which also stops DNS rebinding. Keep that list exact.
 
 Secrets live in `runtime/app.env`. The Settings UI never returns secret values;
 it returns only whether a secret is set and its length. Updates are locked,
@@ -501,7 +506,7 @@ The check target includes:
 - portable-export privacy, CSV formula protection, encrypted-backup
   round-trip, wrong-passphrase, tamper, cleanup, and staged-restore tests;
 - first-party JavaScript syntax checks;
-- an isolated login, CSRF, health, page, settings, capture, export, encrypted
+- an isolated CSRF, trusted-host, health, page, settings, capture, export, encrypted
   backup, validation, and prepared API smoke test.
 
 Browser release verification should cover desktop and phone viewports for
@@ -540,7 +545,7 @@ docker compose down
 ```
 
 Do not bind the reference Compose port to a public interface without a
-separate hardened HTTPS/authentication boundary.
+separate hardened HTTPS/authentication boundary: the app has none of its own.
 
 ## 10. Production Deployment
 
@@ -568,7 +573,7 @@ operator must know the platform's snapshot and rollback mechanisms.
 6. Build the image as a detached, resource-limited background job.
 7. Update the app definition without changing runtime/dataset mounts.
 8. Start the app and wait for healthy state.
-9. Verify `/health`, schema version, login, plan read, pantry read, and one
+9. Verify `/health`, schema version, a page load, plan read, pantry read, and one
    non-destructive settings read.
 10. Review logs for migration, permission, proxy, or database errors.
 
@@ -611,7 +616,7 @@ Settings > Data & Backup provides:
 - a structured JSON export;
 - a ZIP containing one CSV per portable table and a JSON manifest.
 
-These exports omit `app.env`, reset tokens, barcode-provider cache, LLM call
+These exports omit `app.env`, barcode-provider cache, LLM call
 logs, temporary planner proposals, and stored image bodies. A row records only
 whether an image exists. CSV cells beginning with spreadsheet formula
 characters are prefixed defensively.
@@ -685,7 +690,7 @@ The command deliberately never replaces live files or starts/stops the app.
    staged files using an atomic, mode-preserving host operation.
 7. Remove stale `data.db-wal` and `data.db-shm` only while the app is stopped
    and only after the original runtime was preserved.
-8. Start the matching application revision and verify `/health`, login,
+8. Start the matching application revision and verify `/health`, a page load,
    database `quick_check`, foreign keys, pantry, recipes, and one
    non-destructive settings read.
 
@@ -710,10 +715,13 @@ copy reduces recovery time.
 - `nutrition=false`: verify `datasets/nutrition.db`, read-only mount, schema,
   and completed bootstrap.
 
-### Login fails after deployment
+### Every save answers 403 after deployment
 
-Verify `ADMIN_USER`, bcrypt hash formatting, `SECRET_KEY`, trusted host, proxy
-headers, and cookie scheme. Do not print secret values.
+Writes need the CSRF cookie and token. Verify `SECRET_KEY` is set and stable
+across restarts, the browser reaches the app under a host name in
+`TRUSTED_HOSTS` (a wrong one answers `400`), proxy headers, and that
+`FORCE_HTTPS` matches the scheme the browser really uses: a Secure cookie is
+never sent over plain HTTP. Do not print secret values.
 
 ### Settings save but disappear after restart
 
@@ -734,8 +742,7 @@ it; do not force the stale payload.
 ### Shopping checks are pending
 
 The browser retains a local queue while offline. Restore connectivity, reload
-Shopping, and confirm queued requests receive successful authenticated
-responses.
+Shopping, and confirm queued requests receive successful responses.
 
 ### Barcode is not recognized
 
@@ -798,4 +805,5 @@ unsafe Git history remain.
   stopped final-restore step
 - Offline support is intentionally limited to the shopping workflow and cached
   static shell
-- Email reset and Gemini features require external providers
+- Gemini features require an external provider; SMTP settings are stored but
+  nothing sends email yet

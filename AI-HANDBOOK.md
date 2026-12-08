@@ -29,7 +29,8 @@ docker compose up --build -d app
 
 The default bind is `127.0.0.1:5002`. On a NAS, persist `runtime/` and
 `datasets/`, keep `runtime/app.env` at mode `0600`, and expose the service only
-through a trusted LAN or authenticated HTTPS reverse proxy.
+through a private network of trusted devices or an authenticating HTTPS reverse
+proxy: the app itself has no sign-in.
 
 ### Amazon Replacement Map
 
@@ -122,19 +123,18 @@ docker run -d --name king-audit -p 127.0.0.1:5002:5002 \
 
 docker logs king-audit
 curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:5002/
-curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:5002/login
 curl -s http://127.0.0.1:5002/health
 docker rm -f king-audit
 ```
 
-`init-local-env.py` prompts for an admin password of at least 12 characters.
-With only `-i` the prompt falls back to stdin and warns that the input may be
-echoed; add `-t` when typing it by hand.
+`init-local-env.py` asks nothing: it writes a fresh `SECRET_KEY` and the
+default settings.
 
 Expected: `Listening at: http://0.0.0.0:5002` and
-`db init complete: /data/runtime/data.db (schema v7)` in the log; `/` returns
-`302` to the login page; `/login` returns `200`; `/health` returns `503` with
-`{"checks":{"database":true,"nutrition":false},"schema_version":7,"status":"degraded"}`.
+`db init complete: /data/runtime/data.db (schema v8)` in the log; `/` returns
+`302` to `/setup` on a fresh runtime (to `/today` once setup is done); `/health`
+returns `503` with
+`{"checks":{"database":true,"nutrition":false},"schema_version":8,"status":"degraded"}`.
 
 `degraded` with `database=true` is the correct state for a fresh runtime, not a
 build defect: `nutrition=false` only means `nutrition.bootstrap` has not built
@@ -198,7 +198,7 @@ the rest, so batching would skip almost every file.
 ## Data And Publication Rules
 
 Never commit `runtime/`, `datasets/`, databases, backups, photos, API keys,
-SMTP credentials, password hashes, exports, logs, or screenshots containing
+SMTP credentials, exports, logs, or screenshots containing
 household information. Review every migration and generated fixture.
 
 Publish only the sanitized `main` branch. Run tests, `git diff --check`,

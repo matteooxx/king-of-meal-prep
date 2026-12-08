@@ -1,12 +1,14 @@
 """King of Meal Prep Flask application and HTTP API."""
 from __future__ import annotations
 
+import hmac
 import json
 import logging
 import os
 from io import BytesIO
 from pathlib import Path
 import re
+import secrets
 import sqlite3
 import subprocess
 import sys
@@ -16,7 +18,7 @@ from datetime import datetime, timezone
 
 from flask import (
     Flask, jsonify, redirect, render_template, request, send_file,
-    send_from_directory, session,
+    session,
 )
 from werkzeug.exceptions import RequestEntityTooLarge
 from werkzeug.middleware.proxy_fix import ProxyFix
@@ -32,7 +34,6 @@ import recognition
 import settings as app_settings
 from barcodes import service as barcode_service
 from barcodes.gtin import BarcodeError, parse as parse_barcode
-from auth import auth_bp, check_auth, require_auth
 from extensions import limiter
 from planner import targets as targets_mod
 from planner import solver as planner_solver
@@ -101,6 +102,7 @@ app = Flask(__name__, static_folder="static", template_folder="templates")
 
 BACKUP_UPLOAD_MAX_BYTES = 512 * 1024 * 1024
 
+# The session cookie carries nothing but the CSRF token; SECRET_KEY signs it.
 if not config.SECRET_KEY:
     raise RuntimeError("SECRET_KEY must be set in app.env")
 if config.FORCE_HTTPS:
@@ -130,7 +132,6 @@ app.config.update(
     PREFERRED_URL_SCHEME="https" if config.FORCE_HTTPS else "http",
 )
 limiter.init_app(app)
-app.register_blueprint(auth_bp)
 
 # DB init runs once per process. Idempotent.
 db.init()
@@ -167,16 +168,20 @@ def _request_too_large(_exc):
 
 # --- CSRF + setup-gate middleware ------------------------------------------
 
+# The app has no sign-in: whoever can reach it over the network is the owner.
+# What still separates the owner's browser from a hostile web page open in
+# that same browser is this section plus TRUSTED_HOSTS: writes need a custom
+# header and a per-session token that a cross-origin page can neither read
+# nor send, and a request for a host name outside TRUSTED_HOSTS is refused
+# (DNS rebinding).
+
 # Pages that don't require setup to be done:
 _SETUP_EXEMPT_PATHS = (
-    "/login", "/reset-password", "/setup",
-    "/api/login", "/api/logout", "/api/logout-all", "/api/me",
-    "/api/forgot-password", "/api/reset-password",
-    "/health", "/favicon.svg",
+    "/setup", "/api/csrf-token", "/health", "/favicon.svg",
 )
 # API endpoints that the setup wizard itself needs to call. These are exempt
-# from the setup-gate so a logged-in user can fill in their profile / prefs /
-# secrets / kv knobs even though setup_completed_at is still null. Anything
+# from the setup-gate so the profile / prefs / secrets / kv knobs can be
+# filled in even though setup_completed_at is still null. Anything
 # NOT in this set returns 409 setup_required while the wizard is unfinished.
 _SETUP_API_ALLOWED = (
     "/api/settings",
@@ -203,8 +208,8 @@ def _security_headers(resp):
     """Set defensive headers on every response.
 
     - CSP locks scripts to self (drops the unpkg.com surface from earlier).
-      'unsafe-inline' is needed for the small <script> blocks in login.html
-      and reset.html; could be removed by extracting those.
+      'unsafe-inline' is needed for the small <script> block in
+      _shell.html; could be removed by extracting it.
     - Tighten cookie scope to same-site Strict — cross-site links won't
       carry the king cookie even if the user clicks them.
     - Ban framing entirely.
@@ -268,57 +273,47 @@ def _route_size_limit():
 
 @app.before_request
 def _csrf_check():
-    """Every non-GET /api/* call must carry our per-session CSRF token in
-    X-CSRF-Token, matching session.csrf_token. Belt: also requires
-    X-Requested-With as a second-layer CORS hint.
+    """Every non-GET /api/* call must carry the per-session CSRF token in
+    X-CSRF-Token, matching session.csrf_token, plus X-Requested-With.
 
-    Login + forgot/reset are exempted (the user has no session yet for those).
+    There is no exemption: a browser gets its token from /api/csrf-token
+    (a GET), so a write without a session token is refused.
     """
     if request.method in {"GET", "HEAD", "OPTIONS"}:
         return None
     if not request.path.startswith("/api/"):
         return None
-    if request.path in {"/api/login", "/api/forgot-password", "/api/reset-password"}:
-        return None
-    # Belt: keep the X-Requested-With check
     if request.headers.get("X-Requested-With") != "XMLHttpRequest":
         return jsonify({"error": "CSRF: missing X-Requested-With"}), 403
-    # Real CSRF: per-session random token issued at login (or on first /api/me
-    # call for already-authenticated tabs from before this deploy).
     sent = request.headers.get("X-CSRF-Token") or ""
     expected = session.get("csrf_token") or ""
     if not expected:
-        # No stored token. If the caller is not authenticated, let the
-        # route's @require_auth produce the 401. If it IS authenticated
-        # (a session minted before the CSRF deploy) the check must not be
-        # skipped: fail closed and make the client call /api/me, which
-        # issues a token.
-        if not session.get("authenticated"):
-            return None
         return jsonify({"error": "CSRF: no token for this session"}), 403
     # Constant-time compare to avoid timing oracles
-    import hmac
     if not hmac.compare_digest(sent, expected):
         return jsonify({"error": "CSRF: token mismatch"}), 403
     return None
 
 
+@app.route("/api/csrf-token")
+def csrf_token():
+    """Issue (or echo) this browser session's CSRF token. No CORS header is
+    ever sent, so another site can neither read the response nor attach the
+    SameSite=Strict cookie the token belongs to."""
+    if not session.get("csrf_token"):
+        session["csrf_token"] = secrets.token_urlsafe(32)
+        session.permanent = True
+    return jsonify({"csrf_token": session["csrf_token"]})
+
+
 @app.before_request
 def _setup_gate():
-    """Redirect authenticated users to /setup until they've finished the wizard.
-
-    Logic:
-      - public/auth pages: pass through (login flow needs to work)
-      - logged out: pass through; auth check happens at the route level
-      - logged in + setup not done + path not in exempt list → redirect /setup
-      - logged in + setup done + on /setup → redirect /
-    """
+    """Send every page to /setup until the wizard is finished, and away
+    from /setup once it is."""
     if request.path in _SETUP_EXEMPT_PATHS or request.path.startswith("/static/"):
-        if request.path == "/setup" and check_auth() and db.setup_completed():
+        if request.path == "/setup" and db.setup_completed():
             return redirect("/")
         return None
-    if not check_auth():
-        return None  # let the route handle 401
     if not db.setup_completed():
         if request.path.startswith("/api/"):
             # Wizard-needed endpoints pass through; everything else 409.
@@ -336,92 +331,61 @@ def index():
     """Default landing → /today. The week grid moved to /week as part of
     the daily-ritual redesign — `/` should answer the user's #1 question
     ("what am I cooking tonight?") in 1 second, not show a 7×4 grid."""
-    if not check_auth():
-        return redirect("/login")
     return redirect("/today")
 
 
 @app.route("/today")
 def today_page():
-    if not check_auth():
-        return redirect("/login")
     return render_template("today.html")
 
 
 @app.route("/week")
 def week_page():
-    if not check_auth():
-        return redirect("/login")
     return render_template("week.html")
-
-
-@app.route("/login")
-def login_page():
-    if check_auth():
-        return redirect("/")
-    return send_from_directory("templates", "login.html")
 
 
 @app.route("/setup")
 def setup_page():
-    if not check_auth():
-        return redirect("/login")
     return render_template("setup.html")
 
 
 @app.route("/settings")
 def settings_page():
-    if not check_auth():
-        return redirect("/login")
     return render_template("settings.html")
 
 
 @app.route("/recipes")
 def recipes_page():
-    if not check_auth():
-        return redirect("/login")
     return render_template("recipes.html")
 
 
 @app.route("/recipes/<int:rid>")
 def recipe_page(rid: int):
-    if not check_auth():
-        return redirect("/login")
     return render_template("recipe_detail.html", rid=rid)
 
 
 @app.route("/recipes/<int:rid>/cook")
 def guided_cook_page(rid: int):
-    if not check_auth():
-        return redirect("/login")
     return render_template("guided_cook.html", rid=rid)
 
 
 @app.route("/pantry")
 def pantry_page():
-    if not check_auth():
-        return redirect("/login")
     return render_template("pantry.html")
 
 
 @app.route("/log")
 def log_page():
-    if not check_auth():
-        return redirect("/login")
     return render_template("log.html")
 
 
 @app.route("/shopping")
 def shopping_page():
-    if not check_auth():
-        return redirect("/login")
     return render_template("shopping.html")
 
 
 @app.route("/scan")
 def scan_page():
-    if not check_auth():
-        return redirect("/login")
     return render_template("scan.html")
 
 
@@ -464,7 +428,6 @@ def favicon():
 # --- API: settings ---------------------------------------------------------
 
 @app.route("/api/settings", methods=["GET"])
-@require_auth
 def get_settings():
     """Full settings view: profile + preferences + KV + secrets-redacted env."""
     return jsonify({
@@ -477,7 +440,6 @@ def get_settings():
 
 
 @app.route("/api/settings/profile", methods=["PATCH"])
-@require_auth
 def patch_profile():
     body = object_body(request)
     allowed = {"weight_kg", "height_cm", "age_years", "sex",
@@ -527,7 +489,6 @@ def patch_profile():
 
 
 @app.route("/api/settings/preferences", methods=["PATCH"])
-@require_auth
 def patch_preferences():
     body = object_body(request)
     allowed = {"equipment", "dislikes", "allergies", "favorites", "supermarkets"}
@@ -567,7 +528,7 @@ _EDITABLE_KV = {
     "translation_mode",
     "timezone", "planner_preserve_manual", "expiry_days_by_category",
     "macro_split_override", "difficulty_labels", "training_delta_per_slot",
-    "weekday_set", "public_base_url",
+    "weekday_set",
 }
 
 
@@ -638,10 +599,6 @@ def _validated_kv_value(key: str, value):
         except ZoneInfoNotFoundError:
             raise ValidationError("unknown IANA timezone", field="value")
         return zone
-    if key == "public_base_url":
-        if value == "":
-            return ""
-        return http_url(value, "value", required=True, https_only=True)
     if key in {"difficulty_labels", "weekday_set"}:
         return string_list(value, "value", max_items=10, item_length=30)
     if key in {
@@ -677,7 +634,6 @@ def _validated_kv_value(key: str, value):
 
 
 @app.route("/api/settings/kv/<key>", methods=["PATCH"])
-@require_auth
 def patch_kv(key: str):
     if key not in _EDITABLE_KV:
         return jsonify({"error": "unknown key"}), 404
@@ -691,7 +647,6 @@ def patch_kv(key: str):
 
 
 @app.route("/api/settings/kv/<key>/reset", methods=["POST"])
-@require_auth
 def reset_kv(key: str):
     if key not in _EDITABLE_KV:
         return jsonify({"error": "unknown key"}), 404
@@ -702,7 +657,6 @@ def reset_kv(key: str):
 
 
 @app.route("/api/settings/secrets", methods=["PATCH"])
-@require_auth
 def patch_secrets():
     """Write to app.env. Values that come back as empty strings on secret keys
     are treated as 'leave alone' — same convention as recsbot-ui."""
@@ -731,7 +685,6 @@ def patch_secrets():
 
 
 @app.route("/api/settings/test/gemini", methods=["POST"])
-@require_auth
 def test_gemini():
     """Probe Gemini's models endpoint with the supplied key (or the persisted
     one if body is empty). One round-trip, no model invoke, no token spend.
@@ -782,7 +735,6 @@ def test_gemini():
 
 
 @app.route("/api/settings/recompute-targets", methods=["POST"])
-@require_auth
 def recompute_targets():
     profile = db.get_user_profile()
     required = ("weight_kg", "height_cm", "age_years", "sex",
@@ -1073,7 +1025,6 @@ def _cap(value: str, kind: str) -> str:
 
 
 @app.route("/api/recipes", methods=["GET"])
-@require_auth
 def list_recipes():
     args = request.args
     items = recipes_dao.list_(
@@ -1091,7 +1042,6 @@ def list_recipes():
 
 
 @app.route("/api/recipes/<int:rid>", methods=["GET"])
-@require_auth
 def get_recipe(rid: int):
     r = recipes_dao.get(rid)
     if not r:
@@ -1103,7 +1053,6 @@ def get_recipe(rid: int):
 
 
 @app.route("/api/nutrition/ingredients/preview", methods=["POST"])
-@require_auth
 def preview_ingredient_nutrition():
     body = object_body(request)
     reject_unknown(body, {"ingredients"})
@@ -1122,7 +1071,6 @@ def preview_ingredient_nutrition():
 
 
 @app.route("/api/nutrition/search", methods=["GET"])
-@require_auth
 def search_nutrition():
     query = text(
         request.args.get("q"), "q", required=True,
@@ -1229,7 +1177,6 @@ def _recipe_payload_to_create_args(body: dict) -> dict:
 
 
 @app.route("/api/recipes", methods=["POST"])
-@require_auth
 def create_recipe():
     body = object_body(request)
     args = _recipe_payload_to_create_args(body)
@@ -1239,7 +1186,6 @@ def create_recipe():
 
 
 @app.route("/api/recipes/<int:rid>", methods=["PATCH"])
-@require_auth
 def update_recipe(rid: int):
     body = object_body(request)
     if not recipes_dao.get(rid):
@@ -1323,7 +1269,6 @@ def update_recipe(rid: int):
 
 
 @app.route("/api/recipes/<int:rid>", methods=["DELETE"])
-@require_auth
 def delete_recipe(rid: int):
     ok = recipes_dao.delete(rid)
     if not ok:
@@ -1336,7 +1281,6 @@ def delete_recipe(rid: int):
 
 
 @app.route("/api/recipes/<int:rid>/favorite", methods=["POST"])
-@require_auth
 def favorite_recipe(rid: int):
     if not recipes_dao.get(rid):
         return jsonify({"error": "not found"}), 404
@@ -1345,7 +1289,6 @@ def favorite_recipe(rid: int):
 
 
 @app.route("/api/recipes/<int:rid>/feedback", methods=["PATCH"])
-@require_auth
 def update_recipe_feedback(rid: int):
     body = object_body(request)
     reject_unknown(body, {"rating", "preference"})
@@ -1382,7 +1325,6 @@ def update_recipe_feedback(rid: int):
 
 
 @app.route("/api/recipes/from-url", methods=["POST"])
-@require_auth
 def import_recipe_from_url():
     """Try recipe-scrapers, fall back to Gemini Flash. Returns a *proposed*
     recipe (the caller's UI lets the user review + edit before POSTing to
@@ -1419,7 +1361,6 @@ def import_recipe_from_url():
 
 
 @app.route("/api/recipes/from-text", methods=["POST"])
-@require_auth
 def import_recipe_from_text():
     body = object_body(request)
     reject_unknown(body, {"text"})
@@ -1438,7 +1379,6 @@ def import_recipe_from_text():
 # --- API: pantry -----------------------------------------------------------
 
 @app.route("/api/pantry", methods=["GET"])
-@require_auth
 def list_pantry():
     """Returns items grouped into expiry buckets."""
     from datetime import date, timedelta
@@ -1470,7 +1410,6 @@ def list_pantry():
 
 
 @app.route("/api/pantry", methods=["POST"])
-@require_auth
 def add_pantry():
     body = object_body(request)
     reject_unknown(body, {
@@ -1560,7 +1499,6 @@ def add_pantry():
 
 
 @app.route("/api/pantry/<int:pid>", methods=["PATCH"])
-@require_auth
 def patch_pantry(pid: int):
     body = object_body(request)
     allowed = {"quantity", "unit", "expires_on", "display_name", "portions"}
@@ -1599,7 +1537,6 @@ def patch_pantry(pid: int):
 
 
 @app.route("/api/pantry/<int:pid>/consume-portion", methods=["POST"])
-@require_auth
 def consume_pantry_portion(pid: int):
     try:
         item = pantry_dao.consume_portion(pid)
@@ -1611,7 +1548,6 @@ def consume_pantry_portion(pid: int):
 
 
 @app.route("/api/pantry/<int:pid>", methods=["DELETE"])
-@require_auth
 def del_pantry(pid: int):
     if pantry_dao.remove(pid):
         return jsonify({"ok": True})
@@ -1619,7 +1555,6 @@ def del_pantry(pid: int):
 
 
 @app.route("/api/pantry/from-barcode", methods=["POST"])
-@require_auth
 @limiter.limit("30 per minute")
 def pantry_from_barcode():
     body = object_body(request)
@@ -1673,7 +1608,6 @@ def pantry_from_barcode():
 # --- API: prepared portions ----------------------------------------------
 
 @app.route("/api/prepared", methods=["GET"])
-@require_auth
 def list_prepared():
     recipe_id = (
         integer(request.args.get("recipe_id"), "recipe_id", minimum=1)
@@ -1697,7 +1631,6 @@ def list_prepared():
 
 
 @app.route("/api/prepared/<int:batch_id>", methods=["PATCH"])
-@require_auth
 def patch_prepared(batch_id: int):
     body = object_body(request)
     reject_unknown(body, {
@@ -1741,7 +1674,6 @@ def _monday_of(d_iso: str) -> str:
 
 
 @app.route("/api/plan/week", methods=["GET"])
-@require_auth
 def get_plan_week():
     start = _monday_of(request.args.get("start") or "")
     return jsonify({
@@ -1752,7 +1684,6 @@ def get_plan_week():
 
 
 @app.route("/api/plan/week/proposal", methods=["POST"])
-@require_auth
 def propose_plan_week():
     body = object_body(request)
     reject_unknown(body, {"start", "preserve_manual"})
@@ -1770,7 +1701,6 @@ def propose_plan_week():
 
 
 @app.route("/api/plan/week/commit", methods=["POST"])
-@require_auth
 def commit_plan_week():
     body = object_body(request)
     reject_unknown(body, {"proposal_id", "expected_version"})
@@ -1797,7 +1727,6 @@ def commit_plan_week():
 
 
 @app.route("/api/plan/<date_str>/<slot>", methods=["PATCH"])
-@require_auth
 def patch_plan_cell(date_str: str, slot: str):
     date_str = iso_date(date_str, "date", required=True)
     if slot not in meal_service.SLOTS:
@@ -1923,7 +1852,6 @@ def _pantry_log_nutrition(
 
 
 @app.route("/api/log/pantry-preview", methods=["POST"])
-@require_auth
 def preview_pantry_log():
     body = object_body(request)
     reject_unknown(body, {"pantry_item_id", "quantity", "unit"})
@@ -1941,7 +1869,6 @@ def preview_pantry_log():
 
 
 @app.route("/api/log/<date_str>", methods=["GET"])
-@require_auth
 def get_log(date_str: str):
     """Today's planned + ad-hoc meals + macro totals vs target."""
     date_str = iso_date(date_str, "date", required=True)
@@ -2008,7 +1935,6 @@ def get_log(date_str: str):
 
 
 @app.route("/api/log/ad-hoc", methods=["POST"])
-@require_auth
 def add_ad_hoc():
     from datetime import datetime as _dt, date as _date
     body = object_body(request)
@@ -2105,7 +2031,6 @@ def add_ad_hoc():
 
 
 @app.route("/api/log/ad-hoc/<int:aid>", methods=["DELETE"])
-@require_auth
 def del_ad_hoc(aid: int):
     cur = db._conn().execute("DELETE FROM ad_hoc_meals WHERE id = ?", (aid,))
     if not cur.rowcount:
@@ -2116,7 +2041,6 @@ def del_ad_hoc(aid: int):
 # --- API: shopping --------------------------------------------------------
 
 @app.route("/api/shopping", methods=["GET"])
-@require_auth
 def get_shopping():
     """Diff whole recipe batches against prepared portions and pantry stock."""
     start = _monday_of(request.args.get("start") or "")
@@ -2215,7 +2139,6 @@ def get_shopping():
 
 
 @app.route("/api/shopping/check", methods=["PATCH"])
-@require_auth
 def patch_shopping_check():
     body = object_body(request)
     reject_unknown(body, {"start", "item_key", "checked"})
@@ -2241,7 +2164,6 @@ def patch_shopping_check():
 
 
 @app.route("/api/shopping/done", methods=["POST"])
-@require_auth
 def shopping_done():
     """Mark items as added to pantry. Body: items: [{display_name, quantity, unit}]."""
     body = object_body(request)
@@ -2306,7 +2228,6 @@ def shopping_done():
 # --- API: scan / OCR -----------------------------------------------------
 
 @app.route("/api/llm/budget", methods=["GET"])
-@require_auth
 def llm_budget():
     """Token + call counts: today, this week, this month, by model + status."""
     from datetime import datetime, timedelta
@@ -2333,7 +2254,6 @@ def llm_budget():
 
 
 @app.route("/api/recipes/generate", methods=["POST"])
-@require_auth
 def recipe_generate():
     """Gemini Pro recipe generator. Daily cap of 5 calls."""
     from datetime import datetime
@@ -2441,7 +2361,6 @@ def _receipt_ocr(image) -> str:
 # --- API: recognition review ------------------------------------------------
 
 @app.route("/api/recognition-inbox", methods=["GET"])
-@require_auth
 def recognition_inbox_list():
     status = enum(
         request.args.get("status") or "open",
@@ -2461,7 +2380,6 @@ def recognition_inbox_list():
 
 
 @app.route("/api/recognition-inbox/photo", methods=["POST"])
-@require_auth
 @limiter.limit("60 per hour")
 def recognition_photo_create():
     image = _uploaded_image()
@@ -2486,7 +2404,6 @@ def recognition_photo_create():
     "/api/recognition-inbox/<int:item_id>/photo",
     methods=["POST"],
 )
-@require_auth
 @limiter.limit("60 per hour")
 def recognition_photo_attach(item_id: int):
     image = _uploaded_image()
@@ -2505,7 +2422,6 @@ def recognition_photo_attach(item_id: int):
 
 
 @app.route("/api/recognition-inbox/<int:item_id>/image", methods=["GET"])
-@require_auth
 def recognition_image(item_id: int):
     value = recognition.image(item_id)
     if value is None:
@@ -2522,7 +2438,6 @@ def recognition_image(item_id: int):
     "/api/recognition-inbox/<int:item_id>/suggestions",
     methods=["GET"],
 )
-@require_auth
 def recognition_suggestions(item_id: int):
     query = text(
         request.args.get("q"),
@@ -2539,7 +2454,6 @@ def recognition_suggestions(item_id: int):
     "/api/recognition-inbox/<int:item_id>/resolve",
     methods=["POST"],
 )
-@require_auth
 def recognition_resolve(item_id: int):
     current = recognition.get(item_id)
     if not current:
@@ -2602,7 +2516,6 @@ def recognition_resolve(item_id: int):
     "/api/recognition-inbox/<int:item_id>/dismiss",
     methods=["POST"],
 )
-@require_auth
 def recognition_dismiss(item_id: int):
     if not recognition.dismiss(item_id):
         return jsonify({"error": "open review item not found"}), 404
@@ -2613,7 +2526,6 @@ def recognition_dismiss(item_id: int):
 
 @app.route("/api/scan/receipt", methods=["POST"])
 @app.route("/api/receipts", methods=["POST"])
-@require_auth
 @limiter.limit("30 per hour")
 def scan_receipt():
     image = _uploaded_image()
@@ -2677,7 +2589,6 @@ def scan_receipt():
 
 
 @app.route("/api/receipts", methods=["GET"])
-@require_auth
 def receipt_list():
     limit = integer(
         request.args.get("limit") or 20,
@@ -2689,7 +2600,6 @@ def receipt_list():
 
 
 @app.route("/api/receipts/<int:receipt_id>", methods=["GET"])
-@require_auth
 def receipt_get(receipt_id: int):
     receipt = receipts.get(receipt_id)
     if not receipt:
@@ -2698,7 +2608,6 @@ def receipt_get(receipt_id: int):
 
 
 @app.route("/api/receipts/<int:receipt_id>/image", methods=["GET"])
-@require_auth
 def receipt_image(receipt_id: int):
     value = receipts.image(receipt_id)
     if value is None:
@@ -2712,7 +2621,6 @@ def receipt_image(receipt_id: int):
 
 
 @app.route("/api/receipts/<int:receipt_id>/commit", methods=["POST"])
-@require_auth
 def receipt_commit(receipt_id: int):
     body = object_body(request)
     reject_unknown(body, {"items"})
@@ -2793,7 +2701,6 @@ def receipt_commit(receipt_id: int):
 
 
 @app.route("/api/receipts/<int:receipt_id>/discard", methods=["POST"])
-@require_auth
 def receipt_discard(receipt_id: int):
     current = receipts.get(receipt_id)
     if not current:
@@ -2811,7 +2718,6 @@ def _download_name(label: str, extension: str) -> str:
 
 
 @app.route("/api/data/export.json", methods=["GET"])
-@require_auth
 @limiter.limit("30 per hour")
 def data_export_json():
     return send_file(
@@ -2824,7 +2730,6 @@ def data_export_json():
 
 
 @app.route("/api/data/export.csv.zip", methods=["GET"])
-@require_auth
 @limiter.limit("30 per hour")
 def data_export_csv():
     return send_file(
@@ -2847,7 +2752,6 @@ def _backup_temp_dir() -> Path:
 
 
 @app.route("/api/data/backup", methods=["POST"])
-@require_auth
 @limiter.limit("5 per hour")
 def data_backup():
     body = object_body(request)
@@ -2903,7 +2807,6 @@ def data_backup():
 
 
 @app.route("/api/data/backup/validate", methods=["POST"])
-@require_auth
 @limiter.limit("10 per hour")
 def data_backup_validate():
     upload = request.files.get("file")
@@ -2955,7 +2858,6 @@ def data_backup_validate():
 
 
 @app.route("/api/setup/finish", methods=["POST"])
-@require_auth
 def finish_setup():
     """Validates required fields then marks setup complete."""
     profile = db.get_user_profile()

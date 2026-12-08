@@ -22,11 +22,10 @@ def _bool(key: str, default: bool = False) -> bool:
     return value.strip().lower() in {"1", "true", "yes", "on"}
 
 
-# Auth
-ADMIN_USER = os.environ.get("ADMIN_USER", "admin")
-ADMIN_PASS_HASH = os.environ.get("ADMIN_PASS_HASH", "")
+# Request trust. There is no sign-in: SECRET_KEY only signs the cookie that
+# holds the CSRF token, and TRUSTED_HOSTS is the list of host names the app
+# answers to.
 SECRET_KEY = os.environ.get("SECRET_KEY", "")
-SESSION_INACTIVITY_HOURS = _int("SESSION_INACTIVITY_HOURS", 24)
 FORCE_HTTPS = _bool("FORCE_HTTPS", False)
 TRUSTED_HOSTS = tuple(
     item.strip()
@@ -37,7 +36,7 @@ TRUSTED_HOSTS = tuple(
     if item.strip()
 )
 
-# Email (digest + reset)
+# Email (reserved for the weekly digest; nothing sends mail yet)
 SMTP_HOST = os.environ.get("SMTP_HOST", "smtp.gmail.com")
 SMTP_PORT = _int("SMTP_PORT", 587)
 SMTP_USER = os.environ.get("SMTP_USER", "")

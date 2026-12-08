@@ -195,13 +195,14 @@ king.toast = (msg, kind = "info") => {
   else t.addEventListener("click", () => t.remove());
 };
 
-// CSRF token: fetched once via /api/me on first state-changing call, cached
-// in-memory. Server rotates per session at login; we re-fetch on 403.
+// CSRF token: fetched once via /api/csrf-token on first state-changing call,
+// cached in-memory. The server ties it to the session cookie; when that
+// cookie expires the write answers 403 and we re-fetch.
 king._csrf = null;
 async function _ensureCsrf() {
   if (king._csrf) return king._csrf;
   try {
-    const r = await fetch("/api/me", { headers: { "X-Requested-With": "XMLHttpRequest" } });
+    const r = await fetch("/api/csrf-token", { headers: { "X-Requested-With": "XMLHttpRequest" } });
     if (r.ok) {
       const d = await r.json();
       if (d && d.csrf_token) king._csrf = d.csrf_token;
@@ -224,8 +225,8 @@ king.fetchJSON = async (url, opts = {}) => {
     if (tok) headers["X-CSRF-Token"] = tok;
   }
   let res = await fetch(url, { ...opts, headers });
-  // Token rotation: server may issue a new one (e.g. after login); on 403
-  // refresh the cache and retry once.
+  // Token rotation: the server issues a new one with each new session
+  // cookie; on 403 refresh the cache and retry once.
   if (res.status === 403 && method !== "GET") {
     king._csrf = null;
     const tok = await _ensureCsrf();
@@ -236,14 +237,6 @@ king.fetchJSON = async (url, opts = {}) => {
   }
   let data = null;
   try { data = await res.json(); } catch {}
-  if (res.status === 401) {
-    const next = encodeURIComponent(window.location.pathname + window.location.search);
-    window.location.assign(`/login?expired=1&next=${next}`);
-    const err = new Error("Session expired");
-    err.status = 401;
-    err.data = data;
-    throw err;
-  }
   if (!res.ok) {
     const err = new Error((data && data.error) || `HTTP ${res.status}`);
     err.status = res.status;
@@ -284,10 +277,6 @@ king.fetchMultipart = async (url, formData, opts = {}) => {
   }
   let data = null;
   try { data = await response.json(); } catch {}
-  if (response.status === 401) {
-    const next = encodeURIComponent(window.location.pathname + window.location.search);
-    window.location.assign(`/login?expired=1&next=${next}`);
-  }
   if (!response.ok) {
     const error = new Error((data && data.error) || `HTTP ${response.status}`);
     error.status = response.status;
@@ -318,10 +307,6 @@ king.fetchBlob = async (url, opts = {}) => {
       headers["X-CSRF-Token"] = token;
       response = await fetch(url, { ...opts, method, headers });
     }
-  }
-  if (response.status === 401) {
-    const next = encodeURIComponent(window.location.pathname + window.location.search);
-    window.location.assign(`/login?expired=1&next=${next}`);
   }
   if (!response.ok) {
     let data = null;

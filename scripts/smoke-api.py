@@ -9,7 +9,6 @@ import sys
 import tempfile
 from pathlib import Path
 
-import bcrypt
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -53,12 +52,7 @@ def main() -> int:
         root = Path(tmp)
         nutrition_path = root / "nutrition.db"
         _nutrition_fixture(nutrition_path)
-        password = "correct-horse-smoke"
         os.environ.update({
-            "ADMIN_USER": "admin",
-            "ADMIN_PASS_HASH": bcrypt.hashpw(
-                password.encode("utf-8"), bcrypt.gensalt()
-            ).decode("ascii"),
             "SECRET_KEY": "smoke-test-secret-key-not-for-production",
             "TRUSTED_HOSTS": "localhost,127.0.0.1",
             "DB_PATH": str(root / "data.db"),
@@ -81,17 +75,23 @@ def main() -> int:
         assert health.get_json()["schema_version"] == db.SCHEMA_VERSION
         assert "Content-Security-Policy" in health.headers
 
-        logged_out = client.get("/today")
-        assert logged_out.status_code == 302
-        assert logged_out.headers["Location"].endswith("/login")
+        # No sign-in exists, and the routes that implemented it are gone.
+        for removed in ("/login", "/reset-password", "/api/me"):
+            assert client.get(removed).status_code == 404, removed
 
-        login = client.post(
-            "/api/login",
-            json={"username": "admin", "password": password},
+        # A write is refused without the custom header and the session token.
+        no_token = client.post(
+            "/api/recipes", json={},
+            headers={"X-Requested-With": "XMLHttpRequest"},
         )
-        assert login.status_code == 200, login.get_data(as_text=True)
-        me = client.get("/api/me")
-        csrf = me.get_json()["csrf_token"]
+        assert no_token.status_code == 403, no_token.get_data(as_text=True)
+        csrf = client.get("/api/csrf-token").get_json()["csrf_token"]
+        no_header = client.post(
+            "/api/recipes", json={}, headers={"X-CSRF-Token": csrf},
+        )
+        assert no_header.status_code == 403
+        wrong_host = client.get("/today", headers={"Host": "evil.example"})
+        assert wrong_host.status_code == 400
 
         today = client.get("/today")
         assert today.status_code == 200

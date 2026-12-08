@@ -561,16 +561,6 @@ class DataPortabilityTests(unittest.TestCase):
             "SECRET_KEY=do-not-export\nGEMINI_API_KEY=also-private\n",
             encoding="utf-8",
         )
-        db.kv_set(
-            "public_base_url",
-            "https://private.example.invalid",
-            is_default=False,
-        )
-        db._conn().execute(
-            "INSERT INTO reset_tokens "
-            "(token_hash, created_at, expires_at) VALUES "
-            "('private-reset-hash', '2026-07-18', '2026-07-19')"
-        )
         db._conn().execute(
             "INSERT INTO llm_calls (ts, model, purpose, status) "
             "VALUES ('2026-07-18', 'private-model', 'test', 'ok')"
@@ -612,13 +602,10 @@ class DataPortabilityTests(unittest.TestCase):
         payload = data_portability.portable_payload()
         encoded = json.dumps(payload)
         self.assertFalse(payload["privacy"]["contains_secrets"])
-        self.assertNotIn("reset_tokens", payload["tables"])
         self.assertNotIn("llm_calls", payload["tables"])
         self.assertNotIn("barcode_cache", payload["tables"])
         self.assertNotIn("do-not-export", encoded)
         self.assertNotIn("also-private", encoded)
-        self.assertNotIn("private-reset-hash", encoded)
-        self.assertNotIn("private.example.invalid", encoded)
         self.assertTrue(
             payload["tables"]["recognition_inbox"][0]["has_image"]
         )
@@ -638,7 +625,7 @@ class DataPortabilityTests(unittest.TestCase):
         self.assertIn("'=HYPERLINK", pantry_csv)
 
     def test_encrypted_backup_round_trip_wrong_password_and_tamper(self):
-        secret_env = "SECRET_KEY=backup-secret\nADMIN_PASS_HASH=private-hash\n"
+        secret_env = "SECRET_KEY=backup-secret\nGEMINI_API_KEY=private-key\n"
         Path(config.APP_ENV_PATH).write_text(secret_env, encoding="utf-8")
         pantry_dao.add(
             ingredient_key="name:rice",
