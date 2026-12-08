@@ -5,12 +5,19 @@ versioning from the first public release.
 
 ## Unreleased
 
+## 2.3.1 - 2026-12-08
+
 ### Changed
 
-- Dependency updates: `beautifulsoup4` 4.15.0, `httpx` 0.28.1 and
-  `recipe-scrapers` 15.12.0.
-- Gunicorn advances to 26.x. The container still runs a single gthread worker
-  with eight threads and a 120-second timeout.
+- The container image, continuous integration, and the documented setup
+  commands move from Python 3.12 to Python 3.15.
+- Gunicorn advances from 23.x to 27.x. The container still runs a single
+  gthread worker with eight threads and a 120-second timeout.
+- Dependency updates: `bcrypt` 5.0.0, `beautifulsoup4` 4.15.0,
+  `cryptography` 50.0.2, `Flask-Limiter` 4.1.1, `httpx` 0.29.0, `lxml` 6.2.1,
+  `lxml_html_clean` 0.4.7, `Pillow` 13.0.0 and `recipe-scrapers` 15.14.0.
+- The README states the single-account deployment boundary before the
+  installation steps.
 
 ### Fixed
 
@@ -18,6 +25,37 @@ versioning from the first public release.
   `XDG_RUNTIME_DIR` is unset, which fails on the read-only root filesystem and
   logged an error on every start. The image now points `XDG_RUNTIME_DIR` at the
   writable temporary filesystem, so the read-only root is preserved.
+- Editing a pantry item no longer brings a fully consumed item back with its
+  old stock; the update is now a single atomic read-modify-write on active
+  rows only.
+- The three dictionary-valued settings validate their values. A single string
+  value previously made every pantry creation fail until the setting was
+  reset.
+- A non-numeric servings value returned by the recipe model is rejected with
+  `422` instead of failing the import with a server error.
+- `make js-check` now fails on a JavaScript syntax error and on a host without
+  `node`. It previously exited `0` in both cases, in CI as well.
+
+### Security
+
+- Outgoing mail verifies the SMTP server certificate before STARTTLS. The
+  SMTP credential and password-reset links were previously sent over an
+  unverified channel.
+- The CSRF check now requires a token for every authenticated session. It
+  previously passed when a session had no stored token.
+
+### Accessibility
+
+- The sign-in page is a real form with labelled inputs, so Enter submits it.
+- Form-field borders, the light-theme focus ring, and light-theme muted and
+  warning text meet WCAG 2.1 AA contrast.
+- A skip-to-content link is available, and the selected appearance is exposed
+  through `aria-pressed`.
+
+### Migration
+
+- No schema change; the SQLite schema version stays at `7`. Rebuild the image
+  to pick up the new base and dependencies.
 
 ## 2.3.0 - 2026-09-03
 
