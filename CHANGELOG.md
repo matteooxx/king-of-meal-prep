@@ -5,6 +5,8 @@ versioning from the first public release.
 
 ## Unreleased
 
+## 3.0.0 - 2026-12-08
+
 ### Removed
 
 - **Sign-in is gone.** There is no account, password, login page, password
@@ -16,9 +18,13 @@ versioning from the first public release.
 - `ADMIN_USER`, `ADMIN_PASS_HASH`, and `SESSION_INACTIVITY_HOURS` are no
   longer read; they can be deleted from `runtime/app.env`. `SECRET_KEY` is
   still required. `scripts/init-local-env.py` no longer asks for a password.
-- The `bcrypt` dependency, the password-reset email, and the "Security &
-  Access" settings section (canonical URL, change password, sign out
-  everywhere).
+- The `bcrypt` dependency and the "Security & Access" settings section
+  (canonical URL, change password, sign out everywhere).
+- **Email is gone.** Password reset was the only thing that ever sent mail, so
+  the SMTP settings, their setup-wizard step, and the `SMTP_*` and
+  `OWNER_EMAIL` variables are removed; delete them from `runtime/app.env`,
+  where a stored SMTP password is otherwise kept for nothing. The setup wizard
+  now has eight steps.
 
 ### Changed
 

@@ -68,7 +68,7 @@ in place, and the private vulnerability reporting process.
 - Server-rendered HTML with plain JavaScript and CSS
 - Docker or Docker Compose for deployment
 - Local USDA/Open Food Facts nutrition index
-- Optional Gemini and SMTP integrations
+- Optional Gemini integration
 
 The full architecture, data model, operations, and recovery procedures are in
 [`docs/HANDBOOK.md`](docs/HANDBOOK.md).

@@ -670,11 +670,6 @@ def patch_secrets():
         if k in app_settings.SECRET_ENV_KEYS and v == "":
             continue
         to_save[k] = text(v, k, max_length=4096) or ""
-    if "SMTP_PORT" in to_save:
-        to_save["SMTP_PORT"] = str(integer(
-            to_save["SMTP_PORT"], "SMTP_PORT", required=True,
-            minimum=1, maximum=65535,
-        ))
     if not to_save:
         return jsonify(app_settings.public_view())
     persisted = app_settings.persist_env(to_save)

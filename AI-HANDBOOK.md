@@ -15,7 +15,7 @@ feedback, exports, and encrypted backups.
 ## No-Cloud Runtime
 
 No Amazon service is required. The core stack is Flask, SQLite, local files,
-and Docker. Gemini, SMTP, Open Food Facts, and large nutrition imports are
+and Docker. Gemini, Open Food Facts, and large nutrition imports are
 optional. Disable online barcode lookup and leave optional credentials empty
 for an entirely local workflow.
 
@@ -40,7 +40,7 @@ proxy: the app itself has no sign-in.
 | Managed database | SQLite in the private `runtime/` directory |
 | Object storage | local `runtime/` backups and host-level snapshots |
 | Managed AI | leave Gemini unset; core planning remains local |
-| Managed email | leave SMTP unset or use an operator-controlled SMTP relay |
+| Managed email | none: the app sends no email |
 
 ## Required Reading
 
@@ -198,7 +198,7 @@ the rest, so batching would skip almost every file.
 ## Data And Publication Rules
 
 Never commit `runtime/`, `datasets/`, databases, backups, photos, API keys,
-SMTP credentials, exports, logs, or screenshots containing
+exports, logs, or screenshots containing
 household information. Review every migration and generated fixture.
 
 Publish only the sanitized `main` branch. Run tests, `git diff --check`,

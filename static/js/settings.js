@@ -279,13 +279,6 @@
           <button class="btn" data-act="test-gemini">Test Gemini key</button>
           <span class="result" data-result="test-gemini"></span>
         </div>
-        <hr class="hr-dotted">
-        ${row("SMTP_HOST")}
-        ${row("SMTP_PORT")}
-        ${row("SMTP_USER")}
-        ${row("SMTP_PASS", true)}
-        ${row("SMTP_FROM")}
-        ${row("OWNER_EMAIL")}
         <div style="margin-top: var(--sp-3);">
           <button class="btn btn-primary" data-act="secrets-save">Save</button>
         </div>
@@ -313,7 +306,7 @@
       });
       body.querySelector('[data-act="secrets-save"]').addEventListener("click", async () => {
         const payload = {};
-        ["GEMINI_API_KEY","SMTP_HOST","SMTP_PORT","SMTP_USER","SMTP_PASS","SMTP_FROM","OWNER_EMAIL"].forEach((k) => {
+        ["GEMINI_API_KEY"].forEach((k) => {
           const el = body.querySelector(`#sec_${k}`);
           if (el && el.value !== "") payload[k] = el.value;
         });

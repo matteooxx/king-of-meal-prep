@@ -37,7 +37,6 @@ Gunicorn (one process, eight gthread threads)
         +-- SQLite application database (read/write)
         +-- SQLite nutrition index (read-only)
         +-- optional Gemini HTTPS API
-        +-- optional SMTP server
 ```
 
 The reference container runs as UID/GID `1000:1000`, drops all capabilities,
@@ -805,5 +804,4 @@ unsafe Git history remain.
   stopped final-restore step
 - Offline support is intentionally limited to the shopping workflow and cached
   static shell
-- Gemini features require an external provider; SMTP settings are stored but
-  nothing sends email yet
+- Gemini features require an external provider

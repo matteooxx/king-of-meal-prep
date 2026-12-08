@@ -2,7 +2,7 @@
 
 Two different storage layers because they have different lifecycles:
 
-  * app.env — secrets + auth + email config. Written via persist_env() with
+  * app.env — provider secrets. Written via persist_env() with
     fcntl, mode 0600, and a marker file. Compose reads it directly on start;
     cron validates its permissions and clears the marker.
 
@@ -41,15 +41,9 @@ _LOCK_PATH = ENV_PATH + ".lock"
 # is not user-editable from the UI even if present in app.env.
 MANAGED_ENV_KEYS: tuple[str, ...] = (
     "GEMINI_API_KEY",
-    "SMTP_HOST",
-    "SMTP_PORT",
-    "SMTP_USER",
-    "SMTP_PASS",
-    "SMTP_FROM",
-    "OWNER_EMAIL",
 )
 SECRET_ENV_KEYS: frozenset[str] = frozenset({
-    "GEMINI_API_KEY", "SMTP_PASS",
+    "GEMINI_API_KEY",
 })
 
 _overlay: dict[str, str] = {}

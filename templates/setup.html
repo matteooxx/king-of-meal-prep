@@ -15,7 +15,7 @@
     <div class="wizard-progress-fill" id="wizProgress" style="width:0%"></div>
   </div>
   <div class="wizard-step-label">
-    <span>STEP <span class="num" id="wizStepNum">1</span> / 9</span>
+    <span>STEP <span class="num" id="wizStepNum">1</span> / 8</span>
     <span id="wizStepName">WELCOME</span>
   </div>
 
@@ -150,21 +150,9 @@
     </div>
   </section>
 
-  <!-- 8. SMTP -->
-  <section class="wizard-step" data-step="8" data-name="EMAIL (OPTIONAL)">
-    <h1 class="wizard-title">Email</h1>
-    <p class="wizard-help">Reserved for the weekly digest, which is not built yet: nothing sends email today. Skip this step.</p>
-    <div class="field"><label for="SMTP_HOST">SMTP host</label><input type="text" id="SMTP_HOST" value="smtp.gmail.com"></div>
-    <div class="field"><label for="SMTP_PORT">SMTP port</label><input type="number" id="SMTP_PORT" value="587"></div>
-    <div class="field"><label for="SMTP_USER">SMTP user</label><input type="text" id="SMTP_USER"></div>
-    <div class="field"><label for="SMTP_PASS">SMTP password (app password)</label><input type="password" id="SMTP_PASS"></div>
-    <div class="field"><label for="SMTP_FROM">From</label><input type="text" id="SMTP_FROM"></div>
-    <div class="field"><label for="OWNER_EMAIL">Recipient (you)</label><input type="email" id="OWNER_EMAIL"></div>
-  </section>
-
-  <!-- 9. REVIEW (Gemini key folded in here as an optional card; was a
+  <!-- 8. REVIEW (Gemini key folded in here as an optional card; was a
        standalone single-field step that read as ceremony). -->
-  <section class="wizard-step" data-step="9" data-name="REVIEW">
+  <section class="wizard-step" data-step="8" data-name="REVIEW">
     <h1 class="wizard-title">Review + finish</h1>
     <p class="wizard-help">Quick summary. Anything wrong? Use Back. All of this is editable in Settings.</p>
     <div id="reviewSummary" class="review-summary"></div>

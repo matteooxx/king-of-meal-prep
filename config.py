@@ -8,13 +8,6 @@ user-tunable knobs from the design doc).
 import os
 
 
-def _int(key: str, default: int) -> int:
-    try:
-        return int(os.environ.get(key, str(default)))
-    except ValueError:
-        return default
-
-
 def _bool(key: str, default: bool = False) -> bool:
     value = os.environ.get(key)
     if value is None:
@@ -35,14 +28,6 @@ TRUSTED_HOSTS = tuple(
     ).split(",")
     if item.strip()
 )
-
-# Email (reserved for the weekly digest; nothing sends mail yet)
-SMTP_HOST = os.environ.get("SMTP_HOST", "smtp.gmail.com")
-SMTP_PORT = _int("SMTP_PORT", 587)
-SMTP_USER = os.environ.get("SMTP_USER", "")
-SMTP_PASS = os.environ.get("SMTP_PASS", "")
-SMTP_FROM = os.environ.get("SMTP_FROM", "")
-OWNER_EMAIL = os.environ.get("OWNER_EMAIL", SMTP_FROM)
 
 # LLM
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")

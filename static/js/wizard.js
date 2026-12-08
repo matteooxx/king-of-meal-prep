@@ -2,7 +2,7 @@
 // user navigates, saves on Next (per step) and finishes via /api/setup/finish.
 
 (function () {
-  const TOTAL = 9;
+  const TOTAL = 8;
 
   // Equipment catalog. Keys are lowercase_snake — these are the canonical
   // identifiers stored in preferences.equipment_json and matched against
@@ -173,15 +173,7 @@
     // 7. Translations
     setRadio("translation_mode", state.kv.translation_mode?.value || "hover");
 
-    // 8. SMTP — pre-fill non-secrets from env
-    ["SMTP_HOST","SMTP_PORT","SMTP_USER","SMTP_FROM","OWNER_EMAIL"].forEach((k) => {
-      if ($(k) && state.env[k]?.value) $(k).value = state.env[k].value;
-    });
-    if ($("SMTP_PASS") && state.env.SMTP_PASS?.set) {
-      $("SMTP_PASS").placeholder = `set · ${state.env.SMTP_PASS.length} chars (leave blank to keep)`;
-    }
-
-    // 9. Gemini
+    // 8. Gemini
     if (state.env.GEMINI_API_KEY?.set) {
       $("GEMINI_API_KEY").placeholder = `set · ${state.env.GEMINI_API_KEY.length} chars (leave blank to keep)`;
     }
@@ -280,17 +272,6 @@
         method: "PATCH", body: JSON.stringify({ value: mode }),
       });
     } else if (n === 8) {
-      const body = {};
-      ["SMTP_HOST","SMTP_PORT","SMTP_USER","SMTP_PASS","SMTP_FROM","OWNER_EMAIL"].forEach((k) => {
-        const el = $(k);
-        if (el && el.value) body[k] = el.value;
-      });
-      if (Object.keys(body).length) {
-        await king.fetchJSON("/api/settings/secrets", {
-          method: "PATCH", body: JSON.stringify(body),
-        });
-      }
-    } else if (n === 9) {
       const v = $("GEMINI_API_KEY").value.trim();
       if (v) {
         await king.fetchJSON("/api/settings/secrets", {
@@ -314,7 +295,6 @@
       `allergies    ${all}`,
       `dislikes     ${dis}`,
       `gemini       ${state.env.GEMINI_API_KEY?.set ? `set · ${state.env.GEMINI_API_KEY.length} chars` : "not set (LLM features disabled)"}`,
-      `email        ${state.env.OWNER_EMAIL?.value || "not set"}`,
     ];
     $("reviewSummary").textContent = lines.join("\n");
   }
@@ -350,12 +330,6 @@
     } else if (step === 7) {
       setRadio("translation_mode", "hover");
     } else if (step === 8) {
-      $("SMTP_HOST").value = "smtp.gmail.com";
-      $("SMTP_PORT").value = 587;
-      ["SMTP_USER", "SMTP_PASS", "SMTP_FROM", "OWNER_EMAIL"].forEach((id) => {
-        $(id).value = "";
-      });
-    } else if (step === 9) {
       $("GEMINI_API_KEY").value = "";
     }
     king.toast("Step reset to defaults.", "info");

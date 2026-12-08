@@ -65,7 +65,7 @@ Never commit or attach:
 
 - `runtime/app.env` or any `.env` file;
 - databases, WAL/SHM files, backups, nutrition datasets, or exports;
-- API keys, SMTP credentials, or session cookies;
+- API keys or session cookies;
 - logs or screenshots containing household, pantry, body-profile, or network
   details.
 
