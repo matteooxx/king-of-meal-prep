@@ -160,7 +160,7 @@ def _normalize_name(name: str) -> str:
     """Lowercase + strip leading articles / parentheticals so 'Chicken Thigh
     (boneless)' and 'chicken thigh' both lookup the same."""
     s = name.lower()
-    s = re.sub(r"\([^)]*\)", " ", s)
+    s = re.sub(r"\([^()]*\)", " ", s)
     s = re.sub(r"\b(of|the|a|an|some|fresh|chopped|diced|sliced|minced|ground|whole|raw)\b", " ", s)
     s = re.sub(r"[,]", " ", s)
     s = re.sub(r"\s+", " ", s).strip()

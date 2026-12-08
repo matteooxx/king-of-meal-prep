@@ -48,7 +48,7 @@ def parse(text: str) -> dict:
     title = _clean_line(nonempty[0])
     servings = 1
     servings_match = re.search(
-        r"\b(?:serves|servings?|yield)\s*[:\-]?\s*(\d{1,2})\b",
+        r"\b(?:serves|servings?|yield)\s*(?:[:\-]\s*)?(\d{1,2})\b",
         text,
         flags=re.IGNORECASE,
     )
@@ -102,7 +102,7 @@ def parse(text: str) -> dict:
         )
 
     time_match = re.search(
-        r"\b(?:total\s+time|time)\s*[:\-]?\s*(\d{1,3})\s*(?:min|minutes?)\b",
+        r"\b(?:total\s+time|time)\s*(?:[:\-]\s*)?(\d{1,3})\s*(?:min|minutes?)\b",
         text,
         flags=re.IGNORECASE,
     )
