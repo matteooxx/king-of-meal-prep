@@ -6,11 +6,12 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import db
 import settings as app_settings
+from errors import UserMessage
 
 EPSILON = 0.000001
 
 
-class PreparedConflict(RuntimeError):
+class PreparedConflict(UserMessage, RuntimeError):
     pass
 
 

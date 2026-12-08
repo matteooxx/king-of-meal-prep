@@ -6,6 +6,7 @@ from datetime import date, datetime, timedelta, timezone
 
 import db
 import prepared
+from errors import UserMessage
 from pantry import dao as pantry_dao
 
 SLOTS = {"breakfast", "lunch", "dinner", "snack"}
@@ -13,11 +14,11 @@ STATUSES = {"planned", "cooked", "skipped", "substituted"}
 UNSET = object()
 
 
-class ConflictError(RuntimeError):
+class ConflictError(UserMessage, RuntimeError):
     pass
 
 
-class NotFoundError(RuntimeError):
+class NotFoundError(UserMessage, RuntimeError):
     pass
 
 
@@ -100,7 +101,7 @@ def _undo_active_event(c, date_string: str, slot: str, recipe_id: int) -> dict:
     try:
         prepared_result = prepared.undo_event(c, event)
     except prepared.PreparedConflict as exc:
-        raise ConflictError(str(exc)) from exc
+        raise ConflictError(exc.message) from exc
     restored = (
         pantry_dao.restore_for_event(c, event["id"])
         if event["cook_mode"] != "prepared"
@@ -340,7 +341,7 @@ def patch_slot(
                                     cook_event_id=cur.lastrowid,
                                 )
                             except prepared.PreparedConflict as exc:
-                                raise ConflictError(str(exc)) from exc
+                                raise ConflictError(exc.message) from exc
                         else:
                             pantry_result.update(
                                 pantry_dao.consume_for_recipe(

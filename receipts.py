@@ -8,6 +8,7 @@ import sqlite3
 from typing import Any
 
 import db
+from errors import UserMessage
 from nutrition import resolve as nutrition_resolve
 from pantry import dao as pantry_dao
 from pantry.units import (
@@ -18,7 +19,7 @@ from pantry.units import (
 )
 
 
-class ReceiptConflictError(RuntimeError):
+class ReceiptConflictError(UserMessage, RuntimeError):
     pass
 
 

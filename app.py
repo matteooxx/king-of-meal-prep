@@ -754,7 +754,8 @@ def test_gemini():
                 headers={"x-goog-api-key": key},
             )
     except httpx.HTTPError as e:
-        return jsonify({"ok": False, "message": f"network error: {e}"}), 200
+        log.warning("gemini key test failed: %s", e)
+        return jsonify({"ok": False, "message": "network error reaching Gemini"}), 200
 
     if r.status_code == 200:
         try:
@@ -1603,7 +1604,7 @@ def consume_pantry_portion(pid: int):
     try:
         item = pantry_dao.consume_portion(pid)
     except pantry_dao.PortionError as exc:
-        return jsonify({"error": str(exc)}), 409
+        return jsonify({"error": exc.message}), 409
     if item is None:
         return jsonify({"error": "not found"}), 404
     return jsonify({"ok": True, "item": item})
@@ -1763,8 +1764,8 @@ def propose_plan_week():
         proposal = planner_solver.create_proposal(
             start, preserve_manual=preserve_manual
         )
-    except RuntimeError as exc:
-        return jsonify({"error": str(exc), "conflict": True}), 409
+    except planner_solver.PlanConflictError as exc:
+        return jsonify({"error": exc.message, "conflict": True}), 409
     return jsonify(proposal)
 
 
@@ -1784,10 +1785,10 @@ def commit_plan_week():
         result = planner_solver.commit_proposal(
             proposal_id, expected_version
         )
-    except RuntimeError as exc:
-        return jsonify({"error": str(exc), "conflict": True}), 409
-    except ValueError as exc:
-        return jsonify({"error": str(exc)}), 422
+    except planner_solver.PlanConflictError as exc:
+        return jsonify({"error": exc.message, "conflict": True}), 409
+    except planner_solver.ProposalError as exc:
+        return jsonify({"error": exc.message}), 422
     return jsonify({
         "ok": True,
         **result,
@@ -1884,9 +1885,9 @@ def patch_plan_cell(date_str: str, slot: str):
     try:
         result = meal_service.patch_slot(date_str, slot, **kwargs)
     except meal_service.NotFoundError as exc:
-        return jsonify({"error": str(exc)}), 404
+        return jsonify({"error": exc.message}), 404
     except meal_service.ConflictError as exc:
-        return jsonify({"error": str(exc), "conflict": True}), 409
+        return jsonify({"error": exc.message, "conflict": True}), 409
     return jsonify({"ok": True, **result})
 
 
@@ -2374,9 +2375,9 @@ def recipe_generate():
     try:
         d = call_json("recipe_generate", "pro", schema_prompt)
     except LLMUnavailableError as e:
-        return jsonify({"error": str(e)}), 503
+        return jsonify({"error": e.message}), 503
     except RateLimitedError as e:
-        return jsonify({"error": str(e)}), 429
+        return jsonify({"error": e.message}), 429
     return jsonify({"ok": True, "proposal": d})
 
 
@@ -2398,6 +2399,14 @@ def _review_jpeg(image, field: str = "file") -> tuple[bytes, str]:
         return image_processing.review_jpeg(image)
     except image_processing.ImageValidationError as exc:
         raise ValidationError(str(exc), field=field) from exc
+
+
+def _backup_failure(exc):
+    """Answer a failed backup request without echoing a filesystem error."""
+    if isinstance(exc, data_portability.BackupError):
+        return jsonify({"error": exc.message}), 422
+    log.error("backup storage failure: %s", exc)
+    return jsonify({"error": "backup storage is unavailable"}), 500
 
 
 def _receipt_ocr(image) -> str:
@@ -2616,8 +2625,8 @@ def scan_receipt():
             return jsonify({"error": "tesseract not installed"}), 500
         except subprocess.TimeoutExpired:
             return jsonify({"error": "OCR timeout"}), 504
-        except RuntimeError as exc:
-            return jsonify({"error": str(exc)}), 502
+        except RuntimeError:
+            return jsonify({"error": "OCR processing failed"}), 502
     finally:
         image.close()
 
@@ -2777,7 +2786,7 @@ def receipt_commit(receipt_id: int):
     try:
         result = receipts.commit(receipt_id, items=items)
     except receipts.ReceiptConflictError as exc:
-        return jsonify({"error": str(exc)}), 409
+        return jsonify({"error": exc.message}), 409
     if result.get("not_found"):
         return jsonify({"error": "not found"}), 404
     return jsonify({"ok": True, **result})
@@ -2890,7 +2899,7 @@ def data_backup():
             path.unlink()
         except FileNotFoundError:
             pass
-        return jsonify({"error": str(exc)}), 422
+        return _backup_failure(exc)
 
 
 @app.route("/api/data/backup/validate", methods=["POST"])
@@ -2927,7 +2936,7 @@ def data_backup_validate():
                 temporary.write(chunk)
         report = data_portability.validate_encrypted_backup(path, passphrase)
     except (data_portability.BackupError, OSError) as exc:
-        return jsonify({"error": str(exc)}), 422
+        return _backup_failure(exc)
     finally:
         if path is not None:
             try:

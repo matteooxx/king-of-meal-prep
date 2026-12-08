@@ -5,6 +5,27 @@ versioning from the first public release.
 
 ## Unreleased
 
+### Security
+
+- Error responses return only messages written in this codebase. Domain
+  errors carry an explicit user-facing message; the text of any other
+  exception is logged and replaced by a fixed sentence. A failed backup could
+  previously return a filesystem error with its internal path, and a failed
+  Gemini request the underlying network error.
+- Three regular expressions ran in quadratic time on crafted input. A
+  30,000-character recipe paste with a long run of spaces after `serves` or
+  `time` held a worker thread for about eight seconds; the same input now
+  parses in milliseconds, with identical results on ordinary text.
+
+### Changed
+
+- A backup that fails because storage is unavailable answers `500` with a
+  generic message instead of `422`. Invalid passphrases and corrupted archives
+  still answer `422`.
+- The planner raises its own conflict and proposal errors. An unexpected
+  internal planner failure is no longer reported to the browser as a `409`
+  week conflict.
+
 ## 2.3.1 - 2026-12-08
 
 ### Changed

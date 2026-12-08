@@ -27,6 +27,7 @@ import httpx
 
 import db
 import settings as app_settings
+from errors import UserMessage
 
 log = logging.getLogger("king-of-meal-prep.llm")
 
@@ -54,11 +55,11 @@ _LEAK_MARKERS = (
 )
 
 
-class LLMUnavailableError(RuntimeError):
+class LLMUnavailableError(UserMessage, RuntimeError):
     """No key set, or some other config issue. UI should fall back to manual."""
 
 
-class RateLimitedError(RuntimeError):
+class RateLimitedError(UserMessage, RuntimeError):
     """Daily cap hit or upstream 429."""
 
 
@@ -149,7 +150,8 @@ def call(purpose: str, model: ModelClass, prompt: str, *, timeout: float = 30.0)
             )
     except httpx.HTTPError as e:
         _record_call(model_id, purpose, 0, 0, "error")
-        raise LLMUnavailableError(f"network: {e}")
+        log.warning("gemini request failed: %s", e)
+        raise LLMUnavailableError("network error reaching Gemini") from e
 
     if r.status_code == 429:
         _record_call(model_id, purpose, 0, 0, "rate_limited")
@@ -197,4 +199,5 @@ def call_json(purpose: str, model: ModelClass, prompt: str) -> dict:
     try:
         return json.loads(text)
     except json.JSONDecodeError as e:
-        raise LLMUnavailableError(f"gemini returned non-JSON: {e}; raw={text[:200]!r}")
+        log.warning("gemini returned non-JSON: %s; raw=%r", e, text[:200])
+        raise LLMUnavailableError("gemini returned a reply that is not valid JSON") from e

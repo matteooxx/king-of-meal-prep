@@ -26,9 +26,18 @@ from typing import Optional
 import db
 import prepared
 import settings as app_settings
+from errors import UserMessage
 from planner import targets as targets_mod
 
 log = logging.getLogger("king-of-meal-prep.planner")
+
+
+class PlanConflictError(UserMessage, RuntimeError):
+    """The week changed under a proposal; the caller should generate a new one."""
+
+
+class ProposalError(UserMessage, ValueError):
+    """The proposal being committed is expired or does not match."""
 
 SLOTS = ("breakfast", "lunch", "dinner", "snack")
 DAY_OF_WEEK = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
@@ -528,7 +537,7 @@ def create_proposal(start_iso: str, *, preserve_manual: bool | None = None) -> d
     proposal = plan_week(start_iso, preserve_manual=preserve_manual)
     version_after = plan_version(start_iso)
     if version_after != version_before:
-        raise RuntimeError("week changed while the proposal was being generated")
+        raise PlanConflictError("week changed while the proposal was being generated")
     proposal_id = secrets.token_urlsafe(24)
     expected_version = version_after
     now = datetime.now(timezone.utc)
@@ -538,7 +547,7 @@ def create_proposal(start_iso: str, *, preserve_manual: bool | None = None) -> d
         ).fetchone()
         locked_version = int(version_row["version"]) if version_row else 0
         if locked_version != expected_version:
-            raise RuntimeError(
+            raise PlanConflictError(
                 "week changed while the proposal was being generated"
             )
         c.execute(
@@ -573,16 +582,16 @@ def commit_proposal(proposal_id: str, expected_version: int) -> dict:
             "SELECT * FROM plan_proposals WHERE id = ?", (proposal_id,)
         ).fetchone()
         if not row or row["expires_at"] < now:
-            raise ValueError("proposal expired; generate a new one")
+            raise ProposalError("proposal expired; generate a new one")
         if int(row["expected_version"]) != int(expected_version):
-            raise ValueError("proposal version does not match")
+            raise ProposalError("proposal version does not match")
         version_row = c.execute(
             "SELECT version FROM plan_weeks WHERE start_date = ?",
             (row["start_date"],),
         ).fetchone()
         current_version = int(version_row["version"]) if version_row else 0
         if current_version != int(expected_version):
-            raise RuntimeError("week changed since this proposal was generated")
+            raise PlanConflictError("week changed since this proposal was generated")
 
         proposal = json.loads(row["payload_json"])
         preserve_manual = bool(proposal.get("preserve_manual"))
@@ -610,7 +619,7 @@ def commit_proposal(proposal_id: str, expected_version: int) -> dict:
                     )
                 )
                 if not replaceable:
-                    raise RuntimeError(f"conflict at {day} {slot}")
+                    raise PlanConflictError(f"conflict at {day} {slot}")
                 if not item:
                     if existing:
                         c.execute(

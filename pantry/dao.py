@@ -14,6 +14,7 @@ from typing import Optional
 
 import db
 import settings as app_settings
+from errors import UserMessage
 from nutrition import resolve as nutrition_resolve
 from pantry.units import (
     canonical_key,
@@ -26,7 +27,7 @@ from pantry.units import (
 _UNSET = object()
 
 
-class PortionError(ValueError):
+class PortionError(UserMessage, ValueError):
     pass
 
 

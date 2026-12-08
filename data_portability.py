@@ -24,6 +24,7 @@ from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
 
 import config
 import db
+from errors import UserMessage
 
 
 MAGIC = b"KINGBK1\0"
@@ -68,7 +69,7 @@ BLOB_COLUMNS = {
 }
 
 
-class BackupError(ValueError):
+class BackupError(UserMessage, ValueError):
     pass
 
 
