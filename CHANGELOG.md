@@ -5,6 +5,8 @@ versioning from the first public release.
 
 ## Unreleased
 
+## 2.3.2 - 2026-12-08
+
 ### Security
 
 - Error responses return only messages written in this codebase. Domain
