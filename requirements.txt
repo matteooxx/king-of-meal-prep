@@ -6,6 +6,6 @@ httpx==0.29.0
 recipe-scrapers==15.13.0
 beautifulsoup4==4.15.0
 lxml==6.2.1
-lxml_html_clean==0.4.5
+lxml_html_clean==0.4.7
 cryptography==50.0.2
 Pillow==13.0.0
