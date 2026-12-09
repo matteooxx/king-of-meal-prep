@@ -36,6 +36,65 @@ king.formatNumber = (value) => {
   return Number.isInteger(n) ? String(n) : n.toFixed(1).replace(/\.0$/, "");
 };
 
+// A whole-number nutrition value, or "—" when it is unknown (null). Never
+// prints 0 for a missing value (king.formatNumber would).
+king.nutritionValue = (value) => {
+  if (value === null || value === undefined || value === "") return "—";
+  const n = Number(value);
+  return Number.isFinite(n) ? String(Math.round(n)) : "—";
+};
+
+// "1,850 / 2,000 kcal · 120 / 130 g protein (2 of 3 known)" for one day's
+// or the week's totals ({kcal, protein_g, kcal_known, protein_known, count,
+// target_kcal, target_protein_g}). Only known values are in the sums: an
+// unknown is never printed as 0. "—" when neither macro is known.
+king.nutritionTotalsText = (totals) => {
+  const t = totals || {};
+  const fmt = (value) => Number(value).toLocaleString("en-US", { maximumFractionDigits: 0 });
+  const known = (value) => value !== null && value !== undefined && Number.isFinite(Number(value));
+  const part = (value, target, unit) => {
+    if (!known(value)) return null;
+    return known(target) ? `${fmt(value)} / ${fmt(target)} ${unit}` : `${fmt(value)} ${unit}`;
+  };
+  const kcal = part(t.kcal, t.target_kcal, "kcal");
+  const protein = part(t.protein_g, t.target_protein_g, "g protein");
+  if (!kcal && !protein) {
+    return Number(t.count) > 0 ? `— (0 of ${t.count} known)` : "—";
+  }
+  let text = [kcal || "— kcal", protein || "— g protein"].join(" · ");
+  const count = Number(t.count) || 0;
+  const kcalKnown = Number(t.kcal_known) || 0;
+  const proteinKnown = Number(t.protein_known) || 0;
+  if (kcalKnown === proteinKnown && kcalKnown < count) {
+    text += ` (${kcalKnown} of ${count} known)`;
+  } else if (kcalKnown !== proteinKnown) {
+    text += ` (kcal ${kcalKnown} of ${count} known, protein ${proteinKnown} of ${count} known)`;
+  }
+  return text;
+};
+
+// The proposal review's day lines and week line, as HTML.
+king.proposalTotalsHTML = (totals) => {
+  if (!totals || !totals.week) return "";
+  const days = Object.entries(totals.days || {}).filter(([, t]) => t.count > 0 || t.target_kcal);
+  return `<div class="plan-totals" aria-label="Day and week totals">
+    <p class="plan-totals-week num"><strong>Week</strong> ${king.escapeHTML(king.nutritionTotalsText(totals.week))}</p>
+    ${days.map(([date, t]) => `<p class="plan-totals-day num"><span>${king.escapeHTML(date.slice(5))}</span> ${king.escapeHTML(king.nutritionTotalsText(t))}</p>`).join("")}
+  </div>`;
+};
+
+// "650 kcal · 40g P · <note>" for one planned or proposed meal; an unknown
+// macro prints "—", never 0.
+king.mealNutritionText = (item) => {
+  const protein = king.nutritionValue(item.protein_g);
+  return [
+    `${king.nutritionValue(item.kcal)} kcal`,
+    // "15g P" when known, "— g P" when unknown.
+    protein === "—" ? "— g P" : `${protein}g P`,
+    item.nutrition_note || null,
+  ].filter(Boolean).join(" · ");
+};
+
 king.proposalPicksHTML = (proposal) => {
   const labels = {
     breakfast: "Breakfast",
@@ -50,18 +109,51 @@ king.proposalPicksHTML = (proposal) => {
       picks.push({ date, slot, item });
     });
   });
+  const totalsHTML = king.proposalTotalsHTML(proposal.totals);
   if (!picks.length) {
-    return '<p class="hint">No new picks in this proposal.</p>';
+    return totalsHTML + '<p class="hint">No new picks in this proposal.</p>';
   }
-  return `<div class="proposal-picks" aria-label="Proposed meals">
+  return totalsHTML + `<div class="proposal-picks" aria-label="Proposed meals">
     ${picks.map(({ date, slot, item }) => {
+      const when = `<span class="proposal-pick-when num">${king.escapeHTML(date.slice(5))}<br>${king.escapeHTML(labels[slot] || slot)}</span>`;
+      if (item.empty) {
+        // An empty slot ({empty: true}): why, from the largest exclusion.
+        return `<div class="proposal-pick is-empty">
+        ${when}
+        <span class="proposal-pick-meal"><strong>No pick</strong><small>${king.escapeHTML(item.hint || item.reason || "No eligible recipe")}</small></span>
+      </div>`;
+      }
+      // A flagged repeat carries "repeat — nothing else fits this slot"
+      // as its first reason.
       const reasons = (item.reasons || ["Best available fit"]).join(" · ");
-      return `<div class="proposal-pick">
-        <span class="proposal-pick-when num">${king.escapeHTML(date.slice(5))}<br>${king.escapeHTML(labels[slot] || slot)}</span>
-        <span class="proposal-pick-meal"><strong>${king.escapeHTML(item.name || "Recipe")}</strong><small>${king.escapeHTML(reasons)}</small></span>
+      const nutrition = king.mealNutritionText(item);
+      return `<div class="proposal-pick${item.repeat ? " is-repeat" : ""}">
+        ${when}
+        <span class="proposal-pick-meal"><strong>${king.escapeHTML(item.name || "Recipe")}</strong><small class="num">${king.escapeHTML(nutrition)}</small><small>${king.escapeHTML(reasons)}</small></span>
       </div>`;
     }).join("")}
   </div>`;
+};
+
+// The Swap dialog's list (B1 step 12) for GET
+// /api/plan/<date>/<slot>/alternatives: one button per alternative (name,
+// kcal, reasons), best first; when there is none, the reason why. A flagged
+// repeat carries "repeat — nothing else fits this slot" as its first reason.
+king.swapAlternativesHTML = (data) => {
+  const items = data?.alternatives || [];
+  if (!items.length) {
+    return `<p class="hint">${king.escapeHTML(data?.hint || "No other recipe fits this slot.")}</p>`;
+  }
+  const note = data.repeat
+    ? '<p class="hint">Nothing else fits this slot: these repeat a recipe from this week.</p>'
+    : "";
+  return note + items.map((item) => {
+    const id = Number(item.recipe_id);
+    const reasons = (item.reasons || ["Best available fit"]).join(" · ");
+    return `<button type="button" class="recipe-pick swap-pick${item.repeat ? " is-repeat" : ""}" data-swap-rid="${Number.isFinite(id) ? id : ""}">
+      <span class="swap-pick-meal"><strong>${king.escapeHTML(item.name || "Recipe")}</strong><small class="num">${king.escapeHTML(king.mealNutritionText(item))}</small><small>${king.escapeHTML(reasons)}</small></span>
+    </button>`;
+  }).join("");
 };
 
 king.icons = () => {
@@ -142,6 +234,9 @@ king.closeModal = (id) => {
   const stillOpen = document.querySelectorAll(".modal:not([hidden])").length;
   if (!stillOpen) document.body.style.overflow = "";
   if (el._returnFocus?.focus) el._returnFocus.focus();
+  // However it was closed (Escape, backdrop, a button), so a page can drop
+  // what the dialog was for.
+  el.dispatchEvent(new CustomEvent("king:modalclose"));
 };
 
 document.addEventListener("keydown", (event) => {

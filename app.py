@@ -23,6 +23,7 @@ from flask import (
 from werkzeug.exceptions import RequestEntityTooLarge
 from werkzeug.middleware.proxy_fix import ProxyFix
 
+import clock
 import config
 import data_portability
 import db
@@ -516,8 +517,45 @@ def patch_preferences():
         payload["favorites"] = list(dict.fromkeys(favorites))
     if not payload:
         raise ValidationError("no fields")
-    db.update_preferences(**payload)
+    # One transaction: removing an allergy term and dropping the exceptions
+    # that lifted it either both happen or neither does.
+    with db.tx():
+        db.update_preferences(**payload)
+        if "allergies" in payload:
+            _drop_stale_allergy_exceptions(payload["allergies"])
     return jsonify({"ok": True, "preferences": db.get_preferences()})
+
+
+def _drop_stale_allergy_exceptions(allergies: list[str]) -> None:
+    """Keep only exception terms that are still allergy terms (lowercase).
+
+    Runs inside the caller's transaction (kv_set writes through the same
+    per-thread connection and does not commit on its own).
+    """
+    current, _ = planner_solver.preference_terms({"allergies": allergies})
+    stored = db.kv_get(planner_solver.ALLERGY_EXCEPTIONS_KEY)
+    if not isinstance(stored, dict) or not stored:
+        return
+    kept = {}
+    for recipe_id, terms in stored.items():
+        if not isinstance(terms, list):
+            continue
+        remaining = [
+            term for term in terms
+            if isinstance(term, str) and term.strip().lower() in current
+        ]
+        if remaining:
+            kept[recipe_id] = remaining
+    if kept != stored:
+        db.kv_set(planner_solver.ALLERGY_EXCEPTIONS_KEY, kept, is_default=False)
+
+
+@app.route("/api/preferences/term-matches", methods=["GET"])
+def get_preference_term_matches():
+    """Per allergy and dislike term, the recipes the planner excludes.
+
+    Same matcher as the planner (planner.solver.term_hits)."""
+    return jsonify(planner_solver.term_matches())
 
 
 _EDITABLE_KV = {
@@ -528,11 +566,112 @@ _EDITABLE_KV = {
     "translation_mode",
     "timezone", "planner_preserve_manual", "expiry_days_by_category",
     "macro_split_override", "difficulty_labels", "training_delta_per_slot",
-    "weekday_set",
+    "weekday_set", "allergy_exceptions", "planner_slots",
 }
 
 
+def _validated_planner_slots(value) -> dict:
+    """{"mon": [slots], ..., "sun": [slots]} -> normalised copy, or 422.
+
+    All seven weekdays ("mon".."sun", the planner's DAY_OF_WEEK) must be
+    present: a missing day is an error rather than a silent default. Each
+    is a list of meal slots (the planner's SLOTS), without duplicates; an
+    empty list plans nothing that day. Slots are stored in meal order.
+    """
+    days = planner_solver.DAY_OF_WEEK
+    slots = planner_solver.SLOTS
+    if not isinstance(value, dict):
+        raise ValidationError(
+            "must be an object of weekdays to meal slots", field="value"
+        )
+    if any(day not in days for day in value):
+        raise ValidationError(
+            "weekdays must be mon, tue, wed, thu, fri, sat, sun", field="value"
+        )
+    if set(value) != set(days):
+        raise ValidationError("must define all seven days", field="value")
+    parsed: dict[str, list[str]] = {}
+    for day in days:
+        listed = value[day]
+        if not isinstance(listed, list):
+            raise ValidationError(
+                "must be a list of meal slots", field=f"value.{day}"
+            )
+        seen: set[str] = set()
+        for index, slot in enumerate(listed):
+            if not isinstance(slot, str) or slot not in slots:
+                raise ValidationError(
+                    "must be breakfast, lunch, dinner or snack",
+                    field=f"value.{day}[{index}]",
+                )
+            if slot in seen:
+                raise ValidationError(
+                    "is listed twice", field=f"value.{day}[{index}]"
+                )
+            seen.add(slot)
+        parsed[day] = [slot for slot in slots if slot in seen]
+    return parsed
+
+
+_MAX_EXCEPTION_RECIPES = 50
+_MAX_EXCEPTION_TERMS = 20
+
+
+def _validated_allergy_exceptions(value) -> dict:
+    """{"<recipe_id>": [allergy terms]} -> normalised copy, or 422.
+
+    Recipe ids must exist (archived recipes included: deletion archives and
+    their exceptions are kept). Terms are lowercased and must be current
+    allergy terms. Empty lists are dropped.
+    """
+    if not isinstance(value, dict):
+        raise ValidationError(
+            "must be an object of recipe IDs to allergy terms", field="value"
+        )
+    if len(value) > _MAX_EXCEPTION_RECIPES:
+        raise ValidationError(
+            f"must have at most {_MAX_EXCEPTION_RECIPES} recipes", field="value"
+        )
+    allergies, _ = planner_solver.preference_terms(db.get_preferences())
+    parsed: dict[int, list[str]] = {}
+    for recipe_key, terms in value.items():
+        recipe_id = planner_solver.exception_recipe_id(recipe_key)
+        if recipe_id is None:
+            raise ValidationError(
+                "recipe IDs must be positive whole numbers", field="value"
+            )
+        field = f"value.{recipe_key}"
+        if not isinstance(terms, list):
+            raise ValidationError("must be a list of allergy terms", field=field)
+        if len(terms) > _MAX_EXCEPTION_TERMS:
+            raise ValidationError(
+                f"must have at most {_MAX_EXCEPTION_TERMS} terms", field=field
+            )
+        cleaned: list[str] = []
+        for index, term in enumerate(terms):
+            if not isinstance(term, str):
+                raise ValidationError("must be text", field=f"{field}[{index}]")
+            term = term.strip().lower()
+            if term not in allergies:
+                raise ValidationError(
+                    "is not one of your allergy terms", field=f"{field}[{index}]"
+                )
+            if term not in cleaned:
+                cleaned.append(term)
+        if not db._conn().execute(
+            "SELECT 1 FROM recipes WHERE id = ?", (recipe_id,)
+        ).fetchone():
+            raise ValidationError("contains an unknown recipe ID", field=field)
+        if cleaned:
+            parsed[recipe_id] = sorted(cleaned)
+    return {str(recipe_id): parsed[recipe_id] for recipe_id in sorted(parsed)}
+
+
 def _validated_kv_value(key: str, value):
+    if key == "allergy_exceptions":
+        return _validated_allergy_exceptions(value)
+    if key == "planner_slots":
+        return _validated_planner_slots(value)
     if key == "slot_kcal_split":
         if not isinstance(value, dict) or set(value) != set(meal_service.SLOTS):
             raise ValidationError("must define all four meal slots", field="value")
@@ -641,8 +780,12 @@ def patch_kv(key: str):
     reject_unknown(body, {"value"})
     if "value" not in body:
         raise ValidationError("missing value", field="value")
-    value = _validated_kv_value(key, body["value"])
-    app_settings.kv_set(key, value, is_default=False)
+    # Validate and write in one transaction: allergy_exceptions is checked
+    # against the current allergy terms and recipes, which a concurrent
+    # request must not change in between.
+    with db.tx():
+        value = _validated_kv_value(key, body["value"])
+        app_settings.kv_set(key, value, is_default=False)
     return jsonify({"ok": True, "value": value})
 
 
@@ -1376,8 +1519,8 @@ def import_recipe_from_text():
 @app.route("/api/pantry", methods=["GET"])
 def list_pantry():
     """Returns items grouped into expiry buckets."""
-    from datetime import date, timedelta
-    today = date.today()
+    from datetime import date
+    today = clock.today()
     items = pantry_dao.list_active()
     buckets = {"urgent": [], "this_week": [], "stocked": [], "frozen_dry": []}
     for it in items:
@@ -1664,16 +1807,18 @@ def patch_prepared(batch_id: int):
 
 def _monday_of(d_iso: str) -> str:
     from datetime import date, timedelta
-    d = date.fromisoformat(iso_date(d_iso, "start", required=True)) if d_iso else date.today()
+    d = date.fromisoformat(iso_date(d_iso, "start", required=True)) if d_iso else clock.today()
     return (d - timedelta(days=d.weekday())).isoformat()
 
 
 @app.route("/api/plan/week", methods=["GET"])
 def get_plan_week():
     start = _monday_of(request.args.get("start") or "")
+    plan = planner_solver.list_week(start)
     return jsonify({
         "start": start,
-        "plan": planner_solver.list_week(start),
+        "plan": plan,
+        "totals": planner_solver.week_totals(start, plan),
         "version": planner_solver.plan_version(start),
     })
 
@@ -1714,10 +1859,12 @@ def commit_plan_week():
         return jsonify({"error": exc.message, "conflict": True}), 409
     except planner_solver.ProposalError as exc:
         return jsonify({"error": exc.message}), 422
+    plan = planner_solver.list_week(result["start"])
     return jsonify({
         "ok": True,
         **result,
-        "plan": planner_solver.list_week(result["start"]),
+        "plan": plan,
+        "totals": planner_solver.week_totals(result["start"], plan),
     })
 
 
@@ -1813,6 +1960,21 @@ def patch_plan_cell(date_str: str, slot: str):
     except meal_service.ConflictError as exc:
         return jsonify({"error": exc.message, "conflict": True}), 409
     return jsonify({"ok": True, **result})
+
+
+@app.route("/api/plan/<date_str>/<slot>/alternatives", methods=["GET"])
+def plan_cell_alternatives(date_str: str, slot: str):
+    """Swap (B1 step 12): the best eligible recipes for one slot of the
+    committed week, through the planner's rank_slot. Read-only; choosing
+    one is the PATCH above (origin "manual")."""
+    date_str = iso_date(date_str, "date", required=True)
+    if slot not in meal_service.SLOTS:
+        raise ValidationError("invalid slot", field="slot")
+    try:
+        result = planner_solver.swap_alternatives(date_str, slot)
+    except planner_solver.SwapError as exc:
+        raise ValidationError(exc.message, field=exc.field) from exc
+    return jsonify(result)
 
 
 # --- API: log -------------------------------------------------------------
@@ -1931,7 +2093,7 @@ def get_log(date_str: str):
 
 @app.route("/api/log/ad-hoc", methods=["POST"])
 def add_ad_hoc():
-    from datetime import datetime as _dt, date as _date
+    from datetime import datetime as _dt
     body = object_body(request)
     reject_unknown(body, {
         "recipe_id", "free_text", "servings", "kcal", "protein_g",
@@ -2003,7 +2165,7 @@ def add_ad_hoc():
     if not free_text and not rid:
         return jsonify({"error": "free_text or recipe_id required"}), 400
     meal_date = iso_date(
-        body.get("date") or _date.today().isoformat(), "date", required=True
+        body.get("date") or clock.today_iso(), "date", required=True
     )
     slot = enum(
         body.get("slot") or "snack", "slot", meal_service.SLOTS, required=True
@@ -2039,38 +2201,53 @@ def del_ad_hoc(aid: int):
 def get_shopping():
     """Diff whole recipe batches against prepared portions and pantry stock."""
     start = _monday_of(request.args.get("start") or "")
-    import math
-    from datetime import date, datetime, timedelta
-    from zoneinfo import ZoneInfo
+    from datetime import date, timedelta
     end = (date.fromisoformat(start) + timedelta(days=7)).isoformat()
-    timezone_name = app_settings.kv_get("timezone") or "Europe/Dublin"
-    today = datetime.now(ZoneInfo(timezone_name)).date().isoformat()
+    today = clock.today_iso()
     demand_start = max(start, today)
     include_optional = bool(app_settings.kv_get("shopping_include_optional"))
-    recipe_demands = db._conn().execute(
-        "SELECT mp.recipe_id, SUM(mp.servings) AS planned_servings, "
+    plan_rows = db._conn().execute(
+        "SELECT mp.date, mp.slot, mp.recipe_id, mp.servings, "
         "r.servings AS recipe_yield "
         "FROM meal_plan mp "
         "JOIN recipes r ON r.id = mp.recipe_id "
         "WHERE mp.date >= ? AND mp.date < ? "
-        "AND mp.status IN ('planned','substituted') "
-        "GROUP BY mp.recipe_id, r.servings",
+        "AND mp.status IN ('planned','substituted')",
         (demand_start, end),
     ).fetchall()
+    # Prepared portions are allocated to the planned rows by date (dated
+    # lots, earliest expiry first), never subtracted once from the week: a
+    # row after its lot expires is cooked fresh and produces demand, and the
+    # surplus of a fresh cook only covers rows within its shelf life.
+    slot_order = {
+        slot: index for index, slot in enumerate(planner_solver.SLOTS)
+    }
+    rows_by_recipe: dict[int, list] = {}
+    for row in sorted(
+        plan_rows,
+        key=lambda r: (r["date"], slot_order.get(r["slot"], len(slot_order))),
+    ):
+        rows_by_recipe.setdefault(int(row["recipe_id"]), []).append(row)
+    lots_by_recipe = prepared.real_lots()
+    shelf_life = prepared.shelf_life_days()
     needs: dict[tuple, dict] = {}
-    for demand in recipe_demands:
-        planned_servings = float(demand["planned_servings"] or 0)
-        prepared_servings = prepared.available(int(demand["recipe_id"]))
-        raw_servings = max(0.0, planned_servings - prepared_servings)
-        recipe_yield = max(float(demand["recipe_yield"] or 1), 0.1)
-        batches = math.ceil(max(0.0, raw_servings - 0.000001) / recipe_yield)
+    for recipe_id, rows in sorted(rows_by_recipe.items()):
+        batches = prepared.batches_to_cook(
+            [
+                (date.fromisoformat(row["date"]), float(row["servings"] or 0))
+                for row in rows
+            ],
+            lots_by_recipe.get(recipe_id, prepared.Lots()),
+            recipe_yield=float(rows[0]["recipe_yield"] or 1),
+            shelf_life=shelf_life,
+        )
         if batches <= 0:
             continue
         ingredient_rows = db._conn().execute(
             "SELECT ingredient_key, display_name, quantity, unit, optional "
             "FROM recipe_ingredients WHERE recipe_id = ? "
             "AND (? = 1 OR optional = 0)",
-            (demand["recipe_id"], 1 if include_optional else 0),
+            (recipe_id, 1 if include_optional else 0),
         ).fetchall()
         for row in ingredient_rows:
             ingredient_key = canonical_key(

@@ -5,6 +5,90 @@ versioning from the first public release.
 
 ## Unreleased
 
+## 3.1.0 - 2026-12-09
+
+### Added
+
+- **Allergy and dislike matching by ingredient name.** Allergies and dislikes
+  are now matched against each ingredient's key, name, and Italian name, so an
+  allergen that appears only in the name of a scanned product is caught.
+  Allergies match as text inside a word (`egg` also blocks `eggs`); dislikes
+  match whole words with simple plurals (`pea` blocks `peas`, not `pear`).
+  Settings lists, under each term, the recipes it excludes. This is a planning
+  filter, not a medical safeguard.
+- **Allergy exceptions.** "Allow this recipe" lifts one allergy term for one
+  recipe, for example a recipe that only matches by accident. The recipe is
+  planned with the reason "allowed by exception". Removing an allergy term
+  removes its exceptions.
+- **Choose the meals to plan.** Settings has a weekday-by-meal grid; meals you
+  switch off are not planned, and their share of the day's calories and
+  protein goes to the meals that are.
+- **Why a meal is empty.** A meal with nothing to pick says why (for example
+  "3 recipes blocked by an allergy") and what to change. When only the
+  rotation rule stands in the way, the best recipe is planned again and marked
+  as a repeat.
+- **Day and week totals** of calories and protein against your targets in
+  proposal review and on Week. Unknown values are counted as "n of m known",
+  never as zero.
+- **Swap.** A planned meal on Week, from today on and not yet cooked, offers
+  up to five alternatives for that slot, chosen with the same rules as
+  planning.
+- `GET /api/preferences/term-matches` and
+  `GET /api/plan/<date>/<slot>/alternatives`; `allergy_exceptions` and
+  `planner_slots` settings; `totals` in the plan and commit responses.
+- A committed example week (`tests/test_z_planner_fixture_week.py`) and a
+  timing script (`tests/fixtures/synthetic_planner.py`). On a development Mac,
+  planning a week takes about 32 ms with 300 recipes and 63 ms with 600.
+
+### Changed
+
+- **One household "today".** Today, the shopping window, pantry expiry
+  groups, prepared-portion dates, and the planner all use the date in your
+  `timezone` setting, so they no longer disagree for a few hours around
+  midnight.
+- **The planner no longer plans the past.** Days before today are left as
+  they are, and a proposal made on one day cannot be saved on the next
+  (generate a new one).
+- **Unknown nutrition stays unknown.** A recipe with unknown calories or
+  protein is no longer treated as 0 when ranked or shown; each value is
+  scored on its own, and the proposal says "nutrition unknown" or "nutrition
+  incomplete (n of m ingredients)".
+- **Prepared portions are dated.** The planner and the shopping list use each
+  batch's own dates: chilled before frozen, earliest expiry first, never an
+  expired portion, and a fresh cook's leftovers only from the next day. A
+  meal eats prepared portions or is cooked fresh, never a mix. Shopping no
+  longer assumes all portions are usable all week.
+- **Pantry use counts quantities.** A recipe scores on whether the pantry
+  holds enough of each ingredient, not just whether it is there; stock is
+  shared across the week's meals and recipes that use up food expiring this
+  week are favoured ("uses spinach before Friday").
+- **Rotation is measured from the planned day**, not from today: a recipe
+  cooked 14 days before a day is eligible that day.
+- **Daily balance.** Calories and protein are balanced across the whole day:
+  any meal you keep or the planner picks moves the targets of the meals still
+  to fill.
+- A favourite with the once-a-week setting is never repeated by the planner.
+- Setting values for planning (`planner_slots`, `allergy_exceptions`) that are
+  not valid answer `422` with the field that is wrong.
+
+### Fixed
+
+- A meal planned for a day already past could be overwritten or cleared by
+  committing a proposal.
+- An unknown calorie or protein value made a recipe look like a perfect fit
+  for a zero target and appeared as "0 kcal" in the plan.
+- The same prepared portion could be offered to two meals, or to a meal after
+  it expired.
+- Around midnight in a time zone other than UTC, the planner, the pantry, and
+  the shopping list could be a day apart.
+
+### Migration
+
+- No schema change; the SQLite schema version stays at `8`. Rebuild the image
+  to pick up the new release.
+- The service worker cache moves to `king-static-v13`, so open browsers drop
+  the old cache and load the new scripts.
+
 ## 3.0.0 - 2026-12-08
 
 ### Removed

@@ -288,7 +288,7 @@
       let preserved = 0;
       for (const slots of Object.values(planProposal.plan || {})) {
         for (const item of Object.values(slots)) {
-          if (!item) continue;
+          if (!item || item.empty) continue;
           if (item.preserved) preserved++;
           else generated++;
         }

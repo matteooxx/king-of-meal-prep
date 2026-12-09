@@ -8,10 +8,11 @@ an explicit expires_on date.
 from __future__ import annotations
 
 from contextlib import nullcontext
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, time, timedelta, timezone
 import math
 from typing import Optional
 
+import clock
 import db
 import settings as app_settings
 from errors import UserMessage
@@ -36,9 +37,9 @@ def _now() -> str:
 
 
 def _today() -> datetime:
-    return datetime.now(timezone.utc).replace(
-        hour=0, minute=0, second=0, microsecond=0
-    )
+    """Midnight of the household's current date, as a UTC-tagged datetime
+    (callers take `.date()` after adding days)."""
+    return datetime.combine(clock.today(), time.min, tzinfo=timezone.utc)
 
 
 # Heuristic: classify a free-text ingredient into one of the expiry buckets.
@@ -403,6 +404,46 @@ def consume_portion(pid: int) -> dict | None:
     return result
 
 
+def batch_needs(lines, batch_scale: float) -> tuple[dict[tuple, dict], list[str]]:
+    """Canonical needs of one batch, as cooking draws them.
+
+    lines: non-optional recipe_ingredients rows (mappings with
+    ingredient_key, display_name, quantity, unit), in recipe order.
+    batch_scale: batch servings / recipe yield.
+
+    Returns (needs, unquantified). needs: (canonical key, dimension) ->
+    {"key", "unit" (canonical), "dimension", "name", "qty" (canonical,
+    summed over the lines that share key and dimension), "lines" (how many
+    lines were summed)}, in first-line order. unquantified: the canonical
+    keys of lines whose scaled quantity is not positive ("salt to taste"),
+    which cooking does not draw, in line order.
+
+    The one place a recipe line becomes a pantry need: consume_for_recipe
+    uses it, and so does the planner's virtual pantry (planner/stock.py).
+    """
+    needs: dict[tuple, dict] = {}
+    unquantified: list[str] = []
+    for ing in lines:
+        key = canonical_key(ing["display_name"], ing["ingredient_key"])
+        unit = normalize_unit(ing["unit"])
+        qty = float(ing["quantity"] or 0) * batch_scale
+        if qty <= 0:
+            unquantified.append(key)
+            continue
+        canonical_qty, canonical_unit, dimension = to_canonical(qty, unit)
+        need = needs.setdefault((key, dimension), {
+            "key": key,
+            "unit": canonical_unit,
+            "dimension": dimension,
+            "name": ing["display_name"],
+            "qty": 0.0,
+            "lines": 0,
+        })
+        need["qty"] += canonical_qty
+        need["lines"] += 1
+    return needs, unquantified
+
+
 def consume_for_recipe(recipe_id: int, servings: float = 1.0, *,
                        conn=None, cook_event_id: int | None = None) -> dict:
     """Subtract raw ingredients for ``servings`` portions of a recipe.
@@ -421,22 +462,7 @@ def consume_for_recipe(recipe_id: int, servings: float = 1.0, *,
         "FROM recipe_ingredients WHERE recipe_id = ? AND optional = 0",
         (recipe_id,),
     ).fetchall()
-    needs: dict[tuple, dict] = {}
-    for ing in rows:
-        key = canonical_key(ing["display_name"], ing["ingredient_key"])
-        unit = normalize_unit(ing["unit"])
-        qty = float(ing["quantity"] or 0) * batch_scale
-        if qty <= 0:
-            continue
-        canonical_qty, canonical_unit, dimension = to_canonical(qty, unit)
-        need = needs.setdefault((key, dimension), {
-            "key": key,
-            "unit": canonical_unit,
-            "dimension": dimension,
-            "name": ing["display_name"],
-            "qty": 0.0,
-        })
-        need["qty"] += canonical_qty
+    needs, _unquantified = batch_needs(rows, batch_scale)
 
     consumed = []
     missing = []

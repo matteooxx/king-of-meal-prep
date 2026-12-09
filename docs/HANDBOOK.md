@@ -325,10 +325,136 @@ Planning is a two-step optimistic workflow:
 Manual, cooked, and locked slots are preserved when configured. Scoring
 considers macro fit at the selected serving count, pantry overlap, rotation,
 time/equipment constraints, favorites, training targets, prepared portions,
-and recipe feedback. The planner maintains a virtual prepared inventory while
-filling a week so it cannot allocate one stored portion twice. Each generated
-proposal item includes concise reasons such as prepared availability, pantry
-fit, target fit, rating, preference, speed, or rotation.
+and recipe feedback. Each generated proposal item includes concise reasons
+(at most four) such as prepared availability, pantry fit, target fit, rating,
+preference, speed, or rotation. The rules below hold for every proposal and
+for Swap, which shares the same candidate ranking (`rank_slot`).
+
+**Household clock.** `clock.py` answers "what day is it" everywhere (planner,
+shopping window, pantry expiry buckets, prepared batches, default dates) as
+the date in the `timezone` setting, falling back to `Europe/Dublin` when the
+setting is missing or invalid. Timestamps stay UTC. A proposal records the
+household date it was made on (`planned_on`); the planner never plans a day
+before today, and `commit` refuses a proposal made on another household date
+(`422`, "proposal expired; generate a new one"), because the past days and
+the prepared portions lent to later picks depended on that date. Commit never
+writes or clears a past day, whatever the payload says. Tests move the clock
+by patching `clock._utcnow`.
+
+**Allergies and dislikes.** Each ingredient line is matched through three
+strings: `ingredient_key`, `display_name`, and `display_name_it`, so an
+`off:`-keyed line is caught by its name. Text is folded first (case, accents,
+invisible characters, and punctuation removed; a key's namespace prefix such
+as `off:` or `name:` is not matched). Allergy terms match as substrings
+(`egg` matches `eggs` and also `eggplant`: over-blocking is accepted). Dislike
+terms match whole words with simple plurals (`pea` matches `peas`, not
+`pear`; `tomato` matches `tomatoes`, `berry` matches `berries`). Irregular
+plurals, synonyms, and other languages are not matched. The matcher is one
+function (`term_hits`) used by planning and by
+`GET /api/preferences/term-matches`, which Settings shows under the two
+lists, so the view and the planner cannot disagree. **This is a planning
+filter, not a medical safeguard.** The sentence is shown in Settings next to
+the allergy list.
+
+**Allergy exceptions.** The `allergy_exceptions` setting is
+`{"<recipe_id>": ["<allergy term>", ...]}`. An exception lifts that term for
+that saved recipe only; other terms still block it, and dislikes are never
+lifted. The recipe must exist when the exception is written (archived recipes
+keep theirs) and each term must be a current allergy term; terms are stored
+in lowercase; limits are 50 recipes and 20 terms per recipe. Removing an
+allergy term through `PATCH /api/settings/preferences` drops its exceptions
+in the same transaction, and a stale entry that is still found lifts nothing.
+A pick through an exception carries the reason `allowed by exception: <term>`.
+Exceptions never apply to recipes that are not saved.
+
+**Unknown nutrition.** `recipes.kcal` and `protein_g` stay `NULL` when
+unknown and are never read as 0. Each macro is scored on its own: an unknown
+macro has the relative error 1, a known one is scored as usual. A proposed
+item carries `kcal`/`protein_g` as `null` plus a `nutrition_note`
+(`nutrition unknown`, or `nutrition incomplete (n of m ingredients)`), and the
+UI prints "—".
+
+**Slots to plan.** `planner_slots` maps each weekday (`mon`..`sun`) to the
+slots the planner fills (default: all four every day; all seven weekdays must
+be given, an empty list plans nothing that day). A slot that is not planned,
+or a past day, is never emitted as `None`: an existing row is emitted
+`preserved` with the reason `past` or `not planned`, and an empty one is left
+out. A planned slot with nothing eligible is an explicit item with
+`empty: true`, the count of candidates per exclusion kind (`excluded`), and a
+one-line `hint` for the largest kind. When nothing is eligible only because
+of rotation, the best such recipe is picked and flagged `repeat` (reason
+"repeat — nothing else fits this slot"); a favourite under
+`max_once_per_week` that is already planned is never a repeat (the weekly
+limit wins). Each slot has a base target; a switched-off slot's share is
+spread over the day's planned slots in proportion to their shares.
+
+**Running daily balance.** Every kept row of the day with known nutrition
+counts (any slot, any position), and each fresh pick's error against its
+slot's target is spread over the day's later unfilled slots, so the targets
+the open slots are scored against sum to the day's total minus what is
+already kept or picked. An unknown macro moves nothing; a skipped row counts
+as 0. A target shown or scored never goes below 0.
+
+**Rotation.** Measured from the planned day, not from today: a recipe is
+recent on day *d* when it was last cooked after *d* minus
+`rotation_window_days` (the boundary day itself is not recent). Recipes
+already planned in the same run are excluded the same way; a favourite may
+bypass this according to `favorites_bypass_mode`, and a recipe is offered
+once per day.
+
+**Prepared portions.** Portions are dated lots, never one undated total. A
+real batch is usable from today until its `expires_on` (none: never
+expires). A fresh pick of a recipe that makes more than the servings eaten
+adds a virtual lot usable from the next day, expiring after
+`prepared_shelf_life_days`. Draws take chilled before frozen, then earliest
+expiry, then oldest, and are all or nothing: a meal eats prepared portions
+or is cooked fresh. Kept future rows (preserved, manual, locked, not yet
+cooked) and Swap's other rows draw real portions before any pick is ranked.
+The shopping list allocates the same lots by date; there, a fresh cook's
+surplus is usable from the same day, so a later meal that day is served
+from it.
+
+**Pantry use.** Overlap is the share of a recipe's non-optional lines whose
+batch quantity (servings divided by yield, in canonical units) is covered by
+pantry stock not claimed earlier. The planner works on a virtual pantry,
+depleted first by the kept future rows and then by each fresh pick. A line
+with no stock in its unit dimension falls back to "the key is in stock", and
+claims nothing. A recipe that would use stock expiring within the planned
+week gets a bonus scaled by the share of that stock row it would use
+(reason `uses <name> before <weekday>`), and none from rows that expired
+before the day or that earlier picks already claimed.
+
+**Totals.** Proposal review and Week show kcal and protein per day and per
+week against targets (`totals` in `GET /api/plan/week`, in the proposal, and
+in the commit response). Only known values are summed; unknowns are counted
+as "n of m known" and never added as 0.
+
+**Swap.** `GET /api/plan/<date>/<slot>/alternatives` lists up to five
+alternatives for one slot of the saved week through `rank_slot`, with the same
+allergy, exception, dislike, equipment, time, rotation, and favourite rules,
+prepared portions, and pantry. It never lists the slot's own recipe. It
+answers `422` for a past day, a cooked row (undo it first), or a switched-off
+slot with no row. Choosing one is the existing `PATCH /api/plan/<date>/<slot>`
+(origin `manual`), which answers `409` if the slot changed since it was
+listed; the Week page then reloads.
+
+**Stale plans.** Generating a proposal (`POST /api/plan/week/proposal`)
+answers `409` if the week changed while it was generated. `commit` answers
+`409` when the week's version changed since the proposal or a non-replaceable
+row appeared, and `422` when the proposal is unknown, older than 15 minutes, made
+on another household date, or carries a version that does not match.
+
+Settings the planner reads: `planner_slots`, `allergy_exceptions`,
+`rotation_window_days`, `cook_time_budget_min`, `slot_kcal_split`,
+`favorites_bypass_mode`, `default_servings`, `leftover_behavior`,
+`weekday_set`, `prepared_shelf_life_days`, `timezone`, and the allergies,
+dislikes, favourites, and equipment in preferences. All are edited through
+`PATCH /api/settings/kv/<key>` (validation failures answer `422`).
+
+A committed fixture week (`tests/test_z_planner_fixture_week.py`) holds the
+exact picks for a small invented household as a table, so a change to the
+planner that moves picks shows up as a diff in review. Its docstring says how
+to update it on purpose.
 
 ### Shopping
 
@@ -362,6 +488,12 @@ API groups:
 - `/api/pantry/*`, `/api/pantry/<id>/consume-portion`,
   `/api/pantry/from-barcode`, `/api/prepared/*`
 - `/api/plan/*`, `/api/log/*`
+- `GET /api/preferences/term-matches`: per allergy and dislike term, the
+  recipes it excludes, the exceptions in force, and the planning-filter notice
+- `GET /api/plan/<date>/<slot>/alternatives`: Swap alternatives for one slot
+- `GET /api/plan/week` and `POST /api/plan/week/commit` also return `totals`;
+  proposals carry `totals`, `planned_on`, `empty` items with `excluded` and
+  `hint`, and `null` nutrition when unknown
 - `/api/shopping/*`
 - `/api/scan/receipt`, `/api/receipts/*`
 - `/api/recognition-inbox/*`
@@ -488,7 +620,7 @@ Run all local checks:
 make check
 ```
 
-Expected tail: `Ran 66 tests`, `OK`, `API smoke test passed`, exit `0`.
+Expected tail: `Ran 283 tests`, `OK`, `API smoke test passed`, exit `0`.
 `AI-HANDBOOK.md` records the two disposable container paths that validate a
 published snapshot.
 
@@ -736,7 +868,9 @@ attempt to undo a source batch after its stored portions changed.
 ### Planner commit returns conflict
 
 The week changed after proposal generation. Generate a new proposal and review
-it; do not force the stale payload.
+it; do not force the stale payload. A proposal that answers `422` "proposal
+expired" is older than 15 minutes or was made on another household date;
+generate a new one.
 
 ### Shopping checks are pending
 
@@ -804,4 +938,15 @@ unsafe Git history remain.
   stopped final-restore step
 - Offline support is intentionally limited to the shopping workflow and cached
   static shell
+- Allergy and dislike matching is text-based (see Planner): it does not
+  understand synonyms, other languages, or hidden ingredients, and allergy
+  substring matching can over-block. It is a planning filter, not a medical
+  safeguard
+- Nutrition shown for a plan is only as complete as the recipe's ingredient
+  data; unknown values are shown as unknown, never as 0
+- Planner speed on a development Mac (`plan_week`, one week): median about
+  32 ms with 300 recipes and about 63 ms with 600, against a goal of 500 ms.
+  Measure with `python tests/fixtures/synthetic_planner.py --recipes 300
+  --runs 5` (invented data, temporary database, prints timings, not run by the
+  test suite)
 - Gemini features require an external provider

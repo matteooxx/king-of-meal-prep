@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from datetime import timedelta
 from io import BytesIO
 import sqlite3
 import sys
@@ -167,6 +168,17 @@ def main() -> int:
             },
         )
         assert invalid_feedback.status_code == 422
+        # Swap (B1 step 12): a future dinner lists the new dinner recipe.
+        import clock
+        swap_day = (clock.today() + timedelta(days=7)).isoformat()
+        alternatives = client.get(f"/api/plan/{swap_day}/dinner/alternatives")
+        assert alternatives.status_code == 200, alternatives.get_data(
+            as_text=True
+        )
+        assert recipe_id in [
+            item["recipe_id"]
+            for item in alternatives.get_json()["alternatives"]
+        ], alternatives.get_json()
         prepared = client.get("/api/prepared")
         assert prepared.status_code == 200
         assert prepared.get_json()["total_batches"] == 0

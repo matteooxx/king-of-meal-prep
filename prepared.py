@@ -1,9 +1,11 @@
 """Prepared-portion inventory and its reversible consumption ledger."""
 from __future__ import annotations
 
-from datetime import date, datetime, timedelta, timezone
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+import math
+from dataclasses import dataclass
+from datetime import date, timedelta
 
+import clock
 import db
 import settings as app_settings
 from errors import UserMessage
@@ -16,28 +18,184 @@ class PreparedConflict(UserMessage, RuntimeError):
 
 
 def _now() -> str:
-    return datetime.now(timezone.utc).isoformat()
+    """The current UTC instant as ISO text, from the household clock's
+    patchable source, so a batch's prepared_at and its household date agree
+    with clock.today()."""
+    return clock._utcnow().isoformat()
 
 
 def _today() -> str:
-    timezone_name = app_settings.kv_get("timezone") or "UTC"
-    try:
-        zone = ZoneInfo(str(timezone_name))
-    except ZoneInfoNotFoundError:
-        zone = timezone.utc
-    return datetime.now(zone).date().isoformat()
+    return clock.today_iso()
+
+
+def shelf_life_days(*, frozen: bool = False) -> int:
+    """Days a batch keeps: `prepared_shelf_life_days` (fallback 4) or
+    `frozen_shelf_life_days` (fallback 90)."""
+    shelf_key = "frozen_shelf_life_days" if frozen else "prepared_shelf_life_days"
+    fallback = 90 if frozen else 4
+    return int(app_settings.kv_get(shelf_key) or fallback)
 
 
 def _expiry(*, frozen: bool, prepared_at: str | None = None) -> str:
-    shelf_key = "frozen_shelf_life_days" if frozen else "prepared_shelf_life_days"
-    fallback = 90 if frozen else 4
-    days = int(app_settings.kv_get(shelf_key) or fallback)
-    base = (
-        datetime.fromisoformat(prepared_at).date()
-        if prepared_at
-        else datetime.now(timezone.utc).date()
-    )
+    days = shelf_life_days(frozen=frozen)
+    # prepared_at is a UTC timestamp; the shelf life counts household days.
+    base = clock.date_of(prepared_at) if prepared_at else clock.today()
     return (base + timedelta(days=days)).isoformat()
+
+
+# --- dated lots ---------------------------------------------------------------
+#
+# The planner and the shopping list both ask "are there prepared portions
+# of this recipe on day x?". Portions are counted in lots that share their
+# dates, never as one undated total, so an expired portion is never planned
+# and shopping never counts on one.
+#
+# * A real lot is an active prepared batch (list_active). Its portions exist
+#   now: usable from the household's today until its expires_on.
+# * A virtual lot is the surplus of a fresh cook planned on day d (yield
+#   minus the servings eaten): usable from d + 1, expiring on
+#   d + prepared_shelf_life_days, the rule _expiry applies to a real batch.
+# * A lot is usable on day x when usable_from <= x <= expires_on (no
+#   expires_on: no expiry recorded, never expires, as in available()).
+# * Portions are drawn in the order consume() takes them from real batches:
+#   chilled before frozen, then earliest expiry (no expiry last), then
+#   oldest. One order for the planner, shopping and the cook, so what they
+#   count on is what a cook will find. All or nothing: a meal either eats
+#   prepared portions or is cooked fresh (meal_service.patch_slot).
+# * A virtual lot (the planner) is usable from d + 1. Shopping makes the
+#   surplus usable from d itself, so a later meal the same day is served
+#   from the same batch, as a cook would.
+
+
+@dataclass
+class Lot:
+    portions: float
+    made_on: date
+    expires_on: date | None
+    usable_from: date
+    batch_id: int | None = None     # None: virtual (planned, not cooked)
+    frozen: bool = False
+
+    def usable_on(self, day: date) -> bool:
+        return (
+            self.portions > EPSILON
+            and self.usable_from <= day
+            and (self.expires_on is None or day <= self.expires_on)
+        )
+
+
+class Lots:
+    """The dated lots of one recipe."""
+
+    def __init__(self, lots: list[Lot] | None = None):
+        self.lots: list[Lot] = list(lots or [])
+
+    def available_on(self, day: date) -> float:
+        return sum(lot.portions for lot in self.lots if lot.usable_on(day))
+
+    def covers(self, day: date, portions: float) -> bool:
+        return self.available_on(day) + EPSILON >= portions
+
+    def draw(self, day: date, portions: float) -> list[tuple[Lot, float]]:
+        """Take `portions` from the lots usable on `day` in consume()'s
+        order: chilled before frozen, then earliest expiry (no expiry last),
+        then oldest. All or nothing: raises ValueError, taking nothing,
+        unless covers(day, portions)."""
+        if not self.covers(day, portions):
+            raise ValueError("not enough usable prepared portions")
+        usable = sorted(
+            (lot for lot in self.lots if lot.usable_on(day)),
+            # Stable: real lots arrive in list_active()'s order, which is
+            # consume()'s ORDER BY (frozen, expiry, prepared_at).
+            key=lambda lot: (
+                lot.frozen, lot.expires_on is None,
+                lot.expires_on or date.max, lot.made_on,
+            ),
+        )
+        taken: list[tuple[Lot, float]] = []
+        remaining = float(portions)
+        for lot in usable:
+            if remaining <= EPSILON:
+                break
+            take = min(lot.portions, remaining)
+            lot.portions -= take
+            remaining -= take
+            taken.append((lot, take))
+        return taken
+
+    def add_fresh(self, made_on: date, portions: float, *,
+                  shelf_life: int, usable_from: date | None = None
+                  ) -> Lot | None:
+        """The virtual lot of a fresh cook planned on `made_on`: usable from
+        `usable_from` (default made_on + 1, the planner's rule), expiring on
+        made_on + shelf_life."""
+        if portions <= EPSILON:
+            return None
+        lot = Lot(
+            portions=float(portions),
+            made_on=made_on,
+            expires_on=made_on + timedelta(days=shelf_life),
+            usable_from=(
+                made_on + timedelta(days=1)
+                if usable_from is None else usable_from
+            ),
+        )
+        self.lots.append(lot)
+        return lot
+
+
+def real_lots() -> dict[int, Lots]:
+    """recipe id -> the Lots of its active batches, dated by the household
+    clock. Already-expired batches are kept: they are usable on no day."""
+    today = clock.today()
+    tz = clock.zone()
+    out: dict[int, Lots] = {}
+    for item in list_active():
+        made_on = (
+            clock.date_of(item["prepared_at"], tz)
+            if item.get("prepared_at") else today
+        )
+        out.setdefault(int(item["recipe_id"]), Lots()).lots.append(Lot(
+            portions=float(item["portions_remaining"]),
+            made_on=made_on,
+            expires_on=(
+                date.fromisoformat(item["expires_on"])
+                if item["expires_on"] else None
+            ),
+            usable_from=today,
+            batch_id=int(item["id"]),
+            frozen=bool(item["frozen"]),
+        ))
+    return out
+
+
+def batches_to_cook(rows, lots: Lots, *, recipe_yield: float,
+                    shelf_life: int) -> int:
+    """Whole batches to buy for one recipe's planned rows.
+
+    rows: (date, servings) in plan order (date, then slot). A row eats
+    prepared portions when the lots usable on its date cover it; otherwise it
+    is cooked fresh, as meal_service cooks: max(yield, servings) servings,
+    i.e. max(yield, servings) / yield of a batch, scaled exactly. Its surplus
+    (max(0, yield - servings)) becomes a virtual lot, usable from that same
+    day by the later meals. The fractions of the fresh rows are summed and
+    rounded up once, to whole batches to buy. `lots` is consumed.
+    """
+    recipe_yield = max(float(recipe_yield or 1), 0.1)
+    batches = 0.0
+    for day, servings in rows:
+        servings = float(servings or 0)
+        if servings <= EPSILON:
+            continue
+        if lots.covers(day, servings):
+            lots.draw(day, servings)
+            continue
+        batches += max(recipe_yield, servings) / recipe_yield
+        lots.add_fresh(
+            day, max(0.0, recipe_yield - servings), shelf_life=shelf_life,
+            usable_from=day,
+        )
+    return max(0, math.ceil(batches - EPSILON))
 
 
 def available(recipe_id: int, *, conn=None) -> float:

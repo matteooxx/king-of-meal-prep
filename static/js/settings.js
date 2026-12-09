@@ -11,7 +11,7 @@
   function decorateSectionHeaders() {
     // Show "(default)" chip on sections whose KV knobs are all still defaults.
     const knobsBySec = {
-      timing: ["slot_kcal_split", "cook_time_budget_min"],
+      timing: ["slot_kcal_split", "cook_time_budget_min", "planner_slots"],
       rotation: ["rotation_window_days", "favorites_bypass_mode", "planner_preserve_manual"],
       shopping: ["default_servings", "shopping_include_optional"],
       scanning: ["barcode_online_lookup"],
@@ -96,13 +96,29 @@
       body.innerHTML = "";
       const warning = document.createElement("p");
       warning.className = "hint";
-      warning.textContent = "Planner avoidance is a convenience filter, not an allergy-safety guarantee.";
+      warning.textContent = "This is a planning filter, not a medical safeguard.";
       body.appendChild(warning);
+      const rule = document.createElement("p");
+      rule.className = "hint";
+      rule.textContent =
+        "Allergies match any ingredient name containing the term (\"egg\" also matches \"eggs\" and \"eggplant\"). " +
+        "Dislikes match whole words and simple plurals (\"pea\" matches \"peas\", not \"pear\"). " +
+        "\"Allow this recipe\" lifts one allergy term for that recipe only; removing the term removes its exceptions.";
+      body.appendChild(rule);
       const a = document.createElement("div"); body.appendChild(a);
-      renderTagSection(a, "allergies");
-      const d = document.createElement("div"); body.appendChild(d);
+      const allergyMatches = document.createElement("div");
+      allergyMatches.className = "term-matches";
+      const d = document.createElement("div");
+      const dislikeMatches = document.createElement("div");
+      dislikeMatches.className = "term-matches";
+      const refresh = () => loadTermMatches(allergyMatches, dislikeMatches);
+      renderTagSection(a, "allergies", refresh);
+      a.appendChild(allergyMatches);
+      body.appendChild(d);
       d.innerHTML = "<hr class=hr-dotted>";
-      renderTagSection(d, "dislikes");
+      renderTagSection(d, "dislikes", refresh);
+      d.appendChild(dislikeMatches);
+      refresh();
     },
     favorites: (body) => {
       const count = (data.preferences.favorites || []).length;
@@ -116,6 +132,8 @@
       const sep = document.createElement("hr"); sep.className = "hr-dotted"; body.appendChild(sep);
       renderKVNumberMap(body, "cook_time_budget_min", "Cook-time budget (minutes)",
         ["mon","tue","wed","thu","fri","sat","sun"], (v)=>v ?? 30, (n)=>Math.round(n));
+      const sep2 = document.createElement("hr"); sep2.className = "hr-dotted"; body.appendChild(sep2);
+      renderPlannerSlots(body);
       renderKVText(body, "timezone", "timezone");
     },
     rotation: (body) => {
@@ -339,7 +357,160 @@
 
   // ---- helpers used by multiple renderers ----
 
-  function renderTagSection(host, key) {
+  // What each saved allergy/dislike term excludes, from the planner's own
+  // matcher. Built with textContent only: names come from user data.
+  // Saves can overlap; only the latest request may draw.
+  let termMatchesRequest = 0;
+  async function loadTermMatches(allergyHost, dislikeHost) {
+    const request = ++termMatchesRequest;
+    let result;
+    try {
+      result = await king.fetchJSON("/api/preferences/term-matches");
+    } catch (e) {
+      if (request !== termMatchesRequest) return;
+      [allergyHost, dislikeHost].forEach((host) => {
+        host.replaceChildren();
+        const p = document.createElement("p");
+        p.className = "hint";
+        p.textContent = "Could not load which recipes these terms exclude: " + e.message;
+        host.appendChild(p);
+      });
+      return;
+    }
+    if (request !== termMatchesRequest) return;
+    // Every Allow/Remove builds the next value from this snapshot, so while
+    // one write is in flight all such buttons stay disabled; the reload
+    // after it re-renders them from fresh data.
+    const ctx = {
+      exceptions: result.allergy_exceptions || {},
+      reload: () => loadTermMatches(allergyHost, dislikeHost),
+      buttons: () => allergyHost.querySelectorAll("[data-exception-action]"),
+    };
+    renderTermMatches(allergyHost, result.allergies || [], "allergy", ctx);
+    renderExceptionsInForce(allergyHost, result.exceptions_in_force || [], ctx);
+    renderTermMatches(dislikeHost, result.dislikes || [], "dislike", ctx);
+  }
+
+  // Write the whole allergy_exceptions object with one term added to or
+  // removed from one recipe. The server validates it (existing recipe,
+  // current allergy term) and the planner reads it on the next plan.
+  async function saveException(ctx, recipeId, term, allow) {
+    ctx.buttons().forEach((button) => { button.disabled = true; });
+    const next = {};
+    Object.entries(ctx.exceptions).forEach(([id, terms]) => { next[id] = [...terms]; });
+    const key = String(recipeId);
+    const terms = new Set(next[key] || []);
+    if (allow) terms.add(term); else terms.delete(term);
+    if (terms.size) next[key] = [...terms]; else delete next[key];
+    try {
+      await king.fetchJSON("/api/settings/kv/allergy_exceptions", {
+        method: "PATCH",
+        body: JSON.stringify({ value: next }),
+      });
+    } catch (e) {
+      king.toast(e.message, "error");
+      // Redraw from fresh data: if the write committed but the response was
+      // lost, the old snapshot would be stale.
+      ctx.reload();
+      return;
+    }
+    king.toast(allow ? "Recipe allowed for this term." : "Exception removed.", "success");
+    ctx.reload();
+  }
+
+  function exceptionButton(ctx, recipe, term, allow) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "btn";
+    button.dataset.exceptionAction = allow ? "allow" : "remove";
+    button.textContent = allow ? "Allow this recipe" : "Remove";
+    button.addEventListener("click", () => {
+      const name = recipe.name || `Recipe ${recipe.id}`;
+      if (allow && !confirm(
+        `Allow ${name} despite the allergy term "${term}"? The planner will be able to pick it.`
+      )) return;
+      saveException(ctx, recipe.id, term, allow);
+    });
+    return button;
+  }
+
+  function recipeLink(recipe) {
+    const link = document.createElement("a");
+    link.href = `/recipes/${encodeURIComponent(recipe.id)}`;
+    link.textContent = recipe.name || `Recipe ${recipe.id}`;
+    return link;
+  }
+
+  function renderTermMatches(host, entries, label, ctx) {
+    host.replaceChildren();
+    if (!entries.length) return;
+    const heading = document.createElement("p");
+    heading.className = "key dim";
+    heading.textContent = label === "allergy"
+      ? "Recipes each allergy term matches: excluded from planning unless allowed by exception (saved terms only)"
+      : "Recipes each dislike term excludes from planning (saved terms only)";
+    host.appendChild(heading);
+    const list = document.createElement("ul");
+    entries.forEach((entry) => {
+      const item = document.createElement("li");
+      const term = document.createElement("strong");
+      term.textContent = entry.term;
+      item.appendChild(term);
+      const recipes = entry.recipes || [];
+      const allowedCount = recipes.filter((recipe) => recipe.allowed).length;
+      const excludedCount = recipes.length - allowedCount;
+      if (!recipes.length) {
+        item.appendChild(document.createTextNode(" — matches no recipe"));
+      } else {
+        let summary = ` — excludes ${excludedCount} recipe${excludedCount === 1 ? "" : "s"}`;
+        if (allowedCount) summary += `, ${allowedCount} allowed by exception`;
+        item.appendChild(document.createTextNode(summary));
+        const sub = document.createElement("ul");
+        recipes.forEach((recipe) => {
+          const row = document.createElement("li");
+          row.appendChild(recipeLink(recipe));
+          const matched = recipe.matched || [];
+          if (matched.length) {
+            row.appendChild(document.createTextNode(` (${matched.join(", ")})`));
+          }
+          if (label === "allergy") {
+            row.appendChild(document.createTextNode(
+              recipe.allowed ? " — allowed by exception " : " "
+            ));
+            row.appendChild(exceptionButton(ctx, recipe, entry.term, !recipe.allowed));
+          }
+          sub.appendChild(row);
+        });
+        item.appendChild(sub);
+      }
+      list.appendChild(item);
+    });
+    host.appendChild(list);
+  }
+
+  // All exceptions in force, including ones whose recipe no longer matches
+  // the term (so none stays hidden and lifts the term again later).
+  function renderExceptionsInForce(host, items, ctx) {
+    if (!items.length) return;
+    const heading = document.createElement("p");
+    heading.className = "key dim";
+    heading.textContent = "Exceptions in force";
+    host.appendChild(heading);
+    const list = document.createElement("ul");
+    items.forEach((recipe) => {
+      (recipe.terms || []).forEach((term) => {
+        const row = document.createElement("li");
+        row.appendChild(recipeLink(recipe));
+        if (recipe.archived) row.appendChild(document.createTextNode(" (archived)"));
+        row.appendChild(document.createTextNode(` — allowed despite "${term}" `));
+        row.appendChild(exceptionButton(ctx, recipe, term, false));
+        list.appendChild(row);
+      });
+    });
+    host.appendChild(list);
+  }
+
+  function renderTagSection(host, key, onSaved) {
     const wrap = document.createElement("div");
     wrap.innerHTML = `
       <div class="kv-row"><span class="key">${key}</span>
@@ -384,6 +555,7 @@
           body: JSON.stringify({ [key]: data.preferences[key] }),
         });
         king.toast("Saved.", "success");
+        if (onSaved) onSaved();
       } catch (e) { king.toast(e.message, "error"); }
     });
   }
@@ -498,6 +670,129 @@
       });
       data.kv[kvKey] = { value: result.value, is_default: true };
       input.value = result.value;
+    });
+  }
+
+  // planner_slots: a 7 x 4 grid of checkboxes (weekday x meal slot). Each
+  // change saves the whole map through the kv PATCH; a failed save puts the
+  // box back. Built with DOM nodes and textContent only.
+  const PLANNER_DAYS = [
+    ["mon", "Mon"], ["tue", "Tue"], ["wed", "Wed"], ["thu", "Thu"],
+    ["fri", "Fri"], ["sat", "Sat"], ["sun", "Sun"],
+  ];
+  const PLANNER_SLOTS = [
+    ["breakfast", "Breakfast"], ["lunch", "Lunch"],
+    ["dinner", "Dinner"], ["snack", "Snack"],
+  ];
+
+  function renderPlannerSlots(host) {
+    const kvKey = "planner_slots";
+    const wrap = document.createElement("div");
+    const title = document.createElement("p");
+    title.className = "eyebrow";
+    title.textContent = "Meals to plan";
+    wrap.appendChild(title);
+    const hint = document.createElement("p");
+    hint.className = "hint";
+    hint.textContent =
+      "Generate plan fills only the ticked meals. An unticked meal's share of calories and protein " +
+      "moves to that day's ticked meals; a meal already saved there is kept as it is.";
+    wrap.appendChild(hint);
+
+    const table = document.createElement("table");
+    table.style.borderCollapse = "collapse";
+    table.style.fontSize = "var(--fs-sm)";
+    const head = document.createElement("tr");
+    head.appendChild(document.createElement("th"));
+    PLANNER_SLOTS.forEach(([, label]) => {
+      const th = document.createElement("th");
+      th.scope = "col";
+      th.style.padding = "4px 8px";
+      th.textContent = label;
+      head.appendChild(th);
+    });
+    const thead = document.createElement("thead");
+    thead.appendChild(head);
+    table.appendChild(thead);
+    const tbody = document.createElement("tbody");
+    const boxes = [];
+    PLANNER_DAYS.forEach(([day, dayLabel]) => {
+      const tr = document.createElement("tr");
+      const th = document.createElement("th");
+      th.scope = "row";
+      th.style.textAlign = "left";
+      th.style.padding = "4px 8px";
+      th.textContent = dayLabel;
+      tr.appendChild(th);
+      PLANNER_SLOTS.forEach(([slot, slotLabel]) => {
+        const td = document.createElement("td");
+        td.style.textAlign = "center";
+        td.style.padding = "4px 8px";
+        const box = document.createElement("input");
+        box.type = "checkbox";
+        box.dataset.day = day;
+        box.dataset.slot = slot;
+        box.setAttribute("aria-label", `${dayLabel} ${slotLabel}`);
+        td.appendChild(box);
+        tr.appendChild(td);
+        boxes.push(box);
+      });
+      tbody.appendChild(tr);
+    });
+    table.appendChild(tbody);
+    wrap.appendChild(table);
+
+    const reset = document.createElement("button");
+    reset.className = "btn";
+    reset.type = "button";
+    reset.textContent = "Reset";
+    const actions = document.createElement("div");
+    actions.style.marginTop = "var(--sp-2)";
+    actions.appendChild(reset);
+    wrap.appendChild(actions);
+    host.appendChild(wrap);
+
+    // A day missing from the stored value plans every slot, as the planner
+    // reads it.
+    const show = (value) => {
+      boxes.forEach((box) => {
+        const listed = value && Array.isArray(value[box.dataset.day])
+          ? value[box.dataset.day] : null;
+        box.checked = listed ? listed.includes(box.dataset.slot) : true;
+      });
+    };
+    const current = () => {
+      const out = {};
+      PLANNER_DAYS.forEach(([day]) => { out[day] = []; });
+      boxes.forEach((box) => {
+        if (box.checked) out[box.dataset.day].push(box.dataset.slot);
+      });
+      return out;
+    };
+    show(data.kv[kvKey]?.value);
+
+    boxes.forEach((box) => box.addEventListener("change", async () => {
+      try {
+        const result = await king.fetchJSON(`/api/settings/kv/${kvKey}`, {
+          method: "PATCH", body: JSON.stringify({ value: current() }),
+        });
+        data.kv[kvKey] = { value: result.value, is_default: false };
+        decorateSectionHeaders();
+      } catch (error) {
+        box.checked = !box.checked;
+        king.toast(error.message, "error");
+      }
+    }));
+    reset.addEventListener("click", async () => {
+      try {
+        const result = await king.fetchJSON(`/api/settings/kv/${kvKey}/reset`, {
+          method: "POST", body: "{}",
+        });
+        data.kv[kvKey] = { value: result.value, is_default: true };
+        show(result.value);
+        king.toast("Reset to default.", "success");
+        decorateSectionHeaders();
+      } catch (error) { king.toast(error.message, "error"); }
     });
   }
 

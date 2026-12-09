@@ -5,7 +5,7 @@ import sqlite3
 import sys
 import tempfile
 import unittest
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -21,6 +21,7 @@ os.environ["DB_BACKUP_DIR"] = str(_DATA / "backups")
 os.environ["APP_ENV_PATH"] = str(_DATA / "app.env")
 os.environ["NUTRITION_DB"] = str(_DATA / "nutrition.db")
 
+import clock
 import db
 import meal_service
 import prepared
@@ -29,6 +30,15 @@ from barcodes.gtin import parse as parse_barcode
 from pantry import dao as pantry_dao
 from planner import solver
 from recipes import dao as recipes_dao
+
+
+# The planner tests below plan the week of Monday 2026-07-20. The planner
+# never plans days before the household's today (B1 step 6), so they run
+# with the clock on that Monday morning (Europe/Dublin, the default zone).
+PLAN_WEEK_NOW = datetime(2026, 7, 20, 8, 0, tzinfo=timezone.utc)
+on_plan_week_monday = mock.patch.object(
+    clock, "_utcnow", new=lambda: PLAN_WEEK_NOW
+)
 
 
 def reset_database() -> None:
@@ -680,6 +690,7 @@ class DataTrustTests(unittest.TestCase):
         self.assertEqual(recipe["last_cooked_at"], last_cooked)
         self.assertEqual(recipe["legacy_last_cooked_at"], last_cooked)
 
+    @on_plan_week_monday
     def test_proposal_does_not_change_plan_and_preserves_manual_slot(self):
         manual = add_recipe("Manual dinner")
         add_recipe("Breakfast", "breakfast", 0)
@@ -719,6 +730,7 @@ class DataTrustTests(unittest.TestCase):
         self.assertEqual(row["servings"], 2)
         self.assertEqual(row["origin"], "manual")
 
+    @on_plan_week_monday
     def test_stale_proposal_is_rejected(self):
         add_recipe("Dinner")
         proposal = solver.create_proposal("2026-07-20")
@@ -730,6 +742,7 @@ class DataTrustTests(unittest.TestCase):
                 proposal["proposal_id"], proposal["expected_version"]
             )
 
+    @on_plan_week_monday
     def test_proposal_detects_change_during_generation(self):
         add_recipe("Dinner")
         original = solver.plan_week
@@ -746,6 +759,7 @@ class DataTrustTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "while the proposal"):
                 solver.create_proposal("2026-07-20")
 
+    @on_plan_week_monday
     def test_favorite_max_once_per_week_is_enforced(self):
         favorite = add_recipe("Favorite dinner")
         db._conn().execute(
@@ -764,10 +778,11 @@ class DataTrustTests(unittest.TestCase):
             item["recipe_id"]
             for slots in proposal["plan"].values()
             for item in slots.values()
-            if item is not None
+            if item is not None and not item.get("empty")
         ]
         self.assertEqual(picked.count(favorite), 1)
 
+    @on_plan_week_monday
     def test_feedback_round_trip_and_rating_changes_planner_ranking(self):
         neutral = add_recipe("Neutral dinner")
         preferred = add_recipe("Preferred dinner")
@@ -801,6 +816,7 @@ class DataTrustTests(unittest.TestCase):
         self.assertEqual(listed[preferred]["rating"], 5)
         self.assertEqual(listed[preferred]["preference"], "make_again")
 
+    @on_plan_week_monday
     def test_avoided_recipe_is_never_planner_eligible(self):
         avoided = add_recipe("Avoided dinner")
         available = add_recipe("Available dinner")
@@ -815,11 +831,12 @@ class DataTrustTests(unittest.TestCase):
             item["recipe_id"]
             for slots in proposal["plan"].values()
             for item in slots.values()
-            if item is not None
+            if item is not None and not item.get("empty")
         ]
         self.assertNotIn(avoided, picked)
         self.assertIn(available, picked)
 
+    @on_plan_week_monday
     def test_training_placeholder_is_replaceable_and_flag_reaches_all_slots(self):
         for slot in ("breakfast", "lunch", "dinner", "snack"):
             add_recipe(f"Training {slot}", slot, 0)

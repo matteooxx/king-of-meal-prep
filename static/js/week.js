@@ -12,6 +12,11 @@
   let selected = null;
   let proposal = null;
   let recipes = null;
+  // Swap (B1 step 12): the slot whose alternatives the Swap dialog shows,
+  // {date, slot, version}, or null once it is closed; and whether a choice
+  // is being saved.
+  let swapping = null;
+  let swapSaving = false;
 
   async function load(start) {
     currentStart = start;
@@ -28,6 +33,9 @@
     const days = Array.from({ length: 7 }, (_, index) => king.addDays(data.start, index));
     $("weekSub").textContent = `Week of ${data.start} to ${king.addDays(data.start, 6)}`;
 
+    const totals = data.totals || {};
+    const dayTotal = (day) => king.escapeHTML(king.nutritionTotalsText(totals.days?.[day]));
+
     let grid = `<div class="week-grid desktop-only"><div class="week-slot-head"></div>`;
     days.forEach((day, index) => {
       const current = day === today ? " today" : "";
@@ -39,20 +47,43 @@
         grid += cellHTML(day, slot, data.plan[day]?.[slot] || null);
       });
     });
+    grid += `<div class="week-slot-head">Total</div>${days.map((day) =>
+      `<div class="week-total-cell num">${dayTotal(day)}</div>`).join("")}`;
     grid += "</div>";
 
     const mobile = `<div class="week-day-list mobile-only">${days.map((day, index) => `
       <section class="week-day-section${day === today ? " today" : ""}">
         <h2>${DAYS[index]} <span class="num">${day.slice(8)}</span></h2>
+        <p class="week-total-line num">${dayTotal(day)}</p>
         ${SLOTS.map((slot) => mobileCellHTML(
           day, slot, data.plan[day]?.[slot] || null
         )).join("")}
       </section>`).join("")}</div>`;
 
-    $("weekRoot").innerHTML = grid + mobile;
+    const weekLine = totals.week
+      ? `<p class="week-total-line num"><strong>Week</strong> ${king.escapeHTML(king.nutritionTotalsText(totals.week))}</p>`
+      : "";
+
+    $("weekRoot").innerHTML = weekLine + grid + mobile;
     $("weekRoot").querySelectorAll("[data-week-cell]").forEach((button) => {
       button.addEventListener("click", () => openActions(button));
     });
+    $("weekRoot").querySelectorAll("[data-week-swap]").forEach((button) => {
+      button.addEventListener("click", () => openSwap(button.dataset.date, button.dataset.slot));
+    });
+  }
+
+  // A planned meal from today on can be swapped (the server refuses the
+  // past and cooked meals).
+  function swappable(date, cell) {
+    return Boolean(cell?.recipe_id) && cell.status === "planned" && date >= king.isoToday();
+  }
+
+  function swapButtonHTML(date, slot, cell) {
+    if (!swappable(date, cell)) return "";
+    return `<button type="button" class="week-swap-btn" data-week-swap ` +
+      `data-date="${king.escapeHTML(date)}" data-slot="${king.escapeHTML(slot)}" ` +
+      `aria-label="${king.escapeHTML(`Swap ${date} ${SLOT_LABELS[slot]}: ${cell.name || "recipe"}`)}">Swap</button>`;
   }
 
   function statusText(cell) {
@@ -64,7 +95,7 @@
       flags.push(`${king.formatNumber(cell.prepared_portions)} ready`);
     }
     return flags.join(" · ") ||
-      `${cell.kcal || 0} kcal · ${king.formatNumber(cell.servings || 1)} portion${Number(cell.servings || 1) === 1 ? "" : "s"}`;
+      `${king.nutritionValue(cell.kcal)} kcal · ${king.formatNumber(cell.servings || 1)} portion${Number(cell.servings || 1) === 1 ? "" : "s"}`;
   }
 
   function cellAttrs(date, slot, cell) {
@@ -79,19 +110,20 @@
       cell?.status === "cooked" ? "cooked" : "",
       cell?.locked ? "locked" : "",
     ].filter(Boolean).join(" ");
-    return `<button type="button" class="${classes}" ${cellAttrs(date, slot, cell)}
+    const swap = swapButtonHTML(date, slot, cell);
+    return `<div class="week-cell-wrap${swap ? " has-swap" : ""}"><button type="button" class="${classes}" ${cellAttrs(date, slot, cell)}
       aria-label="${king.escapeHTML(`${date} ${SLOT_LABELS[slot]}: ${cell?.name || "empty"}`)}">
       <span class="recipe-name">${king.escapeHTML(cell?.name || "Choose")}</span>
       <span class="kcal">${king.escapeHTML(statusText(cell))}</span>
-    </button>`;
+    </button>${swap}</div>`;
   }
 
   function mobileCellHTML(date, slot, cell) {
-    return `<button type="button" class="week-mobile-cell" ${cellAttrs(date, slot, cell)}>
+    return `<div class="week-mobile-row"><button type="button" class="week-mobile-cell" ${cellAttrs(date, slot, cell)}>
       <span class="slot-label">${SLOT_LABELS[slot]}</span>
       <span class="week-mobile-meal">${king.escapeHTML(cell?.name || "Choose recipe")}</span>
       <span class="dim">${king.escapeHTML(statusText(cell))}</span>
-    </button>`;
+    </button>${swapButtonHTML(date, slot, cell)}</div>`;
   }
 
   function selectedCell() {
@@ -106,7 +138,7 @@
     const cell = selectedCell();
     $("cellActionTitle").textContent = `${selected.date} · ${SLOT_LABELS[selected.slot]}`;
     $("cellActionName").textContent = cell?.name || "Empty slot";
-    $("cellChooseBtn").textContent = cell ? "Swap recipe" : "Choose recipe";
+    $("cellChooseBtn").textContent = cell ? "Change recipe" : "Choose recipe";
     $("cellOpenBtn").hidden = !cell?.recipe_id;
     $("cellCookBtn").hidden = !cell?.recipe_id || cell.status === "cooked";
     $("cellSkipBtn").hidden = !cell?.recipe_id || cell.status === "skipped";
@@ -129,10 +161,27 @@
   async function patchSelected(payload) {
     const cell = selectedCell();
     if (cell?.version) payload.expected_version = cell.version;
-    const result = await king.fetchJSON(
-      `/api/plan/${selected.date}/${selected.slot}`,
-      { method: "PATCH", body: JSON.stringify(payload) }
-    );
+    let result;
+    try {
+      result = await king.fetchJSON(
+        `/api/plan/${selected.date}/${selected.slot}`,
+        { method: "PATCH", body: JSON.stringify(payload) }
+      );
+    } catch (error) {
+      if (error.status === 409) {
+        // The slot changed since the week was loaded (or the change
+        // conflicts with it): close the dialogs and show the week as it is
+        // now. The caller still shows the error.
+        king.closeModal("cellActionModal");
+        king.closeModal("recipePickerModal");
+        try {
+          await load(currentStart);
+        } catch {
+          // The conflict is what the user needs to see, not the reload.
+        }
+      }
+      throw error;
+    }
     king.closeModal("cellActionModal");
     await load(currentStart);
     return result;
@@ -229,6 +278,78 @@
     });
   }
 
+  // --- Swap: the planner's best alternatives for one planned meal -------
+
+  async function openSwap(date, slot) {
+    if (swapSaving) return;
+    const cell = currentData?.plan?.[date]?.[slot] || null;
+    const request = { date, slot, version: cell?.version || null };
+    swapping = request;
+    $("swapTitle").textContent = `Swap · ${date} · ${SLOT_LABELS[slot] || slot}`;
+    $("swapCurrent").textContent = cell?.name ? `Now: ${cell.name}` : "";
+    $("swapList").innerHTML = '<p class="dim">Loading...</p>';
+    king.openModal("swapModal");
+    try {
+      const data = await king.fetchJSON(
+        `/api/plan/${encodeURIComponent(date)}/${encodeURIComponent(slot)}/alternatives`
+      );
+      if (swapping !== request) return;   // closed, or another slot opened
+      $("swapList").innerHTML = king.swapAlternativesHTML(data);
+      $("swapList").querySelectorAll("[data-swap-rid]").forEach((button) => {
+        button.addEventListener("click", () => chooseSwap(request, button));
+      });
+    } catch (error) {
+      if (swapping !== request) return;
+      $("swapList").innerHTML =
+        `<p class="result err">${king.escapeHTML(error.message)}</p>`;
+    }
+  }
+
+  async function chooseSwap(request, button) {
+    if (swapSaving || swapping !== request) return;
+    const recipeId = Number(button.dataset.swapRid);
+    if (!Number.isInteger(recipeId) || recipeId < 1) return;
+    swapSaving = true;
+    const buttons = [...$("swapList").querySelectorAll("[data-swap-rid]")];
+    buttons.forEach((item) => { item.disabled = true; });
+    try {
+      // The existing slot PATCH: the row becomes a manual choice.
+      const payload = { recipe_id: recipeId };
+      if (request.version) payload.expected_version = request.version;
+      await king.fetchJSON(
+        `/api/plan/${encodeURIComponent(request.date)}/${encodeURIComponent(request.slot)}`,
+        { method: "PATCH", body: JSON.stringify(payload) }
+      );
+      swapping = null;
+      king.closeModal("swapModal");
+      king.toast("Meal swapped.", "success");
+      await load(currentStart);
+    } catch (error) {
+      if (error.status === 409) {
+        // The slot changed since the week was loaded: the alternatives may
+        // be stale, so close the dialog and show the week as it is now.
+        swapping = null;
+        king.closeModal("swapModal");
+        king.toast(error.message, "error");
+        try {
+          await load(currentStart);
+        } catch {
+          // The conflict toast stays the message; never an unhandled rejection.
+        }
+      } else {
+        buttons.forEach((item) => { item.disabled = false; });
+        king.toast(error.message, "error");
+      }
+    } finally {
+      swapSaving = false;
+    }
+  }
+
+  function closeSwap() {
+    swapping = null;
+    king.closeModal("swapModal");
+  }
+
   async function reviewProposal() {
     const button = $("planWeekBtn");
     button.disabled = true;
@@ -241,7 +362,7 @@
       let preserved = 0;
       Object.values(proposal.plan || {}).forEach((slots) => {
         Object.values(slots).forEach((item) => {
-          if (!item) return;
+          if (!item || item.empty) return;
           if (item.preserved) preserved++;
           else generated++;
         });
@@ -323,6 +444,10 @@
     });
 
     $("recipePickerClose").addEventListener("click", () => king.closeModal("recipePickerModal"));
+    $("swapClose").addEventListener("click", closeSwap);
+    // Closed any way (Escape, backdrop, the X): forget the slot, so a late
+    // answer is dropped.
+    $("swapModal").addEventListener("king:modalclose", () => { swapping = null; });
     $("recipePickerSearch").addEventListener("input", renderRecipePicker);
     $("weekProposalClose").addEventListener("click", () => king.closeModal("weekProposalModal"));
     $("weekProposalCancel").addEventListener("click", () => king.closeModal("weekProposalModal"));

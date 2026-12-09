@@ -523,6 +523,15 @@ KV_DEFAULTS: dict[str, object] = {
     "training_delta_per_slot": None,
     "weekday_set": ["mon", "tue", "wed", "thu", "fri"],
     "setup_completed_at": None,
+    # {"<recipe_id>": ["<allergy term>", ...]}: allergy terms lifted for
+    # that saved recipe only (planner/solver.load_allergy_exceptions).
+    "allergy_exceptions": {},
+    # Weekday -> the meal slots the planner fills (planner/solver
+    # .load_planner_slots). Default: all four, every day [owner O7].
+    "planner_slots": {
+        day: ["breakfast", "lunch", "dinner", "snack"]
+        for day in ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
+    },
 }
 
 
