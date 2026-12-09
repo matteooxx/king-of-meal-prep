@@ -33,7 +33,7 @@ RUN useradd -r -u 1000 -m -d /home/king king
 RUN install -d -m 0700 -o king -g king /data/runtime
 
 WORKDIR /app
-COPY --chown=king:king *.py .
+COPY --chown=king:king *.py ./
 COPY --chown=king:king static/ static/
 COPY --chown=king:king templates/ templates/
 COPY --chown=king:king nutrition/ nutrition/
