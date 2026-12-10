@@ -1,7 +1,8 @@
 """Static EN→IT dictionary for ~300 common cooking terms.
 
-Used as the first-line lookup in i18n/translate.py. Misses go to Gemini
-Flash and the result is cached forever in the translations table.
+Used as the first-line lookup in i18n/translate.py. Misses go to the AI
+task translate_terms and the result is cached forever in the translations
+table.
 """
 from __future__ import annotations
 

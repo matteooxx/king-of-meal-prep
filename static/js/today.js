@@ -27,7 +27,7 @@
             <div class="momentum-num num">1</div>
             <div class="momentum-body">
               <strong>Add 5–10 recipes.</strong>
-              <p class="dim">Paste a URL — recipe-scrapers handles ~500 cooking sites. Or generate one with Gemini.</p>
+              <p class="dim">Paste a URL — recipe-scrapers handles ~500 cooking sites. Or generate one with AI.</p>
               <div class="page-head-actions" style="margin-top: var(--sp-2);">
                 <a class="btn btn-primary" href="/recipes">+ Add recipes</a>
               </div>

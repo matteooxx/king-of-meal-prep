@@ -51,8 +51,8 @@
         <span class="dim">Import from notes, email, or chat.</span>
       </button>
       <button class="add-option" data-mode="generate">
-        <strong>Generate with Gemini</strong>
-        <span class="dim">Pro model · 5/day cap · describe what you want</span>
+        <strong>Generate with AI</strong>
+        <span class="dim">Quality model · 5/day cap · describe what you want</span>
       </button>
     </div>
     <div style="margin-top: var(--sp-4); text-align: right;">
@@ -72,7 +72,7 @@
         <input type="url" id="urlInput" placeholder="https://…" style="flex:1;">
         <button class="btn btn-primary" id="urlImportBtn" type="button">Import</button>
       </div>
-      <p class="hint">Tries recipe-scrapers first; falls back to Gemini when needed.</p>
+      <p class="hint">Tries recipe-scrapers first; falls back to AI when needed.</p>
       <div class="result" id="urlResult"></div>
     </div>
 
@@ -80,6 +80,7 @@
       <label for="genPromptInput">What kind of recipe?</label>
       <input type="text" id="genPromptInput" maxlength="2000"
              placeholder="High-protein chicken dinner under 30 minutes">
+      <p class="hint" id="genSentTo" aria-live="polite"></p>
       <div class="page-head-actions" style="margin-top: var(--sp-2);">
         <button class="btn btn-primary" id="genGoBtn" type="button">Generate</button>
       </div>

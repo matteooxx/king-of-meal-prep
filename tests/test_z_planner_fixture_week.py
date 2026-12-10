@@ -23,20 +23,16 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import os
+import sys
 from pathlib import Path
-import tempfile
 import unittest
 from unittest import mock
 
 
-_FALLBACK = None
-if "DB_PATH" not in os.environ:
-    _FALLBACK = tempfile.TemporaryDirectory()
-    _ROOT = Path(_FALLBACK.name)
-    os.environ["DB_PATH"] = str(_ROOT / "data.db")
-    os.environ["DB_BACKUP_DIR"] = str(_ROOT / "backups")
-    os.environ["APP_ENV_PATH"] = str(_ROOT / "app.env")
-    os.environ["NUTRITION_DB"] = str(_ROOT / "nutrition.db")
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _db_guard import data_dir  # noqa: E402  (tests/_db_guard.py)
+
+_ROOT = data_dir()  # refuses a DB_PATH outside the temporary directory
 os.environ.setdefault("SECRET_KEY", "unit-test-secret-key-not-for-production")
 
 import config

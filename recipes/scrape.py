@@ -2,7 +2,7 @@
 
 recipe-scrapers covers ~500 cooking sites natively. When it returns nothing
 useful (unsupported site, paywall, 404, layout shift) we return None and the
-caller falls back to recipes/llm.py (Gemini Flash parser).
+caller falls back to recipes/ai_import.py (the AI task recipe_import_page).
 
 We never raise: any exception becomes None + a log line so the caller's
 error path is uniform.

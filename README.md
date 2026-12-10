@@ -43,7 +43,8 @@ in place, and the private vulnerability reporting process.
   portion, and supports consuming one portion directly from the pantry.
 - Maintains reversible pantry and prepared-portion ledgers when a cooked meal
   is undone.
-- Imports recipes from a URL, pasted text, or Gemini-assisted generation.
+- Imports recipes from a URL or pasted text, or generates one with an optional
+  AI provider (Gemini).
 - Reviews every recipe ingredient's amount, unit, food match, nutrient source,
   and counted/not-counted state before saving.
 - Creates a future-only shopping list, subtracts pantry and prepared stock,
@@ -68,7 +69,8 @@ in place, and the private vulnerability reporting process.
 - Server-rendered HTML with plain JavaScript and CSS
 - Docker or Docker Compose for deployment
 - Local USDA/Open Food Facts nutrition index
-- Optional Gemini integration
+- Optional AI integration (Gemini) for recipe generation, page import, and
+  translation
 
 The full architecture, data model, operations, and recovery procedures are in
 [`docs/HANDBOOK.md`](docs/HANDBOOK.md).

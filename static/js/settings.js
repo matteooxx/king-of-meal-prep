@@ -283,77 +283,272 @@
         }
       });
     },
-    secrets: (body) => {
-      const env = data.env;
-      const row = (k, secret = false) => {
-        const meta = secret ? (env[k]?.set ? `set · ${env[k].length} chars` : "not set")
-                            : (env[k]?.value ? "" : "not set");
-        return `<div class="kv-row"><span class="key">${k}</span>` +
-               `<input type="${secret?"password":"text"}" id="sec_${k}" value="${secret?"":king.escapeHTML(env[k]?.value||"")}" placeholder="${meta}"></div>`;
-      };
-      body.innerHTML = `
-        ${row("GEMINI_API_KEY", true)}
-        <div style="display:flex; gap:.5rem; align-items:center; margin: var(--sp-2) 0;">
-          <button class="btn" data-act="test-gemini">Test Gemini key</button>
-          <span class="result" data-result="test-gemini"></span>
-        </div>
-        <div style="margin-top: var(--sp-3);">
-          <button class="btn btn-primary" data-act="secrets-save">Save</button>
-        </div>
-        <div class="result" id="secretsResult"></div>`;
-      // Test button: hits the saved key OR the value typed in the input
-      // (untyped → "" → backend falls back to saved env var).
-      body.querySelector('[data-act="test-gemini"]').addEventListener("click", async (e) => {
-        const out = body.querySelector('[data-result="test-gemini"]');
-        const typed = body.querySelector("#sec_GEMINI_API_KEY")?.value || "";
-        e.target.disabled = true;
-        out.className = "result"; out.textContent = "Testing…";
-        try {
-          const r = await king.fetchJSON("/api/settings/test/gemini", {
-            method: "POST",
-            body: JSON.stringify(typed ? { key: typed } : {}),
-          });
-          out.textContent = r.message;
-          out.className = "result " + (r.ok ? "ok" : "err");
-        } catch (err) {
-          out.textContent = `Network error: ${err.message}`;
-          out.className = "result err";
-        } finally {
-          e.target.disabled = false;
-        }
-      });
-      body.querySelector('[data-act="secrets-save"]').addEventListener("click", async () => {
-        const payload = {};
-        ["GEMINI_API_KEY"].forEach((k) => {
-          const el = body.querySelector(`#sec_${k}`);
-          if (el && el.value !== "") payload[k] = el.value;
-        });
-        try {
-          const r = await king.fetchJSON("/api/settings/secrets", { method:"PATCH", body: JSON.stringify(payload) });
-          data.env = r.env || data.env;
-          king.toast(r.persisted ? "Saved." : "Saved (in-memory only — disk write failed).", r.persisted ? "success" : "error");
-          renderers.secrets(body);
-        } catch (e) { king.toast(e.message, "error"); }
-      });
-    },
-    llm: (body) => {
-      body.innerHTML = `<p class="dim">Loading…</p>`;
-      king.fetchJSON("/api/llm/budget").then(d => {
-        const fmt = (rows) => {
-          if (!rows.length) return `<p class="dim">No calls.</p>`;
-          return `<table style="width:100%; border-collapse: collapse; font-size: var(--fs-sm);">
-            <thead><tr><th style="text-align:left; padding: 4px;">model</th><th style="text-align:left; padding: 4px;">status</th><th style="text-align:right; padding: 4px;">calls</th><th style="text-align:right; padding: 4px;">in tok</th><th style="text-align:right; padding: 4px;">out tok</th></tr></thead>
-            <tbody>${rows.map(r => `<tr style="border-top:1px dotted var(--hairline);"><td style="padding:4px;">${king.escapeHTML(r.model)}</td><td style="padding:4px;">${king.escapeHTML(r.status)}</td><td class="num" style="text-align:right; padding:4px;">${r.n}</td><td class="num" style="text-align:right; padding:4px;">${r.in_t}</td><td class="num" style="text-align:right; padding:4px;">${r.out_t}</td></tr>`).join("")}</tbody>
-          </table>`;
-        };
-        body.innerHTML = `
-          <p class="eyebrow">Today</p>${fmt(d.today)}
-          <p class="eyebrow" style="margin-top: var(--sp-3);">Last 7 days</p>${fmt(d.week)}
-          <p class="eyebrow" style="margin-top: var(--sp-3);">Last 30 days</p>${fmt(d.month)}
-          <p class="hint" style="margin-top: var(--sp-3);">Recipe generation is capped at 5/day. Translations, scrape-fallback, and the daily total are uncapped (free-tier limit applies).</p>`;
-      }).catch(e => { body.innerHTML = `<p class="result err">${king.escapeHTML(e.message)}</p>`; });
-    },
+    "ai-providers": (body) => renderAIProviders(body),
+    "ai-activity": (body) => renderAIActivity(body),
   };
+
+  // ---- AI providers and AI activity (plan §3.8, R1.8) ----
+  // Labels and models are owner data: drawn with textContent only. Every
+  // message shown comes from the server's fixed sentences.
+
+  const AI_TASK_LABELS = {
+    recipe_generate: "Recipe generation",
+    recipe_import_page: "URL import",
+    translate_terms: "Translations",
+  };
+  const AI_ROLES = ["fast", "quality", "vision"];
+  const AI_STATE_TEXT = {
+    closed: "ready",
+    half_open: "ready (retrying after failures)",
+    open: "paused after failures",
+    misconfigured: "key or model refused: change its settings or run Test",
+    no_key: "no key",
+    disabled: "disabled",
+    unsupported: "not supported in this version",
+    boundary_violation: "blocked: its address changed",
+  };
+
+  function el(tag, props = {}, children = []) {
+    const node = document.createElement(tag);
+    Object.entries(props).forEach(([k, v]) => {
+      if (k === "text") node.textContent = v;
+      else if (k === "className") node.className = v;
+      else if (k === "dataset") Object.assign(node.dataset, v);
+      else node.setAttribute(k, v);
+    });
+    children.forEach((c) => node.appendChild(c));
+    return node;
+  }
+
+  function aiTaskLabel(name) { return AI_TASK_LABELS[name] || name; }
+
+  async function renderAIProviders(body) {
+    body.replaceChildren(el("p", { className: "dim", text: "Loading…" }));
+    let providers, status;
+    try {
+      [providers, status] = await Promise.all([
+        king.fetchJSON("/api/ai/providers"),
+        king.fetchJSON("/api/ai/status"),
+      ]);
+    } catch (e) {
+      body.replaceChildren(el("p", { className: "result err", text: e.message }));
+      return;
+    }
+    body.replaceChildren();
+    const gemini = providers.providers.find((p) => p.kind === "gemini");
+    renderGeminiKey(body, gemini);
+    body.appendChild(el("hr", { className: "hr-dotted" }));
+    body.appendChild(el("p", { className: "eyebrow", text: "Providers" }));
+    const list = el("div", { dataset: { aiProviders: "" } });
+    providers.providers.forEach((p) => list.appendChild(providerCard(p, body)));
+    body.appendChild(list);
+    // Release 2 (plan R2.6, owner H6) adds the local-only hint here, once a
+    // local provider can exist; with Gemini alone it would switch AI off.
+    body.appendChild(el("p", { className: "eyebrow", text: "Status" }));
+    const tasks = el("ul", { dataset: { aiStatus: "" } });
+    Object.entries(status.tasks).forEach(([name, t]) => {
+      const line = t.state === "ready"
+        ? `ready · Sent to: ${t.provider}`
+        : `${t.state} · ${t.message || ""}`;
+      tasks.appendChild(el("li", { text: `${aiTaskLabel(name)}: ${line}` }));
+    });
+    body.appendChild(tasks);
+  }
+
+  function renderGeminiKey(body, gemini) {
+    const env = data.env || {};
+    const meta = env.GEMINI_API_KEY?.set
+      ? `set · ${env.GEMINI_API_KEY.length} chars` : "not set";
+    const input = el("input", { type: "password", id: "sec_GEMINI_API_KEY",
+                                placeholder: meta, autocomplete: "off" });
+    body.appendChild(el("div", { className: "kv-row" }, [
+      el("span", { className: "key", text: "GEMINI_API_KEY" }), input,
+    ]));
+    const testBtn = el("button", { className: "btn", type: "button",
+                                   dataset: { act: "test-gemini" }, text: "Test Gemini key" });
+    const out = el("span", { className: "result", dataset: { result: "test-gemini" } });
+    body.appendChild(el("div", { style: "display:flex; gap:.5rem; align-items:center; margin: var(--sp-2) 0;" },
+                        [testBtn, out]));
+    const saveBtn = el("button", { className: "btn btn-primary", type: "button",
+                                   dataset: { act: "secrets-save" }, text: "Save key" });
+    body.appendChild(el("div", { style: "margin-top: var(--sp-2);" }, [saveBtn]));
+    body.appendChild(el("p", { className: "hint",
+      text: "The key is kept in app.env and never shown again. Test checks the typed key, or the saved key when the field is empty." }));
+    // A typed key is tested before it is saved (the deprecated
+    // /api/settings/test/gemini, as in the setup wizard); an empty field
+    // tests the saved key through the provider's own Test.
+    testBtn.addEventListener("click", async () => {
+      const typed = input.value;
+      testBtn.disabled = true;
+      out.className = "result"; out.textContent = "Testing…";
+      try {
+        const r = typed || !gemini
+          ? await king.fetchJSON("/api/settings/test/gemini", {
+              method: "POST", body: JSON.stringify(typed ? { key: typed } : {}) })
+          : await king.fetchJSON(`/api/ai/providers/${gemini.id}/test`, {
+              method: "POST", body: "{}" });
+        out.textContent = r.message;
+        out.className = "result " + (r.ok ? "ok" : "err");
+      } catch (err) {
+        // A server sentence (e.g. the 429 one) is shown as is; anything
+        // else (no answer, a proxy's non-JSON 5xx) reads as a network error.
+        out.textContent = err.data?.error ? err.message : `Network error: ${err.message}`;
+        out.className = "result err";
+      } finally {
+        testBtn.disabled = false;
+      }
+    });
+    saveBtn.addEventListener("click", async () => {
+      const payload = {};
+      if (input.value !== "") payload.GEMINI_API_KEY = input.value;
+      try {
+        const r = await king.fetchJSON("/api/settings/secrets", { method: "PATCH", body: JSON.stringify(payload) });
+        data.env = r.env || data.env;
+        king.toast(r.persisted ? "Saved." : "Saved (in-memory only — disk write failed).", r.persisted ? "success" : "error");
+        renderAIProviders(body);
+      } catch (e) { king.toast(e.message, "error"); }
+    });
+  }
+
+  function providerCard(p, sectionBody) {
+    const card = el("div", { className: "data-tool", dataset: { providerId: String(p.id) } });
+    const head = el("p", {}, [el("strong", { text: p.label })]);
+    head.appendChild(document.createTextNode(
+      ` · ${p.kind} · ${p.locality === "hosted" ? "internet" : "local network"}` +
+      ` · ${AI_STATE_TEXT[p.state] || p.state}` +
+      (p.state === "no_key" ? "" : ` · key ${p.key_set ? "set" : "not set"}`)));
+    card.appendChild(head);
+
+    const enabled = el("input", { type: "checkbox", dataset: { field: "enabled" } });
+    enabled.checked = !!p.enabled;
+    card.appendChild(el("div", { className: "kv-row" }, [
+      el("span", { className: "key", text: "enabled" }), enabled]));
+    const priority = el("input", { type: "number", min: "1", max: "1000", step: "1",
+                                   dataset: { field: "priority" } });
+    priority.value = p.priority;
+    card.appendChild(el("div", { className: "kv-row" }, [
+      el("span", { className: "key", text: "priority (1 is tried first)" }), priority]));
+    const models = {}, caps = {};
+    AI_ROLES.forEach((role) => {
+      models[role] = el("input", { type: "text", maxlength: "128", dataset: { model: role } });
+      models[role].value = p.models[role] || "";
+      card.appendChild(el("div", { className: "kv-row" }, [
+        el("span", { className: "key", text: `${role} model` }), models[role]]));
+    });
+    AI_ROLES.forEach((role) => {
+      caps[role] = el("input", { type: "number", min: "0", step: "1",
+                                 placeholder: "no cap", dataset: { cap: role } });
+      caps[role].value = p.daily_caps[role] ?? "";
+      card.appendChild(el("div", { className: "kv-row" }, [
+        el("span", { className: "key", text: `${role} calls per day` }), caps[role]]));
+    });
+    const save = el("button", { className: "btn btn-primary", type: "button",
+                                dataset: { act: "provider-save" }, text: "Save" });
+    const test = el("button", { className: "btn", type: "button",
+                                dataset: { act: "provider-test" }, text: "Test" });
+    const out = el("span", { className: "result" });
+    card.appendChild(el("div", { style: "display:flex; gap:.5rem; align-items:center; margin-top: var(--sp-2);" },
+                        [save, test, out]));
+
+    save.addEventListener("click", async () => {
+      const payload = { enabled: enabled.checked, models: {}, daily_caps: {} };
+      const prio = Number(priority.value);
+      payload.priority = Number.isInteger(prio) ? prio : priority.value;
+      AI_ROLES.forEach((role) => {
+        const m = models[role].value.trim();
+        payload.models[role] = m || null;
+        const c = caps[role].value.trim();
+        payload.daily_caps[role] = c === "" ? null : (Number.isInteger(Number(c)) ? Number(c) : c);
+      });
+      save.disabled = true;
+      try {
+        await king.fetchJSON(`/api/ai/providers/${p.id}`, {
+          method: "PATCH", body: JSON.stringify(payload) });
+        king.toast("Saved.", "success");
+        renderAIProviders(sectionBody);
+      } catch (e) {
+        out.className = "result err";
+        out.textContent = e.data?.field ? `${e.data.field}: ${e.message}` : e.message;
+      } finally { save.disabled = false; }
+    });
+    test.addEventListener("click", async () => {
+      test.disabled = true;
+      out.className = "result"; out.textContent = "Testing…";
+      try {
+        const r = await king.fetchJSON(`/api/ai/providers/${p.id}/test`, {
+          method: "POST", body: "{}" });
+        out.textContent = r.message;
+        out.className = "result " + (r.ok ? "ok" : "err");
+      } catch (e) {
+        out.textContent = e.data?.error ? e.message : `Network error: ${e.message}`;
+        out.className = "result err";
+      } finally { test.disabled = false; }
+    });
+    return card;
+  }
+
+  function activityTable(rows) {
+    if (!rows.length) return el("p", { className: "dim", text: "No calls." });
+    const table = el("table", { style: "width:100%; border-collapse: collapse; font-size: var(--fs-sm);" });
+    const cols = [["task", "left"], ["provider", "left"], ["where", "left"],
+                  ["status", "left"], ["calls", "right"], ["in tok", "right"], ["out tok", "right"]];
+    const headRow = el("tr");
+    cols.forEach(([name, align]) => headRow.appendChild(
+      el("th", { style: `text-align:${align}; padding: 4px;`, text: name })));
+    table.appendChild(el("thead", {}, [headRow]));
+    const tbody = el("tbody");
+    rows.forEach((r) => {
+      const where = r.locality === "hosted" ? "internet"
+        : r.locality === "none" ? "—" : "local network";
+      const status = r.status === "refused" && r.reason ? `refused (${r.reason})` : r.status;
+      // A refused run reached no provider: it has no token counts.
+      const refused = r.status === "refused";
+      const cells = [aiTaskLabel(r.task), r.provider || "—", where, status, String(r.n),
+                     refused ? "—" : String(r.in_t), refused ? "—" : String(r.out_t)];
+      const tr = el("tr", { style: "border-top:1px dotted var(--hairline);" });
+      cells.forEach((value, i) => tr.appendChild(el("td", {
+        className: i >= 4 ? "num" : "",
+        style: `padding:4px; text-align:${cols[i][1]};`, text: value })));
+      tbody.appendChild(tr);
+    });
+    table.appendChild(tbody);
+    return table;
+  }
+
+  async function renderAIActivity(body) {
+    body.replaceChildren(el("p", { className: "dim", text: "Loading…" }));
+    let d;
+    try { d = await king.fetchJSON("/api/ai/usage"); }
+    catch (e) {
+      body.replaceChildren(el("p", { className: "result err", text: e.message }));
+      return;
+    }
+    body.replaceChildren();
+    [["Today (UTC)", d.today], ["Last 7 days", d.week], ["Last 30 days", d.month]]
+      .forEach(([title, rows], i) => {
+        body.appendChild(el("p", { className: "eyebrow",
+          style: i ? "margin-top: var(--sp-3);" : "", text: title }));
+        body.appendChild(activityTable(rows));
+      });
+    body.appendChild(el("p", { className: "eyebrow", style: "margin-top: var(--sp-3);",
+                              text: "Daily limits" }));
+    const limits = el("ul", { dataset: { aiLimits: "" } });
+    d.tasks.forEach((t) => {
+      const text = t.daily_cap === null
+        ? `${aiTaskLabel(t.task)}: no limit of its own (each provider's ${t.role} cap applies)`
+        : `${aiTaskLabel(t.task)}: ${t.runs_today} of ${t.daily_cap} runs today (${t.role} model)`;
+      limits.appendChild(el("li", { text }));
+    });
+    d.providers.forEach((p) => {
+      const text = p.daily_cap === null
+        ? `${p.label} · ${p.role}: ${p.used_today} calls today, no cap`
+        : `${p.label} · ${p.role}: ${p.used_today} of ${p.daily_cap} calls today`;
+      limits.appendChild(el("li", { text }));
+    });
+    body.appendChild(limits);
+    body.appendChild(el("p", { className: "hint",
+      text: "Limits count UTC days. A run refused as busy or over a limit is listed as refused." }));
+  }
 
   // ---- helpers used by multiple renderers ----
 

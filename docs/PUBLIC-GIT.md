@@ -57,11 +57,20 @@ git grep -nEI \
   '(tailscale|truenas|/mnt/[^ ]+|10\.[0-9]+\.[0-9]+\.[0-9]+|192\.168\.|100\.(6[4-9]|[7-9][0-9])\.)'
 
 git log main -p --all-match -G \
-  '(ADMIN_PASS_HASH=.+|GEMINI_API_KEY=.+|SMTP_PASS=.+|SECRET_KEY=.+)'
+  '(ADMIN_PASS_HASH=.+|GEMINI_API_KEY=.+|AI_PROVIDER_[0-9]+_API_KEY=.+|SMTP_PASS=.+|SECRET_KEY=.+)'
 ```
 
 Review every match; variable names, documentation, test-only values, and
 generic private-network defenses can be legitimate. Populated values are not.
+
+These searches look only for populated AI key values (in history), not for
+the AI key names or the provider host.
+`tests/test_z_ai_boundary.py` (rule e) fences them in production code: key
+names only under `ai/` and in the files `KEY_NAME_ALLOW` lists, each with a
+reason; the provider host only under `ai/`. Tests and Markdown are outside
+that test: review `git grep -nE 'GEMINI_API_KEY|AI_PROVIDER_|generativelanguage'`
+hits there by hand. Fixtures use obviously fake values; a real-looking key
+value is a finding.
 
 Run a dedicated scanner when available:
 

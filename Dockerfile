@@ -42,6 +42,7 @@ COPY --chown=king:king pantry/ pantry/
 COPY --chown=king:king planner/ planner/
 COPY --chown=king:king i18n/ i18n/
 COPY --chown=king:king barcodes/ barcodes/
+COPY --chown=king:king ai/ ai/
 COPY --chown=king:king scripts/init-local-env.py scripts/init-local-env.py
 COPY --chown=king:king scripts/restore-backup.py scripts/restore-backup.py
 

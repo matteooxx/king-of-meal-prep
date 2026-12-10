@@ -1,0 +1,606 @@
+"""Task declarations (final plan §3.1, §3.3, §3.4, §3.5).
+
+A feature never writes a prompt to a provider: it names a registered task
+and passes declared inputs. A task is declared once, in `ai/tasks/*.py`:
+
+    register(Task(
+        name="recipe_generate",
+        privacy=GENERIC,                       # or PERSONAL; no default
+        role="quality",                        # "fast" | "quality" | "vision"
+        inputs={"request": Spec("text", max=2000, origin=TYPED)},
+        needs=(),                              # household blocks, PERSONAL only
+        output_schema={...},                   # ai.schema subset
+        build=build,                           # inputs -> Prompt(system, user)
+        check=check,                           # (data, inputs) -> data
+        max_output_tokens=2048,
+        attempt_timeout_s=30, total_timeout_s=90,
+        daily_cap=5,                           # or UNLIMITED; no default
+        interactive=True,
+    ))
+
+Registration rejects (RegistrationError), so a bad declaration fails at
+import time and in the tests:
+- no privacy class, or one other than GENERIC/PERSONAL (Decision 4);
+- no output schema, or one outside the ai.schema subset, or one whose
+  numbers lack `minimum`/`maximum`, strings lack `maxLength` (enums
+  excepted) or arrays lack `maxItems` (bounded output, review #6);
+- an input without `Spec.max` (or, for a list, without `Spec.item_max`),
+  without a known origin, or of an unknown type;
+- no `daily_cap` (a positive integer, or the explicit UNLIMITED);
+- a GENERIC task with `needs` or with a HOUSEHOLD-origin input (§3.3,
+  Decision 3);
+- a missing builder, role, token limit or timeouts outside the 90 s total
+  budget (Decision 11); a duplicate name.
+The declaration is first copied read-only (each mapping read once); that
+copy is what is validated and stored.
+
+What a registered task guarantees to its caller (§3.4):
+- `prompt(inputs)`: only the declared inputs, each checked by type and
+  size, reach the builder; the builder returns a Prompt whose fixed text is
+  in `system` and whose data is in `user`. `Prompt.text()` joins the two
+  with SEPARATOR for a provider without a system role; for the three R1
+  tasks that join is byte for byte the single prompt sent before 3.2.0.
+- `output_schema` is stored read-only (mappings and tuples); `schema_for`
+  hands out a fresh plain copy, narrowed by `fit_schema` and re-checked
+  (subset and bounds), so no caller can loosen a registered schema.
+- `parse(reply_text, inputs)` / `accept(value, inputs)`: the reply is
+  validated against the task's schema for these inputs (`schema_for`), then
+  projected onto the declared properties (undeclared keys, at any depth,
+  never reach the caller), then given to the task's `check`, which may
+  normalise or raise CheckFailed. Both errors are InvalidOutput.
+
+Standard library and `ai.schema` only: no household imports (`db`, `app`,
+`settings`, `recipes`, `pantry`, `planner`, `i18n`, ...). Task modules
+import only the standard library and this module.
+"""
+from __future__ import annotations
+
+import dataclasses
+import importlib
+import math
+import re
+from dataclasses import dataclass
+from types import MappingProxyType
+from typing import Any, Callable, Mapping
+
+from ai.schema import InvalidOutput, SchemaError, check_schema, extract_json, validate
+
+__all__ = [
+    "CHECK_REASONS",
+    "FETCHED_PAGE",
+    "GENERIC",
+    "GENERIC_ORIGINS",
+    "HOUSEHOLD",
+    "INPUT_TYPES",
+    "MAX_TOTAL_TIMEOUT_S",
+    "MIN_ATTEMPT_S",
+    "MIN_TOTAL_TIMEOUT_S",
+    "ORIGINS",
+    "PERSONAL",
+    "PRIVACY_CLASSES",
+    "RECIPE_CONTENT",
+    "REGISTRY",
+    "RESERVE_WAIT_S",
+    "ROLES",
+    "SEPARATOR",
+    "TYPED",
+    "UNLIMITED",
+    "CheckFailed",
+    "InputError",
+    "InvalidOutput",
+    "Prompt",
+    "Registry",
+    "RegistrationError",
+    "Spec",
+    "Task",
+    "UnknownTask",
+    "generic_manifest",
+    "get",
+    "project",
+    "register",
+    "tasks",
+    "validate_task",
+]
+
+# ------------------------------------------------------------------ constants
+
+GENERIC = "generic"    # may go to any eligible provider
+PERSONAL = "personal"  # confirmed local providers only (§3.3)
+PRIVACY_CLASSES = frozenset({GENERIC, PERSONAL})
+
+ROLES = frozenset({"fast", "quality", "vision"})
+
+# Decision 11 / Step 0: no task's total budget exceeds 90 s.
+MAX_TOTAL_TIMEOUT_S = 90
+# The router's budget floor (ai/router.py, module docstring, Budget), kept
+# here so the registry can check it without importing the router. An
+# attempt needs at least MIN_ATTEMPT_S; a reservation can wait up to
+# RESERVE_WAIT_S for SQLite's write lock (db.py: PRAGMA busy_timeout =
+# 5000) and starts only with both left. A task whose total is below
+# MIN_TOTAL_TIMEOUT_S could never send, so it is not registered.
+MIN_ATTEMPT_S = 1.0
+RESERVE_WAIT_S = 5.0
+MIN_TOTAL_TIMEOUT_S = RESERVE_WAIT_S + MIN_ATTEMPT_S
+MAX_OUTPUT_TOKENS = 65536
+
+# Where an input's text comes from (§3.3 data classes). Every origin but
+# HOUSEHOLD is generic data.
+FETCHED_PAGE = "fetched_page"      # public page text fetched through safe_fetch
+RECIPE_CONTENT = "recipe_content"  # title, ingredient lines, steps, cuisine, times
+TYPED = "typed"                    # text typed into an AI request field (Decision 1)
+HOUSEHOLD = "household"            # feature-computed household data (Decision 3)
+GENERIC_ORIGINS = frozenset({FETCHED_PAGE, RECIPE_CONTENT, TYPED})
+ORIGINS = GENERIC_ORIGINS | {HOUSEHOLD}
+
+# Input types: "text" is a str of at most `max` characters; "text_list" is a
+# list of at most `max` strs, each of at most `item_max` characters.
+INPUT_TYPES = frozenset({"text", "text_list"})
+
+# Prompt.text() joins system and user text with this, for a provider (or a
+# structured-output rung) without a system role.
+SEPARATOR = "\n\n"
+
+_NAME_RE = re.compile(r"[a-z][a-z0-9_]{0,63}\Z")
+
+
+class _Unlimited:
+    """The explicit "no per-task daily cap" marker (§3.1). Only provider
+    caps per role apply to such a task."""
+
+    _instance: "_Unlimited | None" = None
+
+    def __new__(cls) -> "_Unlimited":
+        if cls._instance is None:
+            cls._instance = super().__new__(cls)
+        return cls._instance
+
+    def __repr__(self) -> str:
+        return "UNLIMITED"
+
+    def __copy__(self) -> "_Unlimited":
+        return self
+
+    def __deepcopy__(self, memo: dict) -> "_Unlimited":
+        return self
+
+
+UNLIMITED = _Unlimited()
+
+# ------------------------------------------------------------------- errors
+
+
+class RegistrationError(ValueError):
+    """A task declaration that breaks a registration rule (a code bug)."""
+
+
+class UnknownTask(KeyError):
+    """No task is registered under this name."""
+
+
+class InputError(ValueError):
+    """Inputs that do not match the task's declared Specs.
+
+    `field` names the declared input (or "inputs"); `reason` is a fixed
+    code. Neither contains input text."""
+
+    def __init__(self, field: str, reason: str) -> None:
+        self.field = field
+        self.reason = reason
+        super().__init__(f"{field}: {reason}")
+
+
+CHECK_REASONS = frozenset({
+    "blank",              # empty or whitespace-only after normalising
+    "line_break",         # a line break inside a single-line value
+    "control_character",  # NUL, other C0/C1 controls, format characters
+    "markup",             # '<' or '>' in a value that is never markup
+    "incomplete",         # a required part (ingredients, steps) is empty
+    "too_long",           # longer than the task's limit once normalised
+})
+
+
+class CheckFailed(InvalidOutput):
+    """A schema-valid reply that the task's `check` refuses.
+
+    An InvalidOutput, so a caller handling invalid output handles it too;
+    `reason` is one of CHECK_REASONS and `path` a JSON path (no reply
+    text)."""
+
+    def __init__(self, reason: str, path: str = "$") -> None:
+        if reason not in CHECK_REASONS:  # programming error, not bad output
+            raise SchemaError(f"unknown CheckFailed reason {reason!r}")
+        self.reason = reason
+        self.path = path
+        ValueError.__init__(self, f"{reason} at {path}")
+
+
+# ------------------------------------------------------------ declarations
+
+
+@dataclass(frozen=True)
+class Spec:
+    """One declared input: its type, size limit and origin (§3.1)."""
+
+    type: str
+    max: int | None = None
+    origin: str | None = None
+    item_max: int | None = None  # text_list only: characters per item
+
+
+@dataclass(frozen=True)
+class Prompt:
+    """What a builder returns: fixed instructions in `system`, data in
+    `user`."""
+
+    system: str
+    user: str
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.system, str) or not isinstance(self.user, str):
+            raise TypeError("Prompt.system and Prompt.user must be str")
+
+    def text(self) -> str:
+        """The single-message form, for a provider without a system role."""
+        return self.system + SEPARATOR + self.user
+
+
+@dataclass(frozen=True, kw_only=True)
+class Task:
+    """A task declaration (§3.1). Fields left as None are rejected by
+    registration, except `check` and `fit_schema`, which are optional."""
+
+    name: str
+    privacy: str | None = None
+    role: str | None = None
+    inputs: Mapping[str, Spec] | None = None
+    needs: tuple[str, ...] = ()
+    output_schema: Mapping[str, Any] | None = None
+    build: Callable[[Mapping[str, Any]], Prompt] | None = None
+    check: Callable[[Any, Mapping[str, Any]], Any] | None = None
+    # Optional per-call narrowing of output_schema (e.g. the array length of
+    # translate_terms); gets a deep copy of the schema and the inputs.
+    fit_schema: Callable[[dict, Mapping[str, Any]], Mapping[str, Any]] | None = None
+    max_output_tokens: int | None = None
+    attempt_timeout_s: float | None = None
+    total_timeout_s: float | None = None
+    daily_cap: Any = None
+    interactive: bool = True
+
+    # -- inputs and prompt
+
+    def check_inputs(self, inputs: Mapping[str, Any]) -> dict[str, Any]:
+        """Return a copy of `inputs` after checking it holds exactly the
+        declared fields, each of its declared type and size (§3.4).
+        Raises InputError."""
+        if not isinstance(inputs, Mapping):
+            raise InputError("inputs", "not_a_mapping")
+        declared = self.inputs or {}
+        for name in inputs:
+            if name not in declared:
+                raise InputError(str(name), "undeclared")
+        out: dict[str, Any] = {}
+        for name, spec in declared.items():
+            if name not in inputs:
+                raise InputError(name, "missing")
+            value = inputs[name]
+            if spec.type == "text":
+                _check_text_input(name, value, spec.max)
+                out[name] = value
+            else:  # text_list
+                if not isinstance(value, (list, tuple)):
+                    raise InputError(name, "wrong_type")
+                if not value:
+                    raise InputError(name, "empty")
+                if len(value) > spec.max:
+                    raise InputError(name, "too_many_items")
+                for item in value:
+                    _check_text_input(name, item, spec.item_max)
+                out[name] = list(value)
+        return out
+
+    def prompt(self, inputs: Mapping[str, Any]) -> Prompt:
+        """Check the inputs and build the prompt."""
+        checked = self.check_inputs(inputs)
+        result = self.build(checked)
+        if not isinstance(result, Prompt):
+            raise TypeError(f"task {self.name}: build must return a Prompt")
+        return result
+
+    # -- output
+
+    def schema_for(self, inputs: Mapping[str, Any]) -> dict[str, Any]:
+        """The output schema for this call: a fresh, plain (dict and list)
+        copy of output_schema, narrowed by fit_schema when the task has one.
+        A narrowed schema must still be in the subset and bounded (raises
+        SchemaError)."""
+        schema = _thaw(self.output_schema)
+        if self.fit_schema is not None:
+            schema = self.fit_schema(schema, inputs)
+            check_schema(schema)
+            _check_bounded(schema, "$")
+        return schema
+
+    def accept(self, value: Any, inputs: Mapping[str, Any]) -> Any:
+        """Validate a parsed reply, project it onto the declared properties
+        and run the task's check. Raises InvalidOutput (CheckFailed
+        included)."""
+        schema = self.schema_for(inputs)
+        validate(value, schema)
+        data = project(value, schema)
+        if self.check is not None:
+            data = self.check(data, inputs)
+        return data
+
+    def parse(self, text: Any, inputs: Mapping[str, Any]) -> Any:
+        """extract_json(reply text), then accept()."""
+        return self.accept(extract_json(text), inputs)
+
+
+def _check_text_input(name: str, value: Any, limit: int) -> None:
+    if not isinstance(value, str):
+        raise InputError(name, "wrong_type")
+    if not value.strip():
+        raise InputError(name, "blank")
+    if len(value) > limit:
+        raise InputError(name, "too_long")
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        raise InputError(name, "invalid_string") from None
+
+
+def project(value: Any, schema: Mapping[str, Any]) -> Any:
+    """A copy of a schema-valid `value` holding only what the schema
+    declares: undeclared object keys are dropped at every depth."""
+    if isinstance(value, dict):
+        props = schema.get("properties", {})
+        return {k: project(v, props[k]) for k, v in value.items() if k in props}
+    if isinstance(value, list):
+        items = schema.get("items", {})
+        return [project(v, items) for v in value]
+    return value
+
+
+# --------------------------------------------------------- registration rules
+
+
+def _types(schema: Mapping[str, Any]) -> set[str]:
+    t = schema["type"]
+    return {t} if isinstance(t, str) else set(t)
+
+
+def _check_bounded(schema: Mapping[str, Any], where: str) -> None:
+    """Every number has minimum and maximum, every non-enum string a
+    maxLength, every array a maxItems (review #6: 1e300 or a 4,300-digit
+    integer passes an unbounded schema and overflows SQLite)."""
+    types = _types(schema)
+    if types & {"integer", "number"}:
+        for k in ("minimum", "maximum"):
+            if k not in schema:
+                raise SchemaError(f"{where}: number without {k!r}")
+    if "string" in types and "enum" not in schema and "maxLength" not in schema:
+        raise SchemaError(f"{where}: string without 'maxLength'")
+    if "array" in types:
+        if "maxItems" not in schema:
+            raise SchemaError(f"{where}: array without 'maxItems'")
+        _check_bounded(schema["items"], f"{where}[]")
+    if "object" in types:
+        for name, sub in schema["properties"].items():
+            _check_bounded(sub, f"{where}.{name}")
+
+
+def _is_count(v: Any) -> bool:
+    return type(v) is int and v >= 1
+
+
+def _is_seconds(v: Any) -> bool:
+    return (type(v) is int or type(v) is float) and math.isfinite(v) and v > 0
+
+
+def validate_task(task: Any) -> None:
+    """Raise RegistrationError unless `task` follows every rule in the module
+    docstring."""
+    if not isinstance(task, Task):
+        raise RegistrationError("register() takes a Task")
+    name = task.name
+    if not isinstance(name, str) or not _NAME_RE.match(name):
+        raise RegistrationError(f"task name {name!r} must match {_NAME_RE.pattern}")
+    where = f"task {name}"
+
+    if task.privacy is None:
+        raise RegistrationError(f"{where}: privacy is required (GENERIC or PERSONAL)")
+    if not isinstance(task.privacy, str) or task.privacy not in PRIVACY_CLASSES:
+        raise RegistrationError(f"{where}: unknown privacy {task.privacy!r}")
+    if not isinstance(task.role, str) or task.role not in ROLES:
+        raise RegistrationError(f"{where}: role must be one of {sorted(ROLES)}")
+
+    # inputs
+    if not isinstance(task.inputs, Mapping):
+        raise RegistrationError(f"{where}: inputs are required (a dict of Spec)")
+    for field_name, spec in task.inputs.items():
+        at = f"{where}: input {field_name!r}"
+        if not isinstance(field_name, str) or not _NAME_RE.match(field_name):
+            raise RegistrationError(f"{at}: bad field name")
+        if not isinstance(spec, Spec):
+            raise RegistrationError(f"{at}: must be a Spec")
+        if not isinstance(spec.type, str) or spec.type not in INPUT_TYPES:
+            raise RegistrationError(f"{at}: unknown type {spec.type!r}")
+        if not _is_count(spec.max):
+            raise RegistrationError(f"{at}: Spec.max is required (an integer >= 1)")
+        if spec.type == "text_list":
+            if not _is_count(spec.item_max):
+                raise RegistrationError(f"{at}: Spec.item_max is required for a list")
+        elif spec.item_max is not None:
+            raise RegistrationError(f"{at}: Spec.item_max is for lists only")
+        if spec.origin is None:
+            raise RegistrationError(f"{at}: Spec.origin is required")
+        if not isinstance(spec.origin, str) or spec.origin not in ORIGINS:
+            raise RegistrationError(f"{at}: unknown origin {spec.origin!r}")
+        if task.privacy == GENERIC and spec.origin not in GENERIC_ORIGINS:
+            raise RegistrationError(
+                f"{at}: a generic task may not take a {spec.origin} input"
+            )
+
+    # needs (household context blocks)
+    if not isinstance(task.needs, tuple):
+        raise RegistrationError(f"{where}: needs must be a tuple")
+    if task.needs and task.privacy == GENERIC:
+        raise RegistrationError(f"{where}: a generic task may not declare needs")
+    for need in task.needs:
+        if not isinstance(need, str) or not _NAME_RE.match(need):
+            raise RegistrationError(f"{where}: bad need {need!r}")
+        if need in task.inputs:
+            raise RegistrationError(f"{where}: need {need!r} clashes with an input")
+    if len(set(task.needs)) != len(task.needs):
+        raise RegistrationError(f"{where}: repeated need")
+
+    # output
+    if task.output_schema is None:
+        raise RegistrationError(f"{where}: output_schema is required")
+    schema = _thaw(task.output_schema)
+    try:
+        check_schema(schema)
+        _check_bounded(schema, "$")
+    except SchemaError as e:
+        raise RegistrationError(f"{where}: output schema: {e}") from None
+
+    if not callable(task.build):
+        raise RegistrationError(f"{where}: build is required (a callable)")
+    for fn_name in ("check", "fit_schema"):
+        fn = getattr(task, fn_name)
+        if fn is not None and not callable(fn):
+            raise RegistrationError(f"{where}: {fn_name} must be callable")
+
+    # limits
+    if not _is_count(task.max_output_tokens) or task.max_output_tokens > MAX_OUTPUT_TOKENS:
+        raise RegistrationError(f"{where}: max_output_tokens must be 1..{MAX_OUTPUT_TOKENS}")
+    if not _is_seconds(task.attempt_timeout_s) or not _is_seconds(task.total_timeout_s):
+        raise RegistrationError(f"{where}: timeouts are required (seconds > 0)")
+    if task.attempt_timeout_s > task.total_timeout_s:
+        raise RegistrationError(f"{where}: attempt timeout exceeds the total")
+    if task.total_timeout_s > MAX_TOTAL_TIMEOUT_S:
+        raise RegistrationError(f"{where}: total timeout exceeds {MAX_TOTAL_TIMEOUT_S} s")
+    if task.total_timeout_s < MIN_TOTAL_TIMEOUT_S:
+        raise RegistrationError(
+            f"{where}: total timeout below {MIN_TOTAL_TIMEOUT_S:g} s (a reservation's "
+            f"lock wait plus one attempt second); such a task could never send")
+    if task.daily_cap is None:
+        raise RegistrationError(f"{where}: daily_cap is required (an integer >= 1 or UNLIMITED)")
+    if task.daily_cap is not UNLIMITED and not _is_count(task.daily_cap):
+        raise RegistrationError(f"{where}: daily_cap must be an integer >= 1 or UNLIMITED")
+    if type(task.interactive) is not bool:
+        raise RegistrationError(f"{where}: interactive must be True or False")
+
+
+# ------------------------------------------------------------------ registry
+
+
+class Registry:
+    """Registered tasks by name. The application uses the module's REGISTRY;
+    tests may build their own."""
+
+    def __init__(self) -> None:
+        self._tasks: dict[str, Task] = {}
+
+    def register(self, task: Task) -> Task:
+        # Freeze first, then validate and store that same object: each
+        # declared mapping is read exactly once, so neither a later edit of
+        # the declaring module's dicts nor a mapping that answers differently
+        # on a second read can change what was validated.
+        if not isinstance(task, Task):
+            raise RegistrationError("register() takes a Task")
+        frozen = _freeze(task)
+        validate_task(frozen)
+        if frozen.name in self._tasks:
+            raise RegistrationError(f"task {frozen.name}: already registered")
+        self._tasks[frozen.name] = frozen
+        return frozen
+
+    def get(self, name: str) -> Task:
+        try:
+            return self._tasks[name]
+        except KeyError:
+            raise UnknownTask(name) from None
+
+    def tasks(self) -> tuple[Task, ...]:
+        return tuple(self._tasks[n] for n in sorted(self._tasks))
+
+    def generic_manifest(self) -> dict[str, dict[str, Any]]:
+        """Each generic task with its role, input fields and their origins,
+        and daily_cap: what the frozen manifest test compares with §3.5."""
+        return {
+            t.name: {
+                "role": t.role,
+                "inputs": {f: s.origin for f, s in t.inputs.items()},
+                "needs": t.needs,
+                "daily_cap": t.daily_cap,
+            }
+            for t in self.tasks()
+            if t.privacy == GENERIC
+        }
+
+
+def _freeze_json(value: Any) -> Any:
+    """A read-only deep copy: mappings become MappingProxyType, lists
+    tuples."""
+    if isinstance(value, Mapping):
+        return MappingProxyType({k: _freeze_json(v) for k, v in value.items()})
+    if isinstance(value, (list, tuple)):
+        return tuple(_freeze_json(v) for v in value)
+    return value
+
+
+def _thaw(value: Any) -> Any:
+    """A plain deep copy (dicts and lists) of a frozen or plain schema."""
+    if isinstance(value, Mapping):
+        return {k: _thaw(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_thaw(v) for v in value]
+    return value
+
+
+def _freeze(task: Task) -> Task:
+    """The task with its declared containers copied once, read-only.
+    Containers of the wrong type are left for validate_task to reject."""
+    changes: dict[str, Any] = {}
+    if isinstance(task.inputs, Mapping):
+        changes["inputs"] = MappingProxyType(dict(task.inputs))
+    if isinstance(task.output_schema, Mapping):
+        changes["output_schema"] = _freeze_json(task.output_schema)
+    if isinstance(task.needs, tuple):
+        changes["needs"] = tuple(task.needs)
+    return dataclasses.replace(task, **changes)
+
+
+REGISTRY = Registry()
+
+
+def register(task: Task) -> Task:
+    """Register `task` in REGISTRY (used by `ai/tasks/*.py` at import)."""
+    return REGISTRY.register(task)
+
+
+_builtin_loaded = False
+
+
+def _load_builtin() -> None:
+    global _builtin_loaded
+    if not _builtin_loaded:
+        importlib.import_module("ai.tasks")
+        _builtin_loaded = True
+
+
+def get(name: str) -> Task:
+    """The registered task `name` (raises UnknownTask)."""
+    _load_builtin()
+    return REGISTRY.get(name)
+
+
+def tasks() -> tuple[Task, ...]:
+    _load_builtin()
+    return REGISTRY.tasks()
+
+
+def generic_manifest() -> dict[str, dict[str, Any]]:
+    _load_builtin()
+    return REGISTRY.generic_manifest()

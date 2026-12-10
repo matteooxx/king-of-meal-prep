@@ -44,7 +44,12 @@ Production deployments should:
   in a browser that can reach the app cannot change data through it
 - exact trusted-host validation (which also stops DNS rebinding) and defensive
   response headers; no CORS header is ever sent
-- OCR, generation, and barcode-lookup rate limits
+- OCR, generation, and barcode-lookup rate limits: per-client limits on
+  receipt OCR, barcode lookups, AI recipe generation (`10 per hour`) and
+  recipe import from a URL (`30 per hour`), plus per-day caps on AI calls,
+  counted in the database: per task (5 generated recipes, 100 pages sent to
+  AI import; runs that failed do not count) and per provider model role
+  (attempts started or succeeded)
 - parameterized SQL, foreign keys, explicit state transactions, and ledgers
 - SSRF-resistant recipe fetching with DNS/IP validation, connection pinning,
   redirect revalidation, proxy bypass, response limits, and timeouts
@@ -56,7 +61,8 @@ Production deployments should:
 - AES-256-GCM full backups using scrypt-derived keys and authenticated headers
 - strict archive, SQLite integrity, foreign-key, and schema validation before
   a backup can be staged for restore
-- secret-redacted settings responses and structured log redaction
+- secret-redacted settings responses and structured log redaction, which
+  also covers AI provider keys and key-bearing request headers
 - a non-root, read-only, capability-free reference container
 
 ## Secret Handling

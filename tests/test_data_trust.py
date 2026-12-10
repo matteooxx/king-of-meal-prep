@@ -14,12 +14,9 @@ import httpx
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-_TMP = tempfile.TemporaryDirectory()
-_DATA = Path(_TMP.name)
-os.environ["DB_PATH"] = str(_DATA / "data.db")
-os.environ["DB_BACKUP_DIR"] = str(_DATA / "backups")
-os.environ["APP_ENV_PATH"] = str(_DATA / "app.env")
-os.environ["NUTRITION_DB"] = str(_DATA / "nutrition.db")
+sys.path.insert(0, str(ROOT / "tests"))
+from _db_guard import data_dir  # noqa: E402  (tests/_db_guard.py)
+_DATA = data_dir()  # refuses a DB_PATH outside the temporary directory
 
 import clock
 import db
@@ -1238,7 +1235,8 @@ class MigrationTests(unittest.TestCase):
 
         connection = db._conn()
         self.assertEqual(
-            connection.execute("PRAGMA user_version").fetchone()[0], 8
+            connection.execute("PRAGMA user_version").fetchone()[0],
+            db.SCHEMA_VERSION,
         )
         self.assertIsNone(
             connection.execute(
@@ -1258,8 +1256,254 @@ class MigrationTests(unittest.TestCase):
         # Unrelated settings survive, and the pre-migration copy exists.
         self.assertEqual(db.kv_get("timezone"), "Europe/Rome")
         self.assertEqual(
-            len(list((_DATA / "backups").glob("data.db.pre-v7-to-v8.*"))), 1
+            len(list((_DATA / "backups").glob(
+                f"data.db.pre-v7-to-v{db.SCHEMA_VERSION}.*"
+            ))),
+            1,
         )
+
+    # Schema 8 objects that schema 9 replaces, as db.py created them.
+    _V8_LLM_CALLS = """CREATE TABLE IF NOT EXISTS llm_calls (
+  id INTEGER PRIMARY KEY,
+  ts TEXT NOT NULL,
+  model TEXT NOT NULL,
+  purpose TEXT NOT NULL,
+  input_tokens INTEGER,
+  output_tokens INTEGER,
+  status TEXT NOT NULL CHECK (status IN ('ok','rate_limited','error'))
+);
+CREATE INDEX IF NOT EXISTS idx_llm_calls_ts ON llm_calls(ts);"""
+    _V8_TRANSLATIONS = """CREATE TABLE IF NOT EXISTS translations (
+  english TEXT PRIMARY KEY,
+  italian TEXT NOT NULL,
+  source TEXT NOT NULL CHECK (source IN ('static','gemini'))
+)"""
+
+    def _write_schema_eight_database(self, *, llm_rows, translations, caps):
+        """A schema-8 data.db (no AI tables, llm_calls, the old translations
+        CHECK) holding the given rows; caps=None leaves no gemini_daily_caps."""
+        reset_database()
+        db.close_thread_conn()
+        for path in _DATA.glob("data.db*"):
+            path.unlink()
+        v8_schema = db.SCHEMA
+        for new, old in (
+            (db._AI_PROVIDERS_SQL + ";", ""),
+            (db._AI_PROVIDERS_GEMINI_INDEX_SQL + ";", ""),
+            (db._AI_CALLS_SQL + ";", self._V8_LLM_CALLS),
+            (db._TRANSLATIONS_SQL, self._V8_TRANSLATIONS),
+        ):
+            self.assertIn(new, v8_schema)
+            v8_schema = v8_schema.replace(new, old)
+        self.assertNotIn("ai_providers", v8_schema)
+        legacy = sqlite3.connect(os.environ["DB_PATH"])
+        legacy.executescript(v8_schema)
+        legacy.executemany(
+            "INSERT INTO llm_calls (id, ts, model, purpose, input_tokens, "
+            "output_tokens, status) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            llm_rows,
+        )
+        legacy.executemany(
+            "INSERT INTO translations (english, italian, source) "
+            "VALUES (?, ?, ?)",
+            translations,
+        )
+        if caps is not None:
+            legacy.execute(
+                "INSERT INTO settings_kv (key, value_json, updated_at, "
+                "is_default) VALUES ('gemini_daily_caps', ?, "
+                "'2026-12-01T10:00:00+00:00', 0)",
+                (caps,),
+            )
+        legacy.execute("PRAGMA user_version = 8")
+        legacy.commit()
+        legacy.close()
+
+    @staticmethod
+    def _schema_objects():
+        return [
+            tuple(row) for row in db._conn().execute(
+                "SELECT type, name, tbl_name, sql FROM sqlite_master "
+                "ORDER BY type, name"
+            )
+        ]
+
+    def _gemini_rows(self):
+        return [
+            dict(row) for row in db._conn().execute(
+                "SELECT * FROM ai_providers WHERE kind = 'gemini'"
+            )
+        ]
+
+    def test_schema_eight_moves_llm_calls_translations_and_caps(self):
+        llm_rows = [
+            # id, ts, model, purpose, input_tokens, output_tokens, status
+            (1, "2026-12-07T08:00:01", "gemini-2.5-flash",
+             "translate_ingredient", 12, 3, "ok"),
+            (2, "2026-12-07T08:05:00", "gemini-2.5-pro",
+             "recipe_generate", 210, 640, "ok"),
+            (4, "2026-12-08T09:00:00", "gemini-2.5-flash",
+             "recipe_url_fallback", 0, 0, "error"),
+            (5, "2026-12-08T09:10:00", "gemini-2.5-pro",
+             "recipe_generate", 0, 0, "rate_limited"),
+            (7, "2026-12-08T09:20:00", "gemini-2.5-flash",
+             "translate_ingredients_batch", 0, 0, "rate_limited"),
+            (9, "2026-12-08T09:30:00", "gemini-2.5-pro",
+             "recipe_generate", None, None, "error"),
+        ]
+        self._write_schema_eight_database(
+            llm_rows=llm_rows,
+            translations=[
+                ("chicken thigh", "coscia di pollo", "gemini"),
+                ("onion", "cipolla", "static"),
+                ("leek", "porro", "gemini"),
+            ],
+            caps='{"flash": 300, "pro": 12}',
+        )
+
+        db.init()
+
+        connection = db._conn()
+        self.assertEqual(
+            connection.execute("PRAGMA user_version").fetchone()[0],
+            db.SCHEMA_VERSION,
+        )
+        self.assertIsNotNone(
+            connection.execute(
+                "SELECT applied_at FROM migration_history WHERE version = 9"
+            ).fetchone()
+        )
+
+        # The Gemini row carries the hand-set caps; the kv row is gone.
+        gemini = self._gemini_rows()
+        self.assertEqual(len(gemini), 1)
+        gemini = gemini[0]
+        self.assertEqual(
+            (
+                gemini["address_class"], gemini["model_fast"],
+                gemini["model_quality"], gemini["model_vision"],
+                gemini["daily_cap_fast"], gemini["daily_cap_quality"],
+                gemini["daily_cap_vision"], gemini["enabled"],
+                gemini["local_confirmed_at"], gemini["base_url"],
+            ),
+            (
+                "hosted", "gemini-2.5-flash", "gemini-2.5-pro", None,
+                300, 12, None, 1, None, None,
+            ),
+        )
+        self.assertIsNone(
+            connection.execute(
+                "SELECT key FROM settings_kv WHERE key = 'gemini_daily_caps'"
+            ).fetchone()
+        )
+
+        # One ai_calls row per llm_calls row, mapped field by field.
+        role = {"gemini-2.5-flash": "fast", "gemini-2.5-pro": "quality"}
+        expected = [
+            {
+                "ts": ts, "run_id": f"legacy-{row_id}", "attempt": 1,
+                "task": purpose, "role": role[model],
+                "privacy": "generic", "provider_id": gemini["id"],
+                "provider_kind": "gemini", "locality": "hosted",
+                "model": model, "status": status, "error_code": None,
+                "input_tokens": in_t, "output_tokens": out_t,
+                "duration_ms": None,
+            }
+            for row_id, ts, model, purpose, in_t, out_t, status in llm_rows
+        ]
+        migrated = [
+            {key: row[key] for key in expected[0]}
+            for row in connection.execute(
+                "SELECT * FROM ai_calls ORDER BY ts"
+            )
+        ]
+        self.assertEqual(migrated, expected)
+        self.assertIsNone(
+            connection.execute(
+                "SELECT name FROM sqlite_master WHERE name IN "
+                "('llm_calls', 'idx_llm_calls_ts')"
+            ).fetchone()
+        )
+
+        self.assertEqual(
+            [
+                tuple(row) for row in connection.execute(
+                    "SELECT english, italian, source FROM translations "
+                    "ORDER BY english"
+                )
+            ],
+            [
+                ("chicken thigh", "coscia di pollo", "ai"),
+                ("leek", "porro", "ai"),
+                ("onion", "cipolla", "static"),
+            ],
+        )
+
+        self.assertEqual(
+            len(list((_DATA / "backups").glob(
+                f"data.db.pre-v8-to-v{db.SCHEMA_VERSION}.*"
+            ))),
+            1,
+        )
+
+        migrated_schema = self._schema_objects()
+        reset_database()
+        self.assertEqual(migrated_schema, self._schema_objects())
+
+    def test_schema_eight_without_hand_set_caps_gets_the_defaults(self):
+        self._write_schema_eight_database(
+            llm_rows=[], translations=[], caps=None
+        )
+
+        db.init()
+
+        gemini = self._gemini_rows()
+        self.assertEqual(len(gemini), 1)
+        self.assertEqual(
+            (gemini[0]["daily_cap_fast"], gemini[0]["daily_cap_quality"]),
+            (1200, 40),
+        )
+        self.assertEqual(
+            db._conn().execute("SELECT COUNT(*) FROM ai_calls").fetchone()[0],
+            0,
+        )
+
+    def test_gemini_provider_cannot_be_confirmed_local(self):
+        reset_database()
+        # A fresh install gets the Gemini row once, with the default caps.
+        db.init()
+        self.assertEqual(
+            [
+                (row["daily_cap_fast"], row["daily_cap_quality"])
+                for row in self._gemini_rows()
+            ],
+            [(1200, 40)],
+        )
+        connection = db._conn()
+        connection.execute("DELETE FROM ai_providers WHERE kind = 'gemini'")
+        insert = (
+            "INSERT INTO ai_providers (kind, label, base_url, address_class, "
+            "priority, local_confirmed_at, created_at, updated_at) "
+            "VALUES (?, 'Provider', ?, ?, 1, ?, "
+            "'2026-12-09T10:00:00+00:00', '2026-12-09T10:00:00+00:00')"
+        )
+        confirmed = "2026-12-09T10:00:00+00:00"
+        # 'private' passes every other CHECK, so only the Gemini one fails.
+        for address_class in ("hosted", "private"):
+            with self.subTest(address_class=address_class):
+                with self.assertRaisesRegex(
+                    sqlite3.IntegrityError, "CHECK constraint failed"
+                ):
+                    connection.execute(
+                        insert, ("gemini", None, address_class, confirmed)
+                    )
+        # The same confirmation on another kind, and Gemini unconfirmed,
+        # are accepted.
+        connection.execute(
+            insert,
+            ("openai_compat", "http://10.0.0.1:8080/v1", "private", confirmed),
+        )
+        connection.execute(insert, ("gemini", None, "hosted", None))
 
     def test_fresh_schema_has_no_sign_in_tables(self):
         reset_database()

@@ -39,7 +39,7 @@ proxy: the app itself has no sign-in.
 | Hosted application compute | Flask/Gunicorn in Docker or a local virtual environment |
 | Managed database | SQLite in the private `runtime/` directory |
 | Object storage | local `runtime/` backups and host-level snapshots |
-| Managed AI | leave Gemini unset; core planning remains local |
+| Managed AI | leave the Gemini key unset; core planning remains local |
 | Managed email | none: the app sends no email |
 
 ## Required Reading
@@ -130,11 +130,16 @@ docker rm -f king-audit
 `init-local-env.py` asks nothing: it writes a fresh `SECRET_KEY` and the
 default settings.
 
+`sh scripts/container-smoke.sh king-of-meal-prep:local` automates this path: it
+boots the image on a throw-away runtime, waits for `/health`, and checks the
+schema version in the database, the health answer and the log. CI runs it after
+building the image.
+
 Expected: `Listening at: http://0.0.0.0:5002` and
-`db init complete: /data/runtime/data.db (schema v8)` in the log; `/` returns
+`db init complete: /data/runtime/data.db (schema v9)` in the log; `/` returns
 `302` to `/setup` on a fresh runtime (to `/today` once setup is done); `/health`
 returns `503` with
-`{"checks":{"database":true,"nutrition":false},"schema_version":8,"status":"degraded"}`.
+`{"checks":{"database":true,"nutrition":false},"schema_version":9,"status":"degraded"}`.
 
 `degraded` with `database=true` is the correct state for a fresh runtime, not a
 build defect: `nutrition=false` only means `nutrition.bootstrap` has not built
@@ -171,7 +176,7 @@ docker run --rm -v "$PWD":/src:ro -w /work --tmpfs /work:rw,exec,size=2g \
   '
 ```
 
-Expected: `Ran 283 tests`, `OK`, then `API smoke test passed`, exit `0`.
+Expected: `Ran 881 tests`, `OK`, then `API smoke test passed`, exit `0`.
 `compileall` is silent.
 
 The two `apt-get` lines are the whole reason this path works, and they belong
@@ -179,7 +184,9 @@ inside the throwaway container only. Every requirement installs from a wheel,
 so no compiler is needed here; `lxml` is built from source only in the image's
 builder stage, which is why that stage installs `build-essential` and
 `libxml2-dev`. The test suite and the smoke test need no network, no Gemini
-key, and no `datasets/nutrition.db`.
+key (leave `GEMINI_API_KEY` unset: neither the test guard nor the Makefile
+clears it, so a test run with it exported could reach Google through
+background translations), and no `datasets/nutrition.db`.
 
 ### Why the js-check failure was invisible
 
@@ -194,6 +201,18 @@ so a green CI run proved nothing either. The recipe now pipes through
 a missing `node`, and an empty file list still exits `0`. `-exec ... +` is not
 a fix - `node --check` inspects only its first argument and silently ignores
 the rest, so batching would skip almost every file.
+
+## AI Layer Boundary
+
+All AI calls live in `ai/`. Only `ai/store.py` (and the later `ai/personal.py`)
+imports `db`; modules in `ai/` import no other first-party module except as
+listed in `tests/test_z_ai_boundary.py`. Task builders (`ai/tasks/`) import
+only the standard library and `ai.registry`. Nothing outside `ai/` imports
+`ai.transport` or `ai.adapters`. Provider URLs stay under `ai/`, and AI key names (`GEMINI_API_KEY`,
+`AI_PROVIDER_<n>_API_KEY`) appear only under `ai/` and in the files that
+test lists with a reason each (production code; tests and Markdown excluded). That test also holds the frozen list of generic
+tasks and a canary that fails if household data reaches a hosted request. A
+change that needs an exception edits the allow-list in the test, with a reason.
 
 ## Data And Publication Rules
 

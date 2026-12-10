@@ -20,9 +20,11 @@ from flask import (
     Flask, jsonify, redirect, render_template, request, send_file,
     session,
 )
+from flask_limiter.errors import RateLimitExceeded
 from werkzeug.exceptions import RequestEntityTooLarge
 from werkzeug.middleware.proxy_fix import ProxyFix
 
+import ai
 import clock
 import config
 import data_portability
@@ -33,6 +35,8 @@ import prepared
 import receipts
 import recognition
 import settings as app_settings
+from ai import router as ai_router
+from ai import store as ai_store
 from barcodes import service as barcode_service
 from barcodes.gtin import BarcodeError, parse as parse_barcode
 from extensions import limiter
@@ -40,7 +44,7 @@ from planner import targets as targets_mod
 from planner import solver as planner_solver
 from recipes import dao as recipes_dao
 from recipes import scrape as recipes_scrape
-from recipes import llm as recipes_llm
+from recipes import ai_import as recipes_ai_import
 from recipes import text_import as recipes_text_import
 from nutrition import resolve as nutrition_resolve
 from i18n import translate as i18n_translate
@@ -67,16 +71,28 @@ from validation import (
 
 # --- structured JSON logging (clone of recsbot-ui pattern) -----------------
 class _JSONFormatter(logging.Formatter):
-    # Static set of secret keys that must never appear in logs. Cheap belt-and-
-    # suspenders against accidental f-string of an env-shaped dict.
-    _SECRET_KEY_RE = ("GEMINI_API_KEY=", "SMTP_PASS=", "ADMIN_PASS_HASH=")
+    # What must never appear in logs: a secret name with a value, as an env
+    # line or dict item (NAME=..., 'NAME': ...) of the app.env secrets,
+    # including SECRET_KEY and every AI provider key (GEMINI_API_KEY,
+    # AI_PROVIDER_<n>_API_KEY); a key-bearing request header as a mapping
+    # item or a header tuple (('x-goog-api-key', ...), (b'authorization',
+    # ...)); a bearer token; a bare Google API key value (AIza...). Cheap
+    # belt-and-suspenders against an accidental f-string of an env-shaped
+    # dict or a request's headers: a message (or traceback) that matches is
+    # replaced whole. Prose ("missing bearer token") is kept.
+    _SECRET_KEY_RE = re.compile(
+        r"(?:GEMINI_API_KEY|AI_PROVIDER_\d+_API_KEY|SECRET_KEY|SMTP_PASS"
+        r"|ADMIN_PASS_HASH|x-goog-api-key|authorization)['\"]?\s*[:=]"
+        r"|\(\s*b?['\"](?:x-goog-api-key|authorization)['\"]\s*,"
+        r"|\bbearer\s+[A-Za-z0-9._~+/=-]{16,}"
+        r"|(?-i:\bAIza[0-9A-Za-z_-]{30,})",
+        re.IGNORECASE,
+    )
 
     def format(self, record):
         msg = record.getMessage()
-        for k in self._SECRET_KEY_RE:
-            if k in msg:
-                msg = "<redacted>"
-                break
+        if self._SECRET_KEY_RE.search(msg):
+            msg = "<redacted>"
         out = {
             "ts": time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime()),
             "level": record.levelname,
@@ -84,7 +100,8 @@ class _JSONFormatter(logging.Formatter):
             "msg": msg,
         }
         if record.exc_info:
-            out["exc"] = self.formatException(record.exc_info)
+            exc = self.formatException(record.exc_info)
+            out["exc"] = "<redacted>" if self._SECRET_KEY_RE.search(exc) else exc
         return json.dumps(out, ensure_ascii=False)
 
 
@@ -138,6 +155,34 @@ limiter.init_app(app)
 db.init()
 
 
+def _ai_key(provider) -> str | None:
+    """The AI layer's key source (ai.configure): the Gemini provider's key is
+    GEMINI_API_KEY, read through the settings overlay on every run, so a key
+    saved in Settings works at once. Other provider kinds have no key here
+    yet (Release 2)."""
+    if provider.kind == "gemini":
+        return app_settings.get("GEMINI_API_KEY")
+    return None
+
+
+def _ai_housekeeping() -> None:
+    """Start-up maintenance of the AI log (plan §3.6): close stale `started`
+    rows, prune rows older than 90 days. A failure is logged and never stops
+    the app from starting."""
+    try:
+        closed, pruned = ai_store.housekeeping()
+    except Exception as exc:  # never fatal; no exception text logged
+        log.warning("ai housekeeping skipped (%s)", type(exc).__name__)
+        return
+    if closed or pruned:
+        log.info("ai housekeeping: %d stale rows closed, %d old rows pruned",
+                 closed, pruned)
+
+
+ai.configure(key_source=_ai_key)
+_ai_housekeeping()
+
+
 @app.context_processor
 def _template_runtime_config():
     return {
@@ -160,6 +205,17 @@ def _validation_error(exc):
 def _integrity_error(exc):
     log.warning("database constraint rejected request: %s", exc)
     return jsonify({"error": "request conflicts with existing data"}), 409
+
+
+# Flask-Limiter answers 429 with an HTML page by default; every client of the
+# limited routes reads `error` from a JSON body (static/js/app.js fetchJSON,
+# fetchBlob, fetchMultipart), so it showed "HTTP 429".
+TOO_MANY_REQUESTS = "Too many requests. Try again in a while."
+
+
+@app.errorhandler(RateLimitExceeded)
+def _rate_limited(_exc):
+    return jsonify({"error": TOO_MANY_REQUESTS}), 429
 
 
 @app.errorhandler(RequestEntityTooLarge)
@@ -822,54 +878,202 @@ def patch_secrets():
     return jsonify({"ok": True, "persisted": persisted, "env": app_settings.public_view()})
 
 
-@app.route("/api/settings/test/gemini", methods=["POST"])
-def test_gemini():
-    """Probe Gemini's models endpoint with the supplied key (or the persisted
-    one if body is empty). One round-trip, no model invoke, no token spend.
-    Returns {ok, message, models_count?}."""
-    import httpx
+# Fixed sentences of the manual provider Test (plan §3.2, Decision 14): an
+# outcome code of ai.router.Router.test_provider picks one; no provider text
+# is ever returned or logged.
+_TEST_SENTENCES = {
+    "ok": "Test passed. The key is valid and the models exist.",
+    "no_key": "No key set.",
+    "no_model": "Set a model for at least one role first.",
+    "unsupported": "This provider cannot be tested in this version.",
+    "rate_limited": "Rate-limited. Try again in a minute.",
+    "server_error": "The provider could not answer right now. Try again later.",
+    "connect_failed": "Network error reaching the provider.",
+    "connect_timeout": "Network error reaching the provider.",
+    "timeout": "Network error reaching the provider.",
+    "network_error": "Network error reaching the provider.",
+}
+_TEST_MISCONFIGURED = {
+    403: "Key rejected (403). Check that the API is enabled for this key.",
+    404: "A model was not found. Check the model names.",
+}
+_TEST_KEY_INVALID = "Key invalid. Check the key and try again."
+_TEST_FAILED = "Key test failed. Check the key and try again."
+AI_PROVIDER_NOT_FOUND = "No such AI provider."
+AI_SETTINGS_UNAVAILABLE = "AI settings are not available right now. Try again in a moment."
 
+
+def _test_sentence(outcome) -> str:
+    if outcome.code == "misconfigured":
+        return _TEST_MISCONFIGURED.get(outcome.http_status, _TEST_KEY_INVALID)
+    return _TEST_SENTENCES.get(outcome.code, _TEST_FAILED)
+
+
+def _run_provider_test(provider_id: int, key: str | None):
+    """The manual Test through the AI layer (adapter + transport rules);
+    a JSON answer with a fixed sentence. Logs a class name only."""
+    try:
+        outcome = ai_router.default_router().test_provider(provider_id, key=key)
+    except Exception as exc:  # a store error or a bug: no text, no traceback
+        failed = type(exc).__name__
+    else:
+        if outcome.code == "not_found":
+            return jsonify({"error": AI_PROVIDER_NOT_FOUND}), 404
+        return jsonify({"ok": outcome.ok, "message": _test_sentence(outcome)}), 200
+    log.warning("ai provider test failed: %s", failed)
+    return jsonify({"ok": False, "message": _TEST_FAILED}), 200
+
+
+@app.route("/api/settings/test/gemini", methods=["POST"])
+@limiter.limit("10 per hour")
+def test_gemini():
+    """Deprecated alias of POST /api/ai/providers/<id>/test for the Gemini
+    provider (plan §3.8: the setup wizard is unchanged in Release 1; the
+    route goes in 4.0.0). It still accepts a key typed in the form, tested
+    before it is saved; empty, the saved key is tested. Same AI-layer Test,
+    same fixed sentences, {ok, message}."""
     body = object_body(request)
     reject_unknown(body, {"key"})
-    key = (
-        text(body.get("key"), "key", max_length=4096) or
-        app_settings.get("GEMINI_API_KEY")
-    )
-    if not key:
-        return jsonify({"ok": False, "message": "No key set."}), 200
-
+    typed = text(body.get("key"), "key", max_length=4096)
     try:
-        with httpx.Client(timeout=8.0, trust_env=False) as client:
-            r = client.get(
-                "https://generativelanguage.googleapis.com/v1beta/models",
-                headers={"x-goog-api-key": key},
-            )
-    except httpx.HTTPError as e:
-        log.warning("gemini key test failed: %s", e)
-        return jsonify({"ok": False, "message": "network error reaching Gemini"}), 200
+        gemini = next((p for p in ai_store.providers(enabled_only=False)
+                       if p.kind == "gemini"), None)
+    except sqlite3.Error as exc:
+        log.warning("ai provider test failed: %s", type(exc).__name__)
+        return jsonify({"ok": False, "message": _TEST_FAILED}), 200
+    if gemini is None:
+        return jsonify({"ok": False, "message": _TEST_SENTENCES["unsupported"]}), 200
+    response, status = _run_provider_test(gemini.id, typed or None)
+    if status == 404:  # deleted in between
+        return jsonify({"ok": False, "message": _TEST_SENTENCES["unsupported"]}), 200
+    return response, status
 
-    if r.status_code == 200:
-        try:
-            n = len(r.json().get("models") or [])
-        except Exception:
-            n = 0
-        return jsonify({"ok": True, "message": f"Key works ({n} models accessible)."})
 
-    # Friendly mapping of the common Google API error shapes
+# --- API: AI providers and activity (plan §3.2, §3.4, §3.8; R1.8) -------
+
+AI_STATUS_UNAVAILABLE = "AI status is not available right now. Try again in a moment."
+
+
+def _cap_value(cap):
+    """A task's daily_cap for JSON: its count, or None for UNLIMITED."""
+    return cap if type(cap) is int else None
+
+
+def _provider_view(p) -> dict:
+    """A provider as Settings shows it. The key never: only whether one is
+    set (from app.env, through the AI layer's key source)."""
     try:
-        err = r.json().get("error") or {}
-        reason = err.get("status") or err.get("message") or f"HTTP {r.status_code}"
+        key_set = bool((_ai_key(p) or "").strip())
     except Exception:
-        reason = f"HTTP {r.status_code}"
-    if r.status_code == 400 and "API_KEY_INVALID" in (reason or "").upper():
-        msg = "Key invalid. Generate a new one at aistudio.google.com/apikey."
-    elif r.status_code == 403:
-        msg = "Key rejected (403). Check that 'Generative Language API' is enabled on the project."
-    elif r.status_code == 429:
-        msg = "Rate-limited. Try again in a minute."
-    else:
-        msg = f"Failed: {reason}"
-    return jsonify({"ok": False, "message": msg}), 200
+        key_set = False
+    return {
+        "id": p.id,
+        "label": p.label,
+        "kind": p.kind,
+        "locality": p.locality,
+        "enabled": p.enabled,
+        "priority": p.priority,
+        "models": dict(p.models),
+        "daily_caps": dict(p.daily_caps),
+        "key_set": key_set,
+        "state": ai_router.default_router().provider_state(p),
+    }
+
+
+@app.route("/api/ai/status", methods=["GET"])
+def ai_status():
+    """Per task: `ready` / `offline` / `off` with the reason's fixed
+    sentence and, when ready, the provider it would be sent to first (the
+    "Sent to:" line, Decision 1). From configuration, stored class and
+    breaker only: no network I/O (§3.4)."""
+    try:
+        tasks = {}
+        for task in ai.registered_tasks():
+            a = ai.available(task.name)
+            tasks[task.name] = {
+                "state": a.state,
+                "reason": a.reason,
+                "message": ai_router.REASONS.get(a.reason) if a.reason else None,
+                "provider": a.provider_label,
+                "role": task.role,
+                "privacy": task.privacy,
+                "daily_cap": _cap_value(task.daily_cap),
+            }
+    except sqlite3.Error as exc:
+        log.warning("ai status unavailable: %s", type(exc).__name__)
+        return jsonify({"error": AI_STATUS_UNAVAILABLE}), 503
+    return jsonify({"tasks": tasks})
+
+
+@app.route("/api/ai/usage", methods=["GET"])
+def ai_usage():
+    """AI activity (§3.8): `today` (UTC day), `week` (7 days), `month` (30
+    days), grouped by task, provider label, locality, privacy, status and
+    refusal reason (ai.store.activity); `tasks`: each task's daily_cap and
+    the runs counted today; `providers`: each provider's cap per role and
+    the attempts counted today. Days are UTC days."""
+    try:
+        groups = ai_store.activity()
+        tasks = [{
+            "task": task.name,
+            "role": task.role,
+            "daily_cap": _cap_value(task.daily_cap),
+            "runs_today": ai_store.task_runs_today((task.name,)),
+        } for task in ai.registered_tasks()]
+        providers = [{
+            "id": p.id,
+            "label": p.label,
+            "role": role,
+            "daily_cap": p.daily_cap(role),
+            "used_today": ai_store.provider_attempts_today(p.id, role),
+        } for p in ai_store.providers(enabled_only=False)
+            for role in ("fast", "quality", "vision") if p.model(role)]
+    except sqlite3.Error as exc:
+        log.warning("ai usage unavailable: %s", type(exc).__name__)
+        return jsonify({"error": AI_SETTINGS_UNAVAILABLE}), 503
+    return jsonify({**groups, "tasks": tasks, "providers": providers})
+
+
+@app.route("/api/ai/providers", methods=["GET"])
+def ai_providers():
+    """The stored AI providers in priority order (keys never returned)."""
+    try:
+        providers = [_provider_view(p)
+                     for p in ai_store.providers(enabled_only=False)]
+    except sqlite3.Error as exc:
+        log.warning("ai providers unavailable: %s", type(exc).__name__)
+        return jsonify({"error": AI_SETTINGS_UNAVAILABLE}), 503
+    return jsonify({"providers": providers})
+
+
+@app.route("/api/ai/providers/<int:provider_id>", methods=["PATCH"])
+def ai_provider_patch(provider_id: int):
+    """Release 1 edit: enabled, priority, models and daily_caps only
+    (ai.store.update_provider validates each). The key stays in app.env,
+    edited through PATCH /api/settings/secrets."""
+    body = object_body(request)
+    try:
+        updated = ai_store.update_provider(provider_id, body)
+    except ai_store.InvalidChange as exc:
+        raise ValidationError(exc.message, field=exc.field or None) from None
+    except sqlite3.Error as exc:
+        log.warning("ai provider update failed: %s", type(exc).__name__)
+        return jsonify({"error": AI_SETTINGS_UNAVAILABLE}), 503
+    if updated is None:
+        return jsonify({"error": AI_PROVIDER_NOT_FOUND}), 404
+    return jsonify({"ok": True, "provider": _provider_view(updated)})
+
+
+@app.route("/api/ai/providers/<int:provider_id>/test", methods=["POST"])
+@limiter.limit("10 per hour")
+def ai_provider_test(provider_id: int):
+    """The manual Test of a saved provider with its saved key (§3.2): by id
+    only; the body is an empty object. A pass resets the breaker (clears
+    `misconfigured`). Answers {ok, message} with a fixed sentence."""
+    body = request.get_json(silent=True)
+    if body not in (None, {}):
+        raise ValidationError("The test takes no parameters.")
+    return _run_provider_test(provider_id, None)
 
 
 @app.route("/api/settings/recompute-targets", methods=["POST"])
@@ -1463,10 +1667,12 @@ def update_recipe_feedback(rid: int):
 
 
 @app.route("/api/recipes/from-url", methods=["POST"])
+@limiter.limit("30 per hour")
 def import_recipe_from_url():
-    """Try recipe-scrapers, fall back to Gemini Flash. Returns a *proposed*
-    recipe (the caller's UI lets the user review + edit before POSTing to
-    /api/recipes to actually save). No DB write happens here."""
+    """Try recipe-scrapers, fall back to the AI task recipe_import_page.
+    Returns a *proposed* recipe (the caller's UI lets the user review + edit
+    before POSTing to /api/recipes to actually save). No DB write happens
+    here."""
     body = object_body(request)
     reject_unknown(body, {"url"})
     url = http_url(body.get("url"), "url", required=True)
@@ -1474,10 +1680,13 @@ def import_recipe_from_url():
     proposal = recipes_scrape.scrape(url)
     used_llm = False
     if not proposal:
-        proposal = recipes_llm.parse_url(url)
+        try:
+            proposal = recipes_ai_import.parse_url(url)
+        except ai.AIUnavailable as e:  # busy or cap_reached: say so
+            return jsonify({"error": e.message}), (429 if e.reason == "cap_reached" else 503)
         used_llm = bool(proposal)
     if not proposal:
-        return jsonify({"error": "could not parse this URL", "tried": ["recipe-scrapers", "gemini"]}), 422
+        return jsonify({"error": "could not parse this URL", "tried": ["recipe-scrapers", "ai"]}), 422
 
     # Resolve each ingredient so the form can prefill macros + IT translations.
     resolved = [_resolve_ingredient_for_save(line) for line in (proposal.get("ingredients") or [])]
@@ -2408,11 +2617,19 @@ def llm_budget():
     month_ago = (datetime.utcnow() - timedelta(days=30)).isoformat()
 
     def query(where_clause, params):
+        # Deprecated alias over ai_calls (plan §3.8; removed in 4.0.0):
+        # Gemini rows only, the statuses llm_calls had; timeout and
+        # invalid_output read as error. AI activity: /api/ai/usage.
         rows = db._conn().execute(
             f"SELECT model, status, COUNT(*) AS n, "
             f"  COALESCE(SUM(input_tokens),0) AS in_t, "
             f"  COALESCE(SUM(output_tokens),0) AS out_t "
-            f"FROM llm_calls WHERE {where_clause} "
+            f"FROM (SELECT model, input_tokens, output_tokens, ts, "
+            f"  CASE WHEN status IN ('timeout','invalid_output') "
+            f"  THEN 'error' ELSE status END AS status "
+            f"  FROM ai_calls WHERE provider_kind = 'gemini' "
+            f"  AND status NOT IN ('started','refused')) "
+            f"WHERE {where_clause} "
             f"GROUP BY model, status",
             params,
         ).fetchall()
@@ -2426,51 +2643,21 @@ def llm_budget():
 
 
 @app.route("/api/recipes/generate", methods=["POST"])
+@limiter.limit("10 per hour")
 def recipe_generate():
-    """Gemini Pro recipe generator. Daily cap of 5 calls."""
-    from datetime import datetime
+    """AI recipe generator (task recipe_generate, at most 5 runs a day: the
+    task's daily_cap). Returns a *proposed* recipe holding only the task's
+    declared fields; errors are the AI layer's fixed sentences."""
     body = object_body(request)
     reject_unknown(body, {"prompt"})
     prompt_input = text(
         body.get("prompt"), "prompt", required=True, max_length=2000
     )
-
-    # Hard daily cap (separate from the model-class caps in llm.py)
-    today = datetime.utcnow().strftime("%Y-%m-%d")
-    n_today = db._conn().execute(
-        "SELECT COUNT(*) AS n FROM llm_calls WHERE purpose='recipe_generate' "
-        "AND ts LIKE ? AND status='ok'",
-        (f"{today}%",),
-    ).fetchone()["n"]
-    if n_today >= 5:
-        return jsonify({"error": "daily cap reached (5/day)"}), 429
-
-    from llm import call_json, LLMUnavailableError, RateLimitedError
-    schema_prompt = (
-        "Generate a single recipe matching this user request. Return ONLY valid "
-        "JSON, no prose, no markdown fences. Schema:\n"
-        "{\n"
-        '  "name": "string",\n'
-        '  "servings": <integer, default 2>,\n'
-        '  "total_time_min": <integer>,\n'
-        '  "active_time_min": <integer>,\n'
-        '  "cuisine": "<string>",\n'
-        '  "meal_slot": "breakfast|lunch|dinner|snack",\n'
-        '  "ingredients": ["<qty unit name>", ...],\n'
-        '  "steps": ["<step text>", ...],\n'
-        '  "notes": "<short string or null>"\n'
-        "}\n"
-        "Rules: ingredients in 'qty unit name' format (e.g. '400 g chicken thigh'); "
-        "no nutrition data; cooking-realistic times; concise steps.\n\n"
-        f"User request: {prompt_input}"
-    )
     try:
-        d = call_json("recipe_generate", "pro", schema_prompt)
-    except LLMUnavailableError as e:
-        return jsonify({"error": e.message}), 503
-    except RateLimitedError as e:
-        return jsonify({"error": e.message}), 429
-    return jsonify({"ok": True, "proposal": d})
+        result = ai.run("recipe_generate", request=prompt_input)
+    except ai.AIUnavailable as e:
+        return jsonify({"error": e.message}), (429 if e.reason == "cap_reached" else 503)
+    return jsonify({"ok": True, "proposal": result.data})
 
 
 def _uploaded_image(field: str = "file"):

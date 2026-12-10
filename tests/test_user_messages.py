@@ -7,8 +7,12 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "tests"))
+from _db_guard import data_dir  # noqa: E402  (tests/_db_guard.py)
 
-from errors import UserMessage
+_DATA = data_dir()  # nutrition imports config, which caches DB_PATH
+
+from errors import UserMessage  # noqa: E402
 from nutrition import resolve as nutrition_resolve
 
 

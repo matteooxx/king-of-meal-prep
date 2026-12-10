@@ -48,6 +48,123 @@ def _nutrition_fixture(path: Path) -> None:
         connection.close()
 
 
+# Schema 8 objects that schema 9 replaced (as tests/test_data_trust.py
+# rebuilds them): the smoke database starts as a schema-8 file holding one
+# llm_calls row from today, so the upgrade path runs at start-up.
+_V8_LLM_CALLS = """CREATE TABLE IF NOT EXISTS llm_calls (
+  id INTEGER PRIMARY KEY,
+  ts TEXT NOT NULL,
+  model TEXT NOT NULL,
+  purpose TEXT NOT NULL,
+  input_tokens INTEGER,
+  output_tokens INTEGER,
+  status TEXT NOT NULL CHECK (status IN ('ok','rate_limited','error'))
+);
+CREATE INDEX IF NOT EXISTS idx_llm_calls_ts ON llm_calls(ts);"""
+_V8_TRANSLATIONS = """CREATE TABLE IF NOT EXISTS translations (
+  english TEXT PRIMARY KEY,
+  italian TEXT NOT NULL,
+  source TEXT NOT NULL CHECK (source IN ('static','gemini'))
+)"""
+LEGACY_MODEL = "gemini-2.5-flash"
+# A made-up key: it must never come back in any response.
+SENTINEL_KEY = "AIzaSMOKE-sentinel-key-0123456789abcde"  # fake fixture  gitleaks:allow
+
+
+def _schema_eight_database(path: Path) -> None:
+    import db
+    from datetime import datetime, timezone
+    v8 = db.SCHEMA
+    for new, old in (
+        (db._AI_PROVIDERS_SQL + ";", ""),
+        (db._AI_PROVIDERS_GEMINI_INDEX_SQL + ";", ""),
+        (db._AI_CALLS_SQL + ";", _V8_LLM_CALLS),
+        (db._TRANSLATIONS_SQL, _V8_TRANSLATIONS),
+    ):
+        assert new in v8, new[:40]
+        v8 = v8.replace(new, old)
+    connection = sqlite3.connect(path)
+    try:
+        connection.executescript(v8)
+        connection.execute(
+            "INSERT INTO llm_calls (ts, model, purpose, input_tokens, "
+            "output_tokens, status) VALUES (?, ?, 'translate', 12, 34, 'ok')",
+            (datetime.now(timezone.utc).replace(tzinfo=None).isoformat(),
+             LEGACY_MODEL),
+        )
+        connection.execute("PRAGMA user_version = 8")
+        connection.commit()
+    finally:
+        connection.close()
+
+
+def _ai_checks(client, headers) -> None:
+    """R1.8: AI routes with no key, the generate refusal, the budget alias
+    with the migrated legacy row. No network: no key is set."""
+    from ai.router import REASONS
+    status = client.get("/api/ai/status")
+    assert status.status_code == 200, status.get_data(as_text=True)
+    tasks = status.get_json()["tasks"]
+    assert set(tasks) == {"recipe_generate", "recipe_import_page",
+                          "translate_terms"}, tasks
+    for name, task in tasks.items():
+        assert task["state"] == "off", (name, task)
+        assert task["reason"] == "not_configured", (name, task)
+        assert task["message"] == REASONS["not_configured"], (name, task)
+
+    generated = client.post("/api/recipes/generate",
+                            json={"prompt": "a quick leek soup"}, headers=headers)
+    assert generated.status_code == 503, generated.get_data(as_text=True)
+    assert generated.get_json() == {"error": REASONS["not_configured"]}
+
+    budget = client.get("/api/llm/budget")
+    assert budget.status_code == 200
+    payload = budget.get_json()
+    assert set(payload) == {"today", "week", "month"}, payload
+    for window, items in payload.items():
+        for item in items:
+            assert set(item) == {"model", "status", "n", "in_t", "out_t"}, item
+    assert {"model": LEGACY_MODEL, "status": "ok", "n": 1, "in_t": 12,
+            "out_t": 34} in payload["today"], payload["today"]
+
+    usage = client.get("/api/ai/usage")
+    assert usage.status_code == 200
+    assert any(group["task"] == "translate" and group["provider"] == "Gemini"
+               for group in usage.get_json()["today"]), usage.get_json()
+
+    providers = client.get("/api/ai/providers").get_json()["providers"]
+    gemini = next(p for p in providers if p["kind"] == "gemini")
+    assert gemini["key_set"] is False
+    tested = client.post(f"/api/ai/providers/{gemini['id']}/test",
+                         json={}, headers=headers)
+    assert tested.status_code == 200, tested.get_data(as_text=True)
+    assert tested.get_json() == {"ok": False, "message": "No key set."}
+
+
+def _key_never_returned(client, headers) -> None:
+    """With a key saved, no response carries it (checked last: nothing
+    after this may reach a provider)."""
+    saved = client.patch("/api/settings/secrets",
+                         json={"GEMINI_API_KEY": SENTINEL_KEY}, headers=headers)
+    assert saved.status_code == 200, saved.get_data(as_text=True)
+    responses = [saved]
+    for path in ("/api/settings", "/api/ai/status", "/api/ai/providers",
+                 "/api/ai/usage", "/api/llm/budget", "/api/data/export.json",
+                 "/health", "/settings", "/recipes"):
+        response = client.get(path)
+        assert response.status_code == 200, (path, response.status_code)
+        responses.append(response)
+    for response in responses:
+        body = response.get_data(as_text=True)
+        assert SENTINEL_KEY not in body, response.request.path
+        assert SENTINEL_KEY[:12] not in body, response.request.path
+    status = client.get("/api/ai/status").get_json()["tasks"]
+    assert status["recipe_generate"]["state"] == "ready", status
+    assert status["recipe_generate"]["provider"] == "Gemini", status
+    providers = client.get("/api/ai/providers").get_json()["providers"]
+    assert next(p for p in providers if p["kind"] == "gemini")["key_set"] is True
+
+
 def main() -> int:
     with tempfile.TemporaryDirectory(prefix="king-smoke-") as tmp:
         root = Path(tmp)
@@ -65,6 +182,7 @@ def main() -> int:
         (root / "app.env").write_text("", encoding="utf-8")
 
         import db
+        _schema_eight_database(root / "data.db")
         from app import app
 
         db.mark_setup_completed()
@@ -75,6 +193,9 @@ def main() -> int:
         assert health.status_code == 200, health.get_data(as_text=True)
         assert health.get_json()["schema_version"] == db.SCHEMA_VERSION
         assert "Content-Security-Policy" in health.headers
+        # AI state never enters /health (plan §3.2).
+        assert set(health.get_json()) == {"status", "checks", "schema_version"}
+        assert set(health.get_json()["checks"]) == {"database", "nutrition"}
 
         # No sign-in exists, and the routes that implemented it are gone.
         for removed in ("/login", "/reset-password", "/api/me"):
@@ -408,6 +529,10 @@ def main() -> int:
         )
         assert accepted.status_code == 200, accepted.get_data(as_text=True)
         assert accepted.get_json()["value"] == 5
+
+        ai_headers = {"X-Requested-With": "XMLHttpRequest", "X-CSRF-Token": csrf}
+        _ai_checks(client, ai_headers)
+        _key_never_returned(client, ai_headers)
         db.close_thread_conn()
 
     print("API smoke test passed")

@@ -1,5 +1,13 @@
 from __future__ import annotations
 
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _db_guard import data_dir  # noqa: E402  (tests/_db_guard.py)
+
+_DATA = data_dir()  # every test module fences the test database first
+
 import unittest
 
 from barcodes.gtin import BarcodeError, parse, valid_check_digit

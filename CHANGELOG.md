@@ -5,6 +5,142 @@ versioning from the first public release.
 
 ## Unreleased
 
+## 3.2.0 - 2026-12-10
+
+### Added
+
+- **An AI layer.** All AI calls now go through one package, `ai/`, instead of
+  the single-file Gemini client. It has three tasks, each with a fixed prompt,
+  a checked reply shape and a daily cap: `recipe_generate` (at most 5
+  generations a day), `recipe_import_page` (at most 100 pages a day sent to AI
+  import, a valid "not a recipe" answer included; pages that recipe-scrapers
+  parses never count) and `translate_terms` (no cap of its own). A task cap
+  counts runs that have a call started or succeeded; failed runs do not
+  count. Every call also counts against its provider's cap for the model
+  role it uses, until a failed attempt is closed. Gemini is the only provider in
+  this release; it starts with 1200 calls a day for the fast model and 40 for
+  the quality model, and a daily cap you had set by hand in 3.1 moves onto it.
+  Each task is ready, offline or off, and Settings says which and why.
+- **An AI activity log written before each call.** Every attempt gets a row
+  before the request is sent, so the daily caps hold even when several
+  requests arrive at once, and a row left open by a call that never
+  finished is closed as an error later. Rows older than 90 days are pruned at start-up.
+  Rows from the old `llm_calls` log are migrated.
+- **AI routes.** `GET /api/ai/status` (per task: ready, offline or off, with a
+  fixed sentence and the provider it would use), `GET /api/ai/usage` (today,
+  7 days, 30 days, grouped by task, provider and status, plus the caps),
+  `GET /api/ai/providers`, `PATCH /api/ai/providers/<id>` (enabled, priority,
+  models and daily caps) and `POST /api/ai/providers/<id>/test` (a saved
+  provider only, never an address in the request). No route returns a key.
+- **Settings: "AI providers" and "AI activity".** Edit the provider's models
+  and daily caps, switch it on or off, test its key, and read what was called
+  and what was refused.
+- **"Sent to:"** under the recipe generation field names the provider that
+  would receive the request.
+
+### Changed
+
+- **The key Test costs nothing.** It now asks Gemini to count the tokens of a
+  fixed word (`ping`) for each configured model (a `countTokens` request, which
+  generates nothing), sends the key only in a header, and answers with fixed
+  sentences instead of text from Google.
+- **Rate limits.** `POST /api/recipes/generate` is limited to 10 an hour (it
+  had no limit before, only the 5-a-day cap) and `POST /api/recipes/from-url`
+  to 30 an hour; the key Test routes allow 10 an hour. A limited request now
+  gets a JSON `429` with the message "Too many requests. Try again in a
+  while." instead of an HTML page.
+- **Import and generation errors say why.** When the AI layer is busy,
+  `/api/recipes/from-url` answers `503`; when the daily cap for imported pages
+  is reached it answers `429`. The recipe generator answers `429` for its cap
+  and `503` for everything else, with a fixed sentence. The `tried` list of a
+  failed URL import now says `ai` instead of `gemini`.
+- **URL import normalises the reply.** A page's recipe is cut down to what a
+  recipe save accepts: over-long text is truncated, servings are limited to
+  1-99, times are rounded and limited to 0-999 minutes, and long lists are
+  shortened. Servings must now be a JSON whole number (`4.0` is accepted); a
+  string such as `"4"` or `"4-6"`, or a fraction such as `2.5`, makes the reply
+  invalid. Earlier versions read servings as a number (`"4"` gave 4, `2.5` gave
+  2) and fell back to 1 only for text they could not read.
+- **Translations are batched and checked.** Names are translated in chunks of
+  100. An entry that is unusable (a line break, markup, a control character,
+  blank, or over 200 characters) leaves only that term untranslated (3.1 kept
+  the first line of a multi-line entry), and a term over 200 characters is
+  not sent at all. A reply that cannot be read, or has the wrong number of
+  entries, leaves its whole chunk untranslated after one retry (3.1 then fell
+  back to one call per term). A null or non-text entry now does the same;
+  3.1 left only that term untranslated. Any other reason the AI is unavailable (not configured, cap
+  reached, busy, offline) stops the remaining chunks. Translations are stored
+  with source `ai` (`gemini` before).
+- **Untrusted-page fence.** When a page contains a run of three or more angle
+  brackets, including look-alike characters and invisible characters between
+  them, the run is cut to two so a page cannot imitate the end of the fenced
+  area. A page without such a run is sent unchanged.
+- **Settings sections.** "Secrets" and "LLM Budget" are replaced by "AI
+  providers" (which now holds the Gemini key field with its Save and Test) and
+  "AI activity".
+- The setup wizard and Settings call the key Test through the AI layer.
+  Recipe forms and the Today page no longer name Gemini.
+
+### Deprecated
+
+- `GET /api/llm/budget` still answers (Gemini rows of the new log, with the
+  same keys). Use `GET /api/ai/usage`. It is removed in 4.0.0.
+- `POST /api/settings/test/gemini` still answers (it tests the typed or saved
+  Gemini key). Use `POST /api/ai/providers/<id>/test`. It is removed in 4.0.0.
+
+### Removed
+
+- `llm.py` and `recipes/llm.py`. Their work is done by `ai/` and
+  `recipes/ai_import.py`.
+
+### Fixed
+
+- **A locked database no longer wedges a thread.** If `db.tx()` timed out
+  waiting for the write lock, the thread stayed marked as inside a
+  transaction and every later write on it failed. The mark is now set only
+  after the transaction has begun, and an interrupt rolls the transaction
+  back.
+
+### Security
+
+- **Log redaction covers AI keys.** A log message or traceback that holds an
+  AI provider key setting, a key-bearing header (`x-goog-api-key`,
+  `authorization`), a bare Google key value or a bearer token is replaced by
+  `<redacted>`. No route returns a key, and provider text is never returned or
+  logged.
+- **The local/hosted boundary is tested.** `tests/test_z_ai_boundary.py` fails
+  when code outside `ai/` reaches the transport or adapters, when a task
+  builder imports anything but the standard library and the registry, when a
+  provider address or key name appears outside the places listed for it, when
+  the list of generic tasks changes, or when household data reaches a hosted
+  request (a canary run).
+- The portable export and the CSV export leave out AI provider settings and
+  AI activity, as they did the old call log.
+
+### Developer-facing
+
+- `tests/_db_guard.py` keeps every test module on a temporary database.
+- `make test` and `make smoke` need Python 3.15 or newer (run with
+  `PYTHON=python3.15` when `python3` is older), and `make test` uses a
+  temporary directory for the database, backups, `app.env` and the nutrition
+  index.
+- A packaging test checks that every first-party package the app imports is
+  copied into the image, and `scripts/container-smoke.sh` boots the built
+  image (CI runs it) and checks `/health`, the schema version and the log.
+- The service worker cache moves to `king-static-v14`.
+- The suite has 881 tests.
+
+### Migration
+
+- SQLite schema version `9`. It creates `ai_providers` and `ai_calls`,
+  inserts the Gemini provider row (with a hand-set `gemini_daily_caps` value,
+  if any, as its caps; the setting is then removed), turns every `llm_calls`
+  row into an `ai_calls` row with its status unchanged (fast or quality role
+  by model) and drops `llm_calls`, and rewrites translation sources `gemini`
+  as `ai`. The usual `data.db.pre-v8-to-v9.<timestamp>` backup is written
+  before it runs. Rebuild the image to pick up the release; an older
+  application cannot read a version 9 database.
+
 ## 3.1.0 - 2026-12-09
 
 ### Added

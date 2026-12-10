@@ -101,13 +101,31 @@
     formMode = mode;
     resetForm();
     $("formTitle").textContent = mode === "url" ? "Import from URL"
-                              : mode === "generate" ? "Generate with Gemini"
+                              : mode === "generate" ? "Generate with AI"
                               : mode === "paste" ? "Import pasted recipe"
                               : "New recipe";
     $("urlBlock").hidden = mode !== "url";
     $("generateBlock").hidden = mode !== "generate";
     $("pasteBlock").hidden = mode !== "paste";
+    if (mode === "generate") showSentTo();
     openModal("formModal");
+  }
+
+  // Decision 1: say where a typed request goes before it is sent — the
+  // first eligible provider (GET /api/ai/status), or why AI cannot answer.
+  let sentToRequest = 0;
+  async function showSentTo() {
+    const line = $("genSentTo");
+    const request = ++sentToRequest;
+    line.textContent = "";
+    let status;
+    try { status = await king.fetchJSON("/api/ai/status"); } catch { return; }
+    if (request !== sentToRequest) return;
+    const task = status.tasks && status.tasks.recipe_generate;
+    if (!task) return;
+    line.textContent = task.state === "ready"
+      ? `Sent to: ${task.provider}`
+      : (task.message || "");
   }
 
   async function generateRecipe() {
@@ -482,7 +500,7 @@
       fillFromProposal(r.proposal);
       $("urlResult").className = "result ok";
       $("urlResult").textContent = r.used_llm
-        ? "Parsed via Gemini (recipe-scrapers couldn't). Review + Save."
+        ? "Parsed with AI (recipe-scrapers couldn't). Review + Save."
         : "Parsed. Review + Save.";
     } catch (e) {
       $("urlResult").className = "result err";

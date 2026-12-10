@@ -1,9 +1,16 @@
 from __future__ import annotations
 
+import sys
 import unittest
+from pathlib import Path
 from unittest import mock
 
-from nutrition import resolve as nutrition_resolve
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _db_guard import data_dir  # noqa: E402  (tests/_db_guard.py)
+
+_DATA = data_dir()  # nutrition imports config, which caches DB_PATH
+
+from nutrition import resolve as nutrition_resolve  # noqa: E402
 from pantry.units import (
     canonical_key,
     from_canonical,

@@ -55,19 +55,21 @@ def tx():
                                    # against the SAME thread's connection
                                    # and so participate in this transaction
 
-    Nested `tx()` is forbidden — sqlite3 raises
-    `OperationalError: cannot start a transaction within a transaction`.
+    Nested `tx()` is forbidden: it raises
+    `RuntimeError("nested db.tx() is not supported")`.
     """
     c = _conn()
     # Detect nested-tx misuse and fail loudly rather than corrupt state.
     if getattr(_local, "in_tx", False):
         raise RuntimeError("nested db.tx() is not supported")
-    _local.in_tx = True
+    # Marked only once BEGIN succeeded: a BEGIN that times out on a locked
+    # database must not leave the thread marked as inside a transaction.
     c.execute("BEGIN IMMEDIATE")
+    _local.in_tx = True
     try:
         yield c
         c.execute("COMMIT")
-    except Exception:
+    except BaseException:
         try:
             c.execute("ROLLBACK")
         except sqlite3.OperationalError:
@@ -95,7 +97,68 @@ def close_thread_conn() -> None:
 # tracks the highest applied migration.
 # ---------------------------------------------------------------------------
 
-SCHEMA = """
+# Schema 9 objects, shared by SCHEMA (fresh databases) and _migration_9 so a
+# fresh and a migrated database store the same text in sqlite_master.
+# ai_providers: one row per configured AI provider; keys stay in app.env.
+# Kind 'gemini' is always hosted and can never be confirmed as local.
+_AI_PROVIDERS_SQL = """CREATE TABLE IF NOT EXISTS ai_providers (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  kind TEXT NOT NULL CHECK (kind IN ('gemini','openai_compat','ollama')),
+  label TEXT NOT NULL,
+  base_url TEXT,
+  address_class TEXT NOT NULL CHECK (address_class IN ('hosted','private')),
+  model_fast TEXT, model_quality TEXT, model_vision TEXT,
+  enabled INTEGER NOT NULL DEFAULT 1,
+  priority INTEGER NOT NULL,
+  local_confirmed_at TEXT, local_confirmed_url TEXT,
+  boundary_violation_at TEXT,
+  daily_cap_fast INTEGER, daily_cap_quality INTEGER, daily_cap_vision INTEGER,
+  created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+  CHECK (kind <> 'gemini' OR (local_confirmed_at IS NULL AND address_class = 'hosted')),
+  CHECK (kind = 'gemini' OR base_url IS NOT NULL),
+  CHECK (local_confirmed_at IS NULL OR address_class = 'private')
+)"""
+_AI_PROVIDERS_GEMINI_INDEX_SQL = (
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_ai_providers_gemini "
+    "ON ai_providers(kind) WHERE kind = 'gemini'"
+)
+# ai_calls: one row per attempt, written before the request is sent. The
+# last CHECK keeps household (personal) prompts away from anything that is
+# not a confirmed local provider.
+_AI_CALLS_SQL = """CREATE TABLE IF NOT EXISTS ai_calls (
+  id INTEGER PRIMARY KEY, ts TEXT NOT NULL,
+  run_id TEXT NOT NULL, attempt INTEGER NOT NULL,
+  task TEXT NOT NULL, role TEXT NOT NULL,
+  privacy TEXT NOT NULL CHECK (privacy IN ('generic','personal')),
+  provider_id INTEGER, provider_kind TEXT NOT NULL,
+  locality TEXT NOT NULL CHECK (locality IN ('local','private','hosted','none')),
+  model TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN
+    ('started','ok','error','timeout','rate_limited','invalid_output','refused')),
+  error_code TEXT, input_tokens INTEGER, output_tokens INTEGER, duration_ms INTEGER,
+  CHECK (privacy = 'generic' OR locality IN ('local','none'))
+)"""
+# The cap counts and age cut-offs of ai/store.py filter ai_calls by ts.
+# Created by init() and _migration_9, not by SCHEMA, so the schema-8
+# fixtures that tests derive from SCHEMA stay valid.
+_AI_CALLS_TS_INDEX_SQL = (
+    "CREATE INDEX IF NOT EXISTS idx_ai_calls_ts ON ai_calls(ts)"
+)
+_TRANSLATIONS_SQL = """CREATE TABLE IF NOT EXISTS translations (
+  english TEXT PRIMARY KEY,
+  italian TEXT NOT NULL,
+  source TEXT NOT NULL CHECK (source IN ('static','ai'))
+)"""
+
+# The Gemini provider row. These model ids are the one source of truth (the
+# 3.1 client's MODEL_IDS, removed in 3.2): fresh installs and _migration_9
+# use them. Caps per role: a hand-set settings_kv gemini_daily_caps
+# ({"flash": n, "pro": n}) moves onto the row; otherwise the 3.1 defaults.
+GEMINI_MODEL_FAST = "gemini-2.5-flash"
+GEMINI_MODEL_QUALITY = "gemini-2.5-pro"
+GEMINI_DEFAULT_DAILY_CAPS = {"flash": 1200, "pro": 40}
+
+SCHEMA = f"""
 CREATE TABLE IF NOT EXISTS user_profile (
   id INTEGER PRIMARY KEY DEFAULT 1 CHECK (id = 1),
   weight_kg REAL,
@@ -255,22 +318,12 @@ CREATE TABLE IF NOT EXISTS ad_hoc_meals (
 );
 CREATE INDEX IF NOT EXISTS idx_ad_hoc_date ON ad_hoc_meals(date);
 
-CREATE TABLE IF NOT EXISTS llm_calls (
-  id INTEGER PRIMARY KEY,
-  ts TEXT NOT NULL,
-  model TEXT NOT NULL,
-  purpose TEXT NOT NULL,
-  input_tokens INTEGER,
-  output_tokens INTEGER,
-  status TEXT NOT NULL CHECK (status IN ('ok','rate_limited','error'))
-);
-CREATE INDEX IF NOT EXISTS idx_llm_calls_ts ON llm_calls(ts);
+{_AI_PROVIDERS_SQL};
+{_AI_PROVIDERS_GEMINI_INDEX_SQL};
 
-CREATE TABLE IF NOT EXISTS translations (
-  english TEXT PRIMARY KEY,
-  italian TEXT NOT NULL,
-  source TEXT NOT NULL CHECK (source IN ('static','gemini'))
-);
+{_AI_CALLS_SQL};
+
+{_TRANSLATIONS_SQL};
 
 -- User-learned barcode→name links. Populated when the user scans an EAN
 -- that's not in nutrition.db and types the name themselves. Next scan of
@@ -490,7 +543,7 @@ CREATE TABLE IF NOT EXISTS migration_history (
 );
 """
 
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 
 
 # Default values for the long tail of editable knobs. Inserted into
@@ -1042,6 +1095,110 @@ def _migration_8(c: sqlite3.Connection) -> None:
     )
 
 
+def _gemini_caps_from_kv(c: sqlite3.Connection) -> tuple[int, int]:
+    """(fast, quality) daily caps: a hand-set gemini_daily_caps value per
+    model class where it reads as an integer (as the 3.1 client read it; below
+    zero kept as 0, which still blocks), else the default."""
+    caps = dict(GEMINI_DEFAULT_DAILY_CAPS)
+    row = c.execute(
+        "SELECT value_json FROM settings_kv WHERE key = 'gemini_daily_caps'"
+    ).fetchone()
+    if row is not None:
+        try:
+            stored = json.loads(row[0])
+        except (TypeError, ValueError):
+            stored = None
+        if isinstance(stored, dict):
+            for model_class in caps:
+                value = stored.get(model_class)
+                try:
+                    number = int(value)
+                except (TypeError, ValueError, OverflowError):
+                    continue
+                if not isinstance(value, bool):
+                    caps[model_class] = max(0, number)
+    return caps["flash"], caps["pro"]
+
+
+def _ensure_gemini_provider(c: sqlite3.Connection) -> int:
+    """Insert the Gemini provider row if missing; return its id."""
+    row = c.execute(
+        "SELECT id FROM ai_providers WHERE kind = 'gemini'"
+    ).fetchone()
+    if row is not None:
+        return int(row[0])
+    cap_fast, cap_quality = _gemini_caps_from_kv(c)
+    priority = c.execute(
+        "SELECT COALESCE(MAX(priority), 0) + 1 FROM ai_providers"
+    ).fetchone()[0]
+    now = datetime.now(timezone.utc).isoformat()
+    # OR IGNORE: a concurrent init that inserted first wins (unique index).
+    c.execute(
+        "INSERT OR IGNORE INTO ai_providers (kind, label, base_url, address_class, "
+        "model_fast, model_quality, model_vision, enabled, priority, "
+        "daily_cap_fast, daily_cap_quality, daily_cap_vision, "
+        "created_at, updated_at) "
+        "VALUES ('gemini', 'Gemini', NULL, 'hosted', ?, ?, NULL, 1, ?, "
+        "?, ?, NULL, ?, ?)",
+        (GEMINI_MODEL_FAST, GEMINI_MODEL_QUALITY, priority,
+         cap_fast, cap_quality, now, now),
+    )
+    return int(c.execute(
+        "SELECT id FROM ai_providers WHERE kind = 'gemini'"
+    ).fetchone()[0])
+
+
+def _table_exists(c: sqlite3.Connection, table: str) -> bool:
+    return c.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+        (table,),
+    ).fetchone() is not None
+
+
+def _migration_9(c: sqlite3.Connection) -> None:
+    """AI providers and per-call AI log; provider-neutral translations."""
+    c.execute(_AI_PROVIDERS_SQL)
+    c.execute(_AI_PROVIDERS_GEMINI_INDEX_SQL)
+    c.execute(_AI_CALLS_SQL)
+    c.execute(_AI_CALLS_TS_INDEX_SQL)
+
+    # The hand-set Gemini caps move onto the provider row.
+    gemini_id = _ensure_gemini_provider(c)
+    c.execute("DELETE FROM settings_kv WHERE key = 'gemini_daily_caps'")
+
+    # Every llm_calls row becomes one ai_calls attempt, status unchanged.
+    if _table_exists(c, "llm_calls"):
+        c.execute(
+            "INSERT INTO ai_calls (ts, run_id, attempt, task, role, privacy, "
+            "provider_id, provider_kind, locality, model, status, error_code, "
+            "input_tokens, output_tokens, duration_ms) "
+            "SELECT ts, 'legacy-' || id, 1, purpose, "
+            "CASE WHEN model = ? THEN 'fast' ELSE 'quality' END, "
+            "'generic', ?, 'gemini', 'hosted', model, status, NULL, "
+            "input_tokens, output_tokens, NULL "
+            "FROM llm_calls ORDER BY id",
+            (GEMINI_MODEL_FAST, gemini_id),
+        )
+    c.execute("DROP INDEX IF EXISTS idx_llm_calls_ts")
+    c.execute("DROP TABLE IF EXISTS llm_calls")
+
+    # Rebuild translations with source 'ai' in place of 'gemini'. The old
+    # table is renamed away (not the new one renamed in), so the new
+    # table's stored SQL matches SCHEMA exactly.
+    had_translations = _table_exists(c, "translations")
+    if had_translations:
+        c.execute("ALTER TABLE translations RENAME TO translations_v8")
+    c.execute(_TRANSLATIONS_SQL)
+    if had_translations:
+        c.execute(
+            "INSERT INTO translations (english, italian, source) "
+            "SELECT english, italian, "
+            "CASE WHEN source = 'gemini' THEN 'ai' ELSE source END "
+            "FROM translations_v8"
+        )
+        c.execute("DROP TABLE translations_v8")
+
+
 MIGRATIONS = {
     1: _migration_1,
     2: _migration_2,
@@ -1051,6 +1208,7 @@ MIGRATIONS = {
     6: _migration_6,
     7: _migration_7,
     8: _migration_8,
+    9: _migration_9,
 }
 
 
@@ -1126,6 +1284,10 @@ def init() -> None:
     # Seed singleton rows for tables that demand id=1
     c.execute("INSERT OR IGNORE INTO user_profile (id) VALUES (1)")
     c.execute("INSERT OR IGNORE INTO preferences (id) VALUES (1)")
+    # The Gemini provider row exists on every database (fresh installs get
+    # it here; _migration_9 adds it with the hand-set caps on upgrade).
+    _ensure_gemini_provider(c)
+    c.execute(_AI_CALLS_TS_INDEX_SQL)
     # Seed defaults — only INSERTs that don't already exist, so a user override
     # never gets clobbered on restart.
     now = datetime.now(timezone.utc).isoformat()

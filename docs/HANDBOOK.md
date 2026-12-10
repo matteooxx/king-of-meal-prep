@@ -36,7 +36,7 @@ Gunicorn (one process, eight gthread threads)
         +-- domain services and planners
         +-- SQLite application database (read/write)
         +-- SQLite nutrition index (read-only)
-        +-- optional Gemini HTTPS API
+        +-- AI layer (ai/), optional Gemini HTTPS API
 ```
 
 The reference container runs as UID/GID `1000:1000`, drops all capabilities,
@@ -54,14 +54,15 @@ directory and temporary filesystem are writable.
 | `planner/solver.py` | proposal generation, scoring, optimistic commit |
 | `pantry/dao.py` | pantry stock and reversible consumption |
 | `pantry/units.py` | canonical identity and unit conversion |
-| `recipes/` | recipe persistence, scrape, safe fetch, LLM, text import |
+| `recipes/` | recipe persistence, scrape, safe fetch, AI page import, text import |
+| `ai/` | AI layer: registry, schema check, call log and caps, router, transport, Gemini adapter, tasks |
 | `barcodes/` | GTIN validation, Open Food Facts parsing, lookup and cache |
 | `recognition.py` | durable unknown-barcode, product-photo, and OCR review |
 | `receipts.py` | receipt parsing, reconciliation, pantry commit, price history |
 | `image_processing.py` | bounded image decoding and metadata-free JPEG storage |
 | `data_portability.py` | portable exports and encrypted backup validation |
 | `nutrition/` | nutrition resolution and dataset bootstrap |
-| `i18n/` | English-to-Italian static and optional Gemini translation |
+| `i18n/` | English-to-Italian static dictionary and optional AI translation |
 | `settings.py` | secret environment persistence and runtime settings |
 | `static/`, `templates/` | browser UI and PWA assets |
 | `scripts/` | setup, health, nutrition refresh, TrueNAS integration |
@@ -91,7 +92,10 @@ commit, CI artifact, issue, or screenshot.
 
 ### Application Schema
 
-The SQLite schema version is `8`. Version `8` removes what only the former
+The SQLite schema version is `9`. Version `9` adds `ai_providers` and
+`ai_calls`, replaces `llm_calls` (its rows become `ai_calls` rows, status
+unchanged), moves a hand-set `gemini_daily_caps` setting onto the Gemini
+provider row and renames the translation source `gemini` to `ai`. Version `8` removes what only the former
 sign-in used: the `reset_tokens` table and the `auth_epoch` and
 `public_base_url` settings. Version `7` added durable per-100 g
 nutrition columns (`ean`, `kcal_100g`, `protein_100g`, `carbs_100g`,
@@ -120,7 +124,8 @@ Recipes and nutrition:
 - `receipt_imports`
 - `receipt_items`
 - `price_history`
-- `llm_calls`
+- `ai_providers`
+- `ai_calls`
 
 Planning and history:
 
@@ -499,7 +504,18 @@ API groups:
 - `/api/recognition-inbox/*`
 - `/api/data/export.json`, `/api/data/export.csv.zip`
 - `/api/data/backup`, `/api/data/backup/validate`
-- `/api/llm/budget`
+- `GET /api/ai/status`: per task, `ready`, `offline` or `off` with a fixed
+  reason sentence and the provider it would use first; no network access
+- `GET /api/ai/usage`: AI activity for today, 7 days and 30 days (UTC days),
+  grouped by task, provider, locality, privacy and status, plus each task's
+  daily cap and each provider's cap and use per model role
+- `GET /api/ai/providers`, `PATCH /api/ai/providers/<id>` (enabled, priority,
+  models, daily caps), `POST /api/ai/providers/<id>/test` (saved provider and
+  saved key only); keys are never returned
+- `/api/recipes/generate` (10 an hour), `/api/recipes/from-url` (30 an hour)
+- Deprecated, removed in 4.0.0: `/api/llm/budget` (use `/api/ai/usage`) and
+  `POST /api/settings/test/gemini` (use `/api/ai/providers/<id>/test`); both
+  still answer
 
 `GET /health` returns readiness for both SQLite
 databases plus the schema version. It returns `503` when either database is not
@@ -592,12 +608,26 @@ only, rejects URL credentials and non-global addresses, pins the validated IP,
 revalidates every redirect, ignores proxy environment variables, limits body
 size, and enforces per-hop and total timeouts.
 
-### Gemini
+### AI
 
-Gemini is optional. It supports generic recipe generation, parsing, and
-translation. Code must never send profile measurements, pantry inventory, meal
-history, credentials, or training data. Calls are logged by purpose/model/token
-count and subject to daily soft caps.
+AI is optional. Every call goes through the `ai/` package; only `ai/store.py`
+imports `db`, task builders import only the standard library and
+`ai.registry`, and nothing outside `ai/` imports `ai.transport` or
+`ai.adapters` (`tests/test_z_ai_boundary.py` enforces this and runs a canary
+that household data never reaches a hosted request). Gemini is the only
+provider in this release. Three tasks exist, all generic: `recipe_generate`
+(5 runs a day), `recipe_import_page` (100 pages a day sent to AI import,
+a valid "not a recipe" answer included; pages recipe-scrapers parses never
+count) and `translate_terms` (no task cap). Each attempt is logged in
+`ai_calls` before the request is sent. A task cap counts runs with an attempt
+started or succeeded; the provider's cap for a model role counts attempts
+started or succeeded, and a failed attempt stops counting once closed
+(Gemini starts at 1200 a day for the fast model and 40 for the quality
+model). Code must never send profile measurements, pantry inventory, meal
+history, credentials, or training data. Page text is fenced as untrusted, and
+the reply must match the task's schema. The key Test uses a free
+`countTokens` request. Log lines that carry an AI key or key header are
+redacted.
 
 ## 8. Development and Tests
 
@@ -620,7 +650,15 @@ Run all local checks:
 make check
 ```
 
-Expected tail: `Ran 283 tests`, `OK`, `API smoke test passed`, exit `0`.
+`make test` and `make smoke` need Python 3.15 or newer and stop with a message
+otherwise; when `python3` is older, run `make check PYTHON=python3.15`.
+`make test` runs the suite against a temporary directory for the database,
+backups, `app.env`, and nutrition index, and removes it afterwards.
+Every test module also fences its own database (`tests/_db_guard.py`).
+Neither the guard nor the Makefile clears `GEMINI_API_KEY`: a test run with it exported
+could reach Google through background translations, so unset it first.
+
+Expected tail: `Ran 881 tests`, `OK`, `API smoke test passed`, exit `0`.
 `AI-HANDBOOK.md` records the two disposable container paths that validate a
 published snapshot.
 
@@ -747,8 +785,8 @@ Settings > Data & Backup provides:
 - a structured JSON export;
 - a ZIP containing one CSV per portable table and a JSON manifest.
 
-These exports omit `app.env`, barcode-provider cache, LLM call
-logs, temporary planner proposals, and stored image bodies. A row records only
+These exports omit `app.env`, barcode-provider cache, AI provider
+settings, AI activity, temporary planner proposals, and stored image bodies. A row records only
 whether an image exists. CSV cells beginning with spreadsheet formula
 characters are prefixed defensively.
 
@@ -949,4 +987,4 @@ unsafe Git history remain.
   Measure with `python tests/fixtures/synthetic_planner.py --recipes 300
   --runs 5` (invented data, temporary database, prints timings, not run by the
   test suite)
-- Gemini features require an external provider
+- AI features require an external provider (Gemini)

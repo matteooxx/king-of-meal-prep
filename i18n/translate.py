@@ -3,63 +3,25 @@
 Three-tier lookup:
   1. translations table (DB)        — instant
   2. static dict ~250 cooking terms — instant
-  3. Gemini Flash (one term/call)   — ~200 ms, then cached forever
+  3. the AI task translate_terms    — one call per 100 misses, then cached
+                                      forever with source 'ai'
 
 Translations don't go stale, so we never expire entries.
+
+translate_terms is a background task (`interactive=False`): translate_many
+is called only from the background thread that app.py starts after a recipe
+save (`_translate_recipe_in_background`), never from a request.
 """
 from __future__ import annotations
 
 import logging
 
-from i18n.static_dict import lookup as static_lookup
-from llm import call, LLMUnavailableError, RateLimitedError
-
+import ai
 import db
+from ai.tasks.translate_terms import TERM_MAX, TERMS_MAX
+from i18n.static_dict import lookup as static_lookup
 
 log = logging.getLogger("king-of-meal-prep.i18n")
-
-
-def translate(en: str) -> str | None:
-    """English → Italian for an ingredient name. Returns None if we can't get
-    a translation (LLM disabled and not in dict). Caller (the recipe save
-    endpoint, the recipe page renderer) decides what to display on miss."""
-    en = (en or "").strip()
-    if not en:
-        return None
-
-    # 1. DB cache
-    row = db._conn().execute(
-        "SELECT italian FROM translations WHERE english = ?", (en.lower(),)
-    ).fetchone()
-    if row and row["italian"]:
-        return row["italian"]
-
-    # 2. Static dict
-    s = static_lookup(en)
-    if s:
-        # Cache for next time so we don't pay the lookup again
-        _cache(en, s, source="static")
-        return s
-
-    # 3. Gemini Flash
-    try:
-        text = call(
-            purpose="translate_ingredient",
-            model="flash",
-            prompt=(
-                "Translate this single cooking ingredient name from English to "
-                "Italian. Reply with ONLY the Italian translation, no quotes, "
-                "no prose, no punctuation other than what's in the word.\n\n"
-                f"English: {en}\nItalian:"
-            ),
-        )
-        it = text.strip().split("\n")[0].strip().strip('"').strip("'")
-        if it:
-            _cache(en, it, source="gemini")
-            return it
-    except (LLMUnavailableError, RateLimitedError) as e:
-        log.info("translate %r: LLM unavailable: %s", en, e)
-    return None
 
 
 def _cache(en: str, it: str, source: str) -> None:
@@ -73,22 +35,40 @@ def _cache(en: str, it: str, source: str) -> None:
         log.warning("translate cache write failed for %r: %s", en, e)
 
 
+def _sendable(en: str) -> bool:
+    """Whether the task accepts `en` as a term: at most TERM_MAX characters
+    (a longer one is left untranslated, never truncated: a cut name would be
+    cached under the whole one) and encodable as UTF-8."""
+    if len(en) > TERM_MAX:
+        return False
+    try:
+        en.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
 def translate_many(items: list[str]) -> dict[str, str]:
-    """Translate many at once.
+    """Translate many at once; returns {english: italian} for the terms it
+    could translate.
 
     Tier-0/1 (DB cache + static dict) hits are checked individually and
-    short-circuit. Anything that misses is batched into a SINGLE Gemini Flash
-    call with a JSON-array prompt, so a 15-ingredient recipe costs one HTTP
-    round-trip instead of fifteen. Falls back to per-item translate() on
-    JSON-shape failure.
+    short-circuit. The remaining distinct terms go to the AI task
+    translate_terms in chunks of at most TERMS_MAX, so a 15-ingredient
+    recipe costs one call. The task's schema fixes the reply's length to the
+    chunk's: a reply of another length is unusable as a whole, and there is
+    no per-item fallback call. An entry the task refuses (markup, a line
+    break, a control character, blank, longer than ENTRY_MAX) comes back as
+    None and only that term stays untranslated. When AI is unavailable the terms stay
+    untranslated: an unusable chunk moves on to the next one, any other
+    reason (not configured, cap reached, busy, offline) stops the rest.
     """
     out: dict[str, str] = {}
     misses: list[str] = []
+    seen: set[str] = set()
     for en in items:
         en = (en or "").strip()
-        if not en:
-            continue
-        if en in out:
+        if not en or en in out or en in seen:
             continue
         # Cache check
         row = db._conn().execute(
@@ -102,42 +82,29 @@ def translate_many(items: list[str]) -> dict[str, str]:
             _cache(en, s, source="static")
             out[en] = s
             continue
+        seen.add(en)
+        if not _sendable(en):
+            log.info("translate_many: a term over %d characters left untranslated",
+                     TERM_MAX)
+            continue
         misses.append(en)
-    if not misses:
-        return out
 
-    # Batch the misses through Gemini Flash in a single call.
-    try:
-        import json
-        prompt = (
-            "Translate these cooking ingredient names from English to Italian. "
-            "Reply with ONLY a JSON array of strings, same length and order as "
-            "the input. Each string is the Italian translation, no quotes, no "
-            "punctuation other than what's in the word.\n\n"
-            "Input (JSON):\n" + json.dumps(misses, ensure_ascii=False)
-        )
-        text = call(purpose="translate_ingredients_batch", model="flash", prompt=prompt)
-        # Tolerate ```json fences
-        import re as _re
-        m = _re.search(r"```(?:json)?\s*(\[.*?\])\s*```", text, _re.DOTALL)
-        if m: text = m.group(1)
+    for start in range(0, len(misses), TERMS_MAX):
+        chunk = misses[start:start + TERMS_MAX]
         try:
-            arr = json.loads(text.strip())
-        except json.JSONDecodeError:
-            arr = []
-        if isinstance(arr, list) and len(arr) == len(misses):
-            for en, it in zip(misses, arr):
-                if isinstance(it, str) and it.strip():
-                    cleaned = it.strip().split("\n")[0].strip().strip('"').strip("'")
-                    _cache(en, cleaned, source="gemini")
-                    out[en] = cleaned
-        else:
-            # Shape mismatch — fall back to one-by-one for whatever we can salvage.
-            log.info("translate_many: gemini batch shape mismatch, falling back per-item")
-            for en in misses:
-                t = translate(en)
-                if t:
-                    out[en] = t
-    except (LLMUnavailableError, RateLimitedError) as e:
-        log.info("translate_many: LLM unavailable: %s", e)
+            result = ai.run("translate_terms", terms=chunk)
+        except ai.AIUnavailable as e:
+            log.info("translate_many: AI unavailable (%s)", e.reason)
+            if e.reason == "invalid_output":
+                continue  # this chunk's reply was unusable; try the next
+            break  # not configured, cap, busy, offline: the rest would fail too
+        dropped = 0
+        for en, it in zip(chunk, result.data):
+            if it is None:  # an entry the task refused: left untranslated
+                dropped += 1
+                continue
+            _cache(en, it, source="ai")
+            out[en] = it
+        if dropped:
+            log.info("translate_many: %d unusable entries left untranslated", dropped)
     return out
