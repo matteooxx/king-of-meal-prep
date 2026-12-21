@@ -237,7 +237,8 @@ class RegistrationRejects(unittest.TestCase):
                 Registry().register(task)
                 self.assertGreaterEqual(task.total_timeout_s, registry.MIN_TOTAL_TIMEOUT_S)
         self.assertEqual({t.name for t in registry.tasks()},
-                         {"recipe_generate", "recipe_import_page", "translate_terms"})
+                         {"recipe_generate", "recipe_import_page", "translate_terms",
+                          "household_self_test", "recipe_generate_local"})
 
     def test_duplicate_name(self):
         reg = Registry()
@@ -352,7 +353,7 @@ class RegistrationRejects(unittest.TestCase):
 
     def test_unknown_task(self):
         with self.assertRaises(R.UnknownTask):
-            R.get("recipe_generate_local")
+            R.get("no_such_task")
 
 
 class ProjectionAndCheck(unittest.TestCase):
@@ -864,7 +865,8 @@ class ImportHygiene(unittest.TestCase):
 
     def test_only_the_call_sites_import_ai(self):
         allowed = {
-            "app.py": {"ai", "ai.router", "ai.store"},
+            # ai.registry: NEEDS and InputError for the context preview (R3.4)
+            "app.py": {"ai", "ai.registry", "ai.router", "ai.store"},
             "recipes/ai_import.py": {"ai"},
             "i18n/translate.py": {"ai", "ai.tasks.translate_terms"},
         }

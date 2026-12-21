@@ -108,7 +108,7 @@
     const option = $("generateOption");
     const hint = $("generateOptionHint");
     if (generateOptionHint === null) generateOptionHint = hint.textContent;
-    const task = await king.aiTask("recipe_generate");
+    const task = await king.generateTask();
     if (!task) return;  // unknown: leave it; the server answers with a sentence
     const ready = task.state === "ready";
     option.disabled = !ready;
@@ -152,28 +152,41 @@
 
   // Decision 1: say where a typed request goes before it is sent — the
   // first eligible provider (GET /api/ai/status), or why AI cannot answer.
+  // R3.6: while typed requests stay on the local AI the task is personal and
+  // its provider is a local AI the owner confirmed, or none ("Local AI
+  // required"); a hosted provider is never named then.
+  const LOCAL_AI_REQUIRED = "Local AI required.";
   let sentToRequest = 0;
   async function showSentTo() {
     const line = $("genSentTo");
     const request = ++sentToRequest;
     line.textContent = "";
     $("genGoBtn").disabled = false;
-    const task = await king.aiTask("recipe_generate");
+    const task = await king.generateTask();
     if (request !== sentToRequest || !task) return;
     const ready = task.state === "ready";
+    const local = task.privacy === "personal";
     // Not ready: say why, offer the paths without AI, and do not send.
     $("genGoBtn").disabled = !ready;
+    const why = `${task.message || "AI is not available."} ${NO_AI_PATHS}`;
     line.textContent = ready
-      ? `Sent to: ${task.provider}`
-      : `${task.message || "AI is not available."} ${NO_AI_PATHS}`;
+      ? `Sent to: ${task.provider}${local ? " (your local AI only)" : ""}`
+      : local && task.reason === "local_ai_required" ? `${LOCAL_AI_REQUIRED} ${why}` : why;
   }
 
+  // Review #62 (as #58): the Generate button keeps focus while a run is in
+  // flight (a local one can take up to 90 s), so it is never disabled then;
+  // a flag ignores a second press and aria-disabled says so.
+  let generating = false;
   async function generateRecipe() {
+    if (generating) return;
     const p = document.getElementById("genPromptInput").value.trim();
     const out = document.getElementById("genResult");
     if (!p) { out.className = "result err"; out.textContent = "Type a prompt."; return; }
     out.className = "result"; out.textContent = "Generating…";
-    document.getElementById("genGoBtn").disabled = true;
+    const go = $("genGoBtn");
+    generating = true;
+    go.setAttribute("aria-disabled", "true");
     try {
       const r = await king.fetchJSON("/api/recipes/generate", {
         method: "POST", body: JSON.stringify({ prompt: p }),
@@ -184,7 +197,10 @@
     } catch (e) {
       out.className = "result err";
       out.textContent = e.message;  // the server's fixed sentence, or app.js's
-    } finally { document.getElementById("genGoBtn").disabled = false; }
+    } finally {
+      generating = false;
+      go.removeAttribute("aria-disabled");
+    }
   }
 
   async function importText() {

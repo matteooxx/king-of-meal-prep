@@ -17,7 +17,10 @@ provider whose context cannot hold the prompt (a `refused` row, no
 lookup, no connect) and uses the next, and with none big enough the run
 ends `too_long` (422 on the routes); the key is sent only when one is
 set; the openai_compat Test is one GET /models; "Sent to:" names the
-provider a run would really try first (caps and breaker included).
+provider a run would really try first (caps and breaker included). A
+personal task's prompt reaches a confirmed local provider through the real
+transport on the LocalEndpoint of the attempt (R3.2b); a generic task
+keeps its plain Classification.
 
 Sockets are mocked under the real transport (tests/test_z_ai_pinning.py's
 FakeNet); names resolve through tests/_fake_dns.py; a fake clock. No
@@ -47,6 +50,7 @@ if not config.SECRET_KEY:
 
 import db
 import ai
+from ai import boundary as B
 from ai import registry
 from ai import router as R
 from ai import store
@@ -212,27 +216,45 @@ class CheckTests(RoutingCase):
 
 class PersonalTests(RoutingCase):
 
-    def test_a_personal_task_reaches_no_provider_even_a_confirmed_private_one(self):
-        # Release 3 adds verify_local(); until then a personal task is
-        # refused before any provider, openai_compat included.
-        self.private(confirmed=True)
+    def test_a_personal_task_reaches_no_unconfirmed_provider(self):
+        # §3.3, point 1: neither Gemini nor an unconfirmed private provider
+        # is in a personal task's chain; nothing is looked up or sent.
+        self.private()
         self.net.serve(PRIVATE_V4, http_reply(200, chat(answer())))
         r = self.router(fake_task("fake_personal", privacy=registry.PERSONAL,
                                   origin=registry.HOUSEHOLD))
         self.assertUnavailable("local_ai_required", r, "fake_personal")
-        self.assertEqual((self.dns.calls, self.net.connects), ([], []))
-        # And the transport refuses a personal prompt to that endpoint.
-        from ai import boundary as B
-        from ai import transport as T
-        endpoint = B.classify_url(PRIVATE_URL, resolver=self.dns)
-        request = O.build_request(base_url=PRIVATE_URL, model="m", key=None, system="",
-                                  user="x", schema={"type": "object", "properties": {}},
-                                  max_output_tokens=8)
-        with self.assertRaises(ProviderError) as cm:
-            T.send(request, privacy=registry.PERSONAL, endpoint=endpoint,
-                   timeouts=T.Timeouts(connect=2, read=5, total=5), network_backend=self.net)
-        self.assertEqual(cm.exception.code, "refused")
-        self.assertEqual(self.net.connects, [])
+        self.assertEqual((self.dns.calls, self.net.connects, self.spy.calls), ([], [], []))
+
+    def test_a_personal_prompt_reaches_the_confirmed_local_provider(self):
+        # R3.2b (§3.3, point 2): the router sends a personal task's prompt
+        # to the LocalEndpoint verify_local() made of THIS attempt's
+        # verdict, through the real transport, pinned to the verified
+        # address. One lookup for the attempt: verify_local resolves nothing.
+        pid = self.private(confirmed=True)
+        self.net.serve(PRIVATE_V4, http_reply(200, chat(answer("local"))))
+        r = self.router(fake_task("fake_personal", privacy=registry.PERSONAL,
+                                  origin=registry.HOUSEHOLD))
+        result = r.run("fake_personal", {"text": "SENTINEL-household"})
+        self.assertEqual((result.data, result.locality), ({"answer": "local"}, "local"))
+        self.assertEqual(self.dns.calls, [NAME])
+        self.assertEqual(self.net.connects, [(PRIVATE_V4, 8080)])
+        [sent] = bodies(self.net, PRIVATE_V4)
+        self.assertIn("SENTINEL-household", json.dumps(sent))
+        [(_, kw)] = self.spy.calls
+        self.assertIs(type(kw["endpoint"]), B.LocalEndpoint)
+        self.assertEqual(self.call_rows(), [(pid, "local", "ok", None)])
+
+    def test_a_generic_task_on_a_confirmed_provider_keeps_its_classification(self):
+        # Generic tasks are unchanged: no verify_local, the plain verdict.
+        self.private(confirmed=True)
+        self.disable_gemini()
+        self.net.serve(PRIVATE_V4, http_reply(200, chat(answer())))
+        with mock.patch.object(B, "verify_local",
+                               side_effect=AssertionError("verify_local called")):
+            self.router(fake_task()).run("fake_generic", {"text": "x"})
+        [(_, kw)] = self.spy.calls
+        self.assertIs(type(kw["endpoint"]), B.Classification)
 
 
 # ------------------------------------------------------- keys and probe

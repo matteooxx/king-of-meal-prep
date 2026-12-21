@@ -62,13 +62,15 @@ Rules (§3.3, §3.4):
   identity are accepted;
 - a URL with user info, a query or a fragment is refused before sending,
   so a key can never ride in a URL;
-- privacy: only GENERIC prompts are sent. A PERSONAL prompt needs the
-  endpoint of THIS attempt to be one boundary.verify_local() made (§3.3,
-  enforcement point 2): the check reads the endpoint object the router
-  passes for the attempt, never a stored value. verify_local() arrives in
-  Release 3 (_LOCAL_ENDPOINTS is empty until then), so a personal prompt
-  is refused (`refused`) before any connection is made; a Classification,
-  even a private one, is not a confirmation;
+- privacy: a GENERIC prompt goes to any endpoint. A PERSONAL prompt needs
+  the endpoint of THIS attempt to be one boundary.verify_local() made
+  (§3.3, enforcement point 2): its type must be exactly one of
+  _LOCAL_ENDPOINTS (boundary.LocalEndpoint; a subclass or a lookalike is
+  not), read from the endpoint object the router passes for the attempt,
+  never from a stored value. Any other endpoint, a Classification
+  included, even a private one, is refused (`refused`) before any
+  connection is made. A LocalEndpoint is pinned and its peer checked as
+  any endpoint is;
 - the key and the prompt are never logged or put in an error, and no
   upstream text (body, reason phrase, exception message) reaches a
   ProviderError or a log line: errors carry only a code and the HTTP
@@ -106,9 +108,9 @@ MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 MAX_ERROR_BYTES = 64 * 1024
 # POST: a task request; GET: a probe (empty body, no Content-Type).
 METHODS = frozenset({"POST", "GET"})
-# The endpoint types boundary.verify_local() makes (Release 3). Empty until
-# then: no endpoint qualifies for a personal prompt.
-_LOCAL_ENDPOINTS: tuple[type, ...] = ()
+# The endpoint types boundary.verify_local() makes (§3.3, point 2): the only
+# ones a personal prompt is sent to (exact type, module docstring).
+_LOCAL_ENDPOINTS: tuple[type, ...] = (_boundary.LocalEndpoint,)
 
 
 @dataclass(frozen=True)
@@ -499,9 +501,9 @@ def send(
         raise _fail("refused", host)
     if endpoint.address_class == _boundary.HOSTED and endpoint.scheme != "https":
         raise _fail("refused", host)  # §3.3: https only for hosted
-    if privacy != GENERIC and not isinstance(endpoint, _LOCAL_ENDPOINTS):
+    if privacy != GENERIC and type(endpoint) not in _LOCAL_ENDPOINTS:
         # §3.3, point 2: only an endpoint verify_local() made for this
-        # attempt may receive a personal prompt (Release 3).
+        # attempt may receive a personal prompt.
         raise _fail("refused", host)
 
     start = time.monotonic()

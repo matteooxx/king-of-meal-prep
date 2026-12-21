@@ -519,6 +519,8 @@ a:hover { text-decoration: underline; text-underline-offset: 3px; }
 }
 .btn:hover:not(:disabled) { background: var(--bg-elev-1); border-color: var(--text); }
 .btn:disabled { opacity: .4; cursor: not-allowed; }
+/* A button busy with its own request keeps focus (aria-disabled, never disabled). */
+.btn[aria-disabled="true"] { opacity: .6; cursor: progress; }
 
 .btn-primary {
   background: var(--accent);
@@ -1867,6 +1869,50 @@ body {
   justify-content: flex-end;
   gap: var(--sp-2);
   margin-top: var(--sp-4);
+}
+
+/* Native modal <dialog> (R3.1 confirm-local): the .modal-card look on the
+   dialog itself, the .modal backdrop on ::backdrop. The two overscroll
+   rules keep scrolling inside the dialog or over the backdrop from moving
+   the page (no scroll lock on body). */
+dialog:modal {
+  overscroll-behavior: contain;
+}
+dialog::backdrop {
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+dialog.confirm-dialog {
+  color: var(--text);
+  width: min(480px, calc(100% - 2 * var(--sp-4)));
+}
+dialog.confirm-dialog::backdrop {
+  background: rgba(4, 6, 3, 0.76);
+  backdrop-filter: blur(5px);
+}
+.confirm-dialog .modal-head h1 {
+  margin: 0;
+  font-size: 20px;
+  font-weight: 500;
+  letter-spacing: 0;
+}
+/* R3.4 household context preview: wider, one scrollable block per need.
+   pre-wrap keeps every line break and lets long lines reflow. */
+dialog.context-preview {
+  width: min(720px, calc(100% - 2 * var(--sp-4)));
+}
+.context-preview .context-block { margin: var(--sp-3) 0 0; }
+.context-preview figcaption { font-weight: 500; margin-bottom: var(--sp-1); }
+.context-preview pre {
+  margin: 0;
+  max-height: 16rem;
+  overflow: auto;
+  padding: var(--sp-2);
+  border: 1px solid var(--hairline-strong);
+  font-family: var(--ff-mono);
+  font-size: var(--fs-xxs);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 .field input[type="text"],

@@ -505,10 +505,13 @@ API groups:
 - `/api/data/export.json`, `/api/data/export.csv.zip`
 - `/api/data/backup`, `/api/data/backup/validate`
 - `GET /api/ai/status`: per task, `ready`, `offline` or `off` with a fixed
-  reason sentence and the provider it would use first; no network access
+  reason sentence and the provider it would use first, plus `generate_task`
+  (the task "Generate with AI" would run now); no network access
 - `GET /api/ai/usage`: AI activity for today, 7 days and 30 days (UTC days),
-  grouped by task, provider, locality, privacy and status, plus each task's
-  daily cap and each provider's cap and use per model role
+  grouped by task, provider, locality, privacy and status; `ledger`, the same
+  windows grouped by privacy, locality and whether anything was sent, each
+  group with a fixed label; plus each task's daily cap and each provider's
+  cap and use per model role
 - `GET /api/ai/providers` (the providers with `rung`, `context_tokens`,
   `context_tokens_set`, `context_tokens_default`, the kinds that can be added,
   `suggested_daily_cap` and `context_tokens_min`); `POST /api/ai/providers`
@@ -521,6 +524,17 @@ API groups:
   returned: only `{set, length}`. While setup is unfinished only `GET` and
   `POST /api/ai/providers`, `PATCH /api/ai/providers/<id>` and the Test are
   allowed
+- `POST /api/ai/providers/<id>/confirm-local` and `DELETE` on the same route
+  (30 an hour each): confirm a private provider as local, or revoke it.
+  Refused for Gemini, for a provider with a `boundary_violation_at` mark and
+  for any class but private. The provider view carries `local_confirmed` and
+  `local_confirmed_at`. Neither is allowed while setup is unfinished
+- `GET /api/ai/context-preview` (60 an hour): the household blocks a
+  personal task would send; `days` (recent meals, default 7) and
+  `week_start` (week plan, default this week) are optional, a receipt only
+  with `receipt_id`. It reads the database only and sends nothing
+- `POST /api/ai/providers/<id>/self-test` (10 an hour, 20 a day): "Test with
+  household data", for a provider confirmed as local only (`409` otherwise)
 - `/api/recipes/generate` (10 an hour), `/api/recipes/from-url` (30 an hour)
 - Removed in 4.0.0: `GET /api/llm/budget` (use `/api/ai/usage`),
   `POST /api/settings/test/gemini` (use `/api/ai/providers/<id>/test`),
@@ -623,13 +637,14 @@ size, and enforces per-hop and total timeouts.
 ### AI
 
 AI is optional. Every call goes through the `ai/` package; only `ai/store.py`
-imports `db`, task builders import only the standard library and
+and `ai/personal.py` import `db` (only `ai/router.py` imports `ai.personal`),
+task builders import only the standard library and
 `ai.registry`, and nothing outside `ai/` imports `ai.transport` or
 `ai.adapters` (`tests/test_z_ai_boundary.py` enforces this and runs a canary
 that household data never reaches a hosted request). A provider is Gemini or an
 OpenAI-compatible server (for example Ollama), added, ordered and deleted in
 Settings; keys live in `app.env` as `GEMINI_API_KEY` and
-`AI_PROVIDER_<n>_API_KEY`, bound to the provider id. Three tasks exist, all generic: `recipe_generate`
+`AI_PROVIDER_<n>_API_KEY`, bound to the provider id. Three general tasks exist: `recipe_generate`
 (5 runs a day), `recipe_import_page` (100 pages a day sent to AI import,
 a valid "not a recipe" answer included; pages recipe-scrapers parses never
 count) and `translate_terms` (no task cap). Each attempt is logged in
@@ -644,8 +659,50 @@ and sends nothing (SECURITY.md, "AI Provider Privacy"). Providers are tried in
 their set order and a failure falls back to the next enabled one. A provider
 with a context figure (4096 for a private one unless set) is sent a request
 only if the prompt and a useful answer fit; otherwise it is skipped, and when
-that is the only obstacle the task answers `too_long`. Code must never send profile measurements, pantry inventory, meal
-history, credentials, or training data. Page text is fenced as untrusted, and
+that is the only obstacle the task answers `too_long`.
+
+*Household data.* The three tasks above are general: they send no profile
+measurements, pantry inventory, meal history or credentials. A personal task
+is the only way household data leaves the database, and only to a provider
+confirmed as local. The owner confirms a private provider in Settings
+(`POST /api/ai/providers/<id>/confirm-local`); the confirmation is stored
+with the base URL and holds only while the URL is unchanged. Drift ends it:
+a class change, a refused address or a redirect clears the confirmation with
+the mark, and a passing Test brings the provider back as private and
+unconfirmed. `ai/personal.py` builds the blocks (pantry list, items expiring
+soon, targets with weight, preferences with favourite recipes by name, recent
+meals, the week plan, one receipt, none if it was discarded, with numbers
+of 8 digits or more replaced by `[number]`). Only `ai/router.py` imports it,
+and an attempt reads them only after `boundary.verify_local` passed for it
+(the preview and the household test's empty-pantry check read them without
+sending anything);
+the transport sends a personal prompt only to the endpoint that returns. In
+this release two personal tasks exist: `household_self_test` and
+`recipe_generate_local`.
+
+*Preview and test.* Settings > AI providers has "Preview household context"
+(`GET /api/ai/context-preview`, last 7 days and this week by default, byte
+for byte what a request carries, nothing sent) and, for a confirmed
+provider, "Test with household data" (`POST /api/ai/providers/<id>/self-test`:
+the pantry list and a question about its size, a fixed sentence back; an
+empty pantry sends nothing and answers "Not tested").
+
+*Typed recipe requests.* The switch `ai_generate_local_only` (off by default,
+in the portable exports) makes `/api/recipes/generate` run
+`recipe_generate_local`: the same prompt, schema and limits, as a personal
+task, so the typed text goes only to a confirmed local provider or nowhere
+(`local_ai_required`). The 5 a day cap is shared with `recipe_generate`. The
+switch is read for every request; if it cannot be read the route answers
+`503` and sends nothing. `generate_task` in `/api/ai/status` says which task
+runs.
+
+*Ledger.* `ledger` in `/api/ai/usage`, shown as "Where your data went" at the
+top of AI activity, counts tries (one `ai_calls` row each) by privacy,
+locality and whether anything was handed to a provider. A try that started or
+failed counts as sent; a try stopped by the connection checks is labelled as
+such, and a pair the code cannot write is shown first as unexpected.
+
+Page text is fenced as untrusted, and
 the reply must match the task's schema. The Test of a Gemini key uses a free
 `countTokens` request; an OpenAI-compatible server gets `GET {base}/models`. Log lines that carry an AI key or key header are
 redacted.
@@ -679,7 +736,7 @@ Every test module also fences its own database (`tests/_db_guard.py`).
 Neither the guard nor the Makefile clears `GEMINI_API_KEY`: a test run with it exported
 could reach Google through background translations, so unset it first.
 
-Expected tail: `Ran 1172 tests`, `OK`, `API smoke test passed`, exit `0`.
+Expected tail: `Ran 1356 tests`, `OK`, `API smoke test passed`, exit `0`.
 `AI-HANDBOOK.md` records the two disposable container paths that validate a
 published snapshot.
 
@@ -747,6 +804,16 @@ the 5 recipe generations) and writes `ai_calls` rows. Run it only with
 `docker exec` in the running container, never with `docker run` of a new image
 on the production volume. To test one provider, put it first or disable the
 others.
+It always tests the generic routing, even with "Typed recipe requests stay on
+your local AI" on, and it never sends household data.
+
+To confirm a provider as local, first check what it forwards to. A gateway
+passes requests on to other servers, and King checks addresses, not what a
+server does with a request. Confirm it in Settings only if it forwards
+requests only to machines you run (read its configuration, not just its
+address), then run "Test with household data". If where it forwards requests
+changes, revoke the confirmation. Moving the provider to another address
+ends it by itself.
 
 To reach an AI server on another Docker network by name, copy
 `compose.ai-network.example.yaml` outside the repository, replace

@@ -1,4 +1,5 @@
-"""recipe_generate: a recipe from a typed request (final plan §3.5).
+"""recipe_generate and recipe_generate_local: a recipe from a typed request
+(final plan §3.5; Release 3 step 6).
 
 Called by the route `app.py:recipe_generate`, whose 5-per-day check is now
 this task's `daily_cap`. The prompt is the route's pre-3.2.0
@@ -7,8 +8,14 @@ this task's `daily_cap`. The prompt is the route's pre-3.2.0
 old prompt byte for byte (checked in R1.3 against the old call site).
 
 The request is typed by the user into the AI request field: generic data
-(Decision 1). `recipe_generate_local` (Release 3) will share this prompt,
-schema and limits as a personal task.
+(Decision 1). `recipe_generate_local` (R3.6, owner H3) is the same task
+registered as personal: the route runs it instead when the owner's switch
+`ai_generate_local_only` is on, so the request goes only to a local AI the
+owner confirmed. It is LOCAL_TASK below, made from TASK with only its
+name, its privacy class and its shared count changed: the same prompt
+builder, schema, inputs, check and limits (the same objects), no `needs`.
+Two registered tasks keep the class fixed at registration (§3.5); both
+count against one 5-per-day total (cap_shared_with).
 
 Output, after schema validation: the old route returned the reply wholesale
 (`"proposal": d`); now only the declared keys are returned, every one of
@@ -22,9 +29,14 @@ them present:
 """
 from __future__ import annotations
 
+import dataclasses
 from typing import Any, Mapping
 
-from ai.registry import GENERIC, TYPED, CheckFailed, Prompt, Spec, Task, register
+from ai.registry import (GENERIC, PERSONAL, TYPED, CheckFailed, Prompt, Spec, Task,
+                         register)
+
+NAME = "recipe_generate"
+LOCAL_NAME = "recipe_generate_local"
 
 # app.py recipe_generate: text(body["prompt"], max_length=2000)
 REQUEST_MAX = 2000
@@ -118,7 +130,7 @@ def check(data: Mapping[str, Any], inputs: Mapping[str, Any]) -> dict[str, Any]:
 
 
 TASK = register(Task(
-    name="recipe_generate",
+    name=NAME,
     privacy=GENERIC,
     role="quality",
     inputs={"request": Spec("text", max=REQUEST_MAX, origin=TYPED)},
@@ -134,5 +146,15 @@ TASK = register(Task(
     attempt_timeout_s=30,    # the 3.1 Gemini client's timeout
     total_timeout_s=90,
     daily_cap=5,             # today's limit (app.py recipe_generate)
+    cap_shared_with=(LOCAL_NAME,),  # one 5-per-day total with the local task
     interactive=True,
+))
+
+# R3.6 [owner H3]: the same task, personal. Only the name, the class and
+# the shared count differ; everything else is TASK's own (registered) value.
+LOCAL_TASK = register(dataclasses.replace(
+    TASK,
+    name=LOCAL_NAME,
+    privacy=PERSONAL,
+    cap_shared_with=(NAME,),
 ))

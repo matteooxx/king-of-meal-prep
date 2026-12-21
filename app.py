@@ -35,6 +35,7 @@ import prepared
 import receipts
 import recognition
 import settings as app_settings
+from ai import registry as ai_registry
 from ai import router as ai_router
 from ai import store as ai_store
 from barcodes import service as barcode_service
@@ -632,6 +633,7 @@ _EDITABLE_KV = {
     "timezone", "planner_preserve_manual", "expiry_days_by_category",
     "macro_split_override", "difficulty_labels", "training_delta_per_slot",
     "weekday_set", "allergy_exceptions", "planner_slots",
+    "ai_generate_local_only",
 }
 
 
@@ -787,6 +789,7 @@ def _validated_kv_value(key: str, value):
         "shopping_include_optional",
         "barcode_online_lookup",
         "planner_preserve_manual",
+        "ai_generate_local_only",
     }:
         if not isinstance(value, bool):
             raise ValidationError("must be true or false", field="value")
@@ -968,6 +971,26 @@ def _cap_value(cap):
     return cap if type(cap) is int else None
 
 
+# R3.6 [owner H3]: the switch "Typed recipe requests stay on your local AI"
+# (settings_kv, off by default) and the task POST /api/recipes/generate runs
+# for each position: the personal task goes only to a local AI the owner
+# confirmed (never a hosted or an unconfirmed private provider); the generic
+# one to any eligible provider. Both share one 5-per-day count (§3.5).
+GENERATE_LOCAL_ONLY_KEY = "ai_generate_local_only"
+GENERATE_TASK = "recipe_generate"
+GENERATE_LOCAL_TASK = "recipe_generate_local"
+# The switch could not be read (review #62): generation fails closed, since
+# the switch may be on, so nothing is run and nothing is sent.
+GENERATE_UNAVAILABLE = "Recipe generation is not available right now. Try again in a moment."
+
+
+def _generate_task() -> str:
+    """The task "Generate with AI" runs now (raises sqlite3.Error)."""
+    if app_settings.kv_get(GENERATE_LOCAL_ONLY_KEY):
+        return GENERATE_LOCAL_TASK
+    return GENERATE_TASK
+
+
 def _provider_view(p) -> dict:
     """A provider as Settings shows it. The key never: only whether one is
     set and its length, {set, length} (from app.env, through the AI layer's
@@ -976,7 +999,10 @@ def _provider_view(p) -> dict:
     default), `context_tokens_set` the owner's (null: none),
     `context_tokens_default` the class default (null: none).
     `rung`: the structured-output rung this worker would use next (R2.5
-    ladder; null for a kind without one)."""
+    ladder; null for a kind without one). `local_confirmed`: the owner
+    confirmed it as local for the URL it has now (R3.1), with
+    `local_confirmed_at` when (null otherwise); the URL the confirmation
+    was given for is not shown (it is `base_url` while confirmed)."""
     try:
         key = (_ai_key(p) or "").strip()
     except Exception:
@@ -999,6 +1025,8 @@ def _provider_view(p) -> dict:
         "key_set": bool(key),
         "state": router.provider_state(p),
         "rung": router.rung(p),
+        "local_confirmed": p.confirmed,
+        "local_confirmed_at": p.local_confirmed_at if p.confirmed else None,
     }
 
 
@@ -1006,9 +1034,12 @@ def _provider_view(p) -> dict:
 def ai_status():
     """Per task: `ready` / `offline` / `off` with the reason's fixed
     sentence and, when ready, the provider it would be sent to first (the
-    "Sent to:" line, Decision 1). From configuration, stored class and
-    breaker only: no network I/O (§3.4)."""
+    "Sent to:" line, Decision 1). `generate_task`: the task "Generate with
+    AI" runs now (R3.6: recipe_generate_local while typed requests stay on
+    the local AI). From configuration, stored class and breaker only: no
+    network I/O (§3.4)."""
     try:
+        generate_task = _generate_task()
         tasks = {}
         for task in ai.registered_tasks():
             a = ai.available(task.name)
@@ -1024,23 +1055,28 @@ def ai_status():
     except sqlite3.Error as exc:
         log.warning("ai status unavailable: %s", type(exc).__name__)
         return jsonify({"error": AI_STATUS_UNAVAILABLE}), 503
-    return jsonify({"tasks": tasks})
+    return jsonify({"tasks": tasks, "generate_task": generate_task})
 
 
 @app.route("/api/ai/usage", methods=["GET"])
 def ai_usage():
     """AI activity (§3.8): `today` (UTC day), `week` (7 days), `month` (30
     days), grouped by task, provider label, locality, privacy, status and
-    refusal reason (ai.store.activity); `tasks`: each task's daily_cap and
-    the runs counted today; `providers`: each provider's cap per role and
+    refusal reason (ai.store.activity); `ledger` (R3.5): the same windows
+    grouped by privacy, locality and whether anything was sent, each group
+    with a fixed label (ai.store.ledger); `tasks`: each task's daily_cap and
+    the runs counted today against it (those of every task sharing the
+    count: Task.cap_tasks, §3.5); `providers`: each provider's cap per role and
     the attempts counted today. Days are UTC days."""
     try:
-        groups = ai_store.activity()
+        now = datetime.now(timezone.utc)
+        groups = ai_store.activity(now=now)
+        ledger = ai_store.ledger(now=now)
         tasks = [{
             "task": task.name,
             "role": task.role,
             "daily_cap": _cap_value(task.daily_cap),
-            "runs_today": ai_store.task_runs_today((task.name,)),
+            "runs_today": ai_store.task_runs_today(task.cap_tasks),
         } for task in ai.registered_tasks()]
         providers = [{
             "id": p.id,
@@ -1053,7 +1089,8 @@ def ai_usage():
     except sqlite3.Error as exc:
         log.warning("ai usage unavailable: %s", type(exc).__name__)
         return jsonify({"error": AI_SETTINGS_UNAVAILABLE}), 503
-    return jsonify({**groups, "tasks": tasks, "providers": providers})
+    return jsonify({**groups, "ledger": ledger, "tasks": tasks,
+                    "providers": providers})
 
 
 @app.route("/api/ai/providers", methods=["GET"])
@@ -1325,6 +1362,175 @@ def ai_provider_test(provider_id: int):
     if body not in (None, {}):
         raise ValidationError("The test takes no parameters.")
     return _run_provider_test(provider_id)
+
+
+AI_CONFIRM_NO_BODY = "Confirming takes no parameters."
+AI_REVOKE_NO_BODY = "Revoking takes no parameters."
+
+
+# R3.1. One path for the confirmation, POST to give it and DELETE to take
+# it back, as POST / DELETE /api/ai/providers add and remove a provider.
+# Neither is in the setup allow-list: the wizard never confirms (the
+# owner does it in Settings once setup is done). 30 an hour, as the other
+# provider writes that classify an address (create) or remove (delete).
+@app.route("/api/ai/providers/<int:provider_id>/confirm-local", methods=["POST"])
+@limiter.limit("30 per hour")
+def ai_local_confirm(provider_id: int):
+    """Confirm a private provider as local (§3.3): the owner states it runs
+    on their own machines. The base URL is classified again now (a name
+    lookup within the save-time timeout): refused for Gemini, for a
+    provider with a boundary violation, and for any provider whose
+    recomputed class is not private (ai.store.confirm_local; 400 with a
+    fixed sentence, nothing stored). Stored with the URL it was given for:
+    a later edit of the URL clears it. The body is an empty object.
+    200 {ok, provider}."""
+    if request.get_json(silent=True) not in (None, {}):
+        return _ai_refused(None, AI_CONFIRM_NO_BODY)
+    try:
+        confirmed = ai_store.confirm_local(
+            provider_id, resolver=ai_router.default_router().resolver)
+    except ai_store.InvalidChange as exc:
+        return _ai_refused(exc.field, exc.message)
+    except sqlite3.Error as exc:
+        log.warning("ai provider confirm failed: %s", type(exc).__name__)
+        return jsonify({"error": AI_SETTINGS_UNAVAILABLE}), 503
+    if confirmed is None:
+        return jsonify({"error": AI_PROVIDER_NOT_FOUND}), 404
+    return jsonify({"ok": True, "provider": _provider_view(confirmed)})
+
+
+@app.route("/api/ai/providers/<int:provider_id>/confirm-local", methods=["DELETE"])
+@limiter.limit("30 per hour")
+def ai_local_revoke(provider_id: int):
+    """Revoke a provider's local confirmation (ai.store.revoke_local); a
+    provider that has none is answered as it is. The body is empty.
+    200 {ok, provider}."""
+    if request.get_json(silent=True) not in (None, {}):
+        return _ai_refused(None, AI_REVOKE_NO_BODY)
+    try:
+        revoked = ai_store.revoke_local(provider_id)
+    except sqlite3.Error as exc:
+        log.warning("ai provider revoke failed: %s", type(exc).__name__)
+        return jsonify({"error": AI_SETTINGS_UNAVAILABLE}), 503
+    if revoked is None:
+        return jsonify({"error": AI_PROVIDER_NOT_FOUND}), 404
+    return jsonify({"ok": True, "provider": _provider_view(revoked)})
+
+
+# R3.4: the household context preview. It shows the owner, in their own
+# browser, the household blocks a personal task puts into its request,
+# built by the same call an attempt makes (ai.router.Router
+# .context_preview), so the preview is what is sent. It reads the database
+# only: no provider is needed, nothing is sent, no name is resolved. Not in
+# the setup allow-list (household data, shown once setup is done). 60 an
+# hour, as the provider edits: it is a read, but it reads every block.
+AI_PREVIEW_ARGS = ("needs", "days", "week_start", "receipt_id")
+AI_PREVIEW_DEFAULT_DAYS = "7"
+AI_PREVIEW_FIELDS = "Only needs, days, week_start and receipt_id can be given, each once."
+AI_PREVIEW_INVALID = {
+    "needs": "A comma-separated list of household blocks, each once: "
+             + ", ".join(ai_registry.NEEDS) + ".",
+    "days": "A whole number of days, from 1 to 14.",
+    "week_start": "A date, written YYYY-MM-DD.",
+    "receipt_id": "A receipt number.",
+}
+AI_PREVIEW_NOTE = (
+    "This is the household data that AI features needing it put into their "
+    "requests, exactly as written. It is sent only to an AI server confirmed "
+    "as local. Nothing was sent to show it here.")
+
+
+@app.route("/api/ai/context-preview", methods=["GET"])
+@limiter.limit("60 per hour")
+def ai_context_preview():
+    """The household context blocks, as a personal task's request carries
+    them (ai.router.Router.context_preview). Query: `needs` (a
+    comma-separated list of ai.registry.NEEDS; default every block, the
+    receipt only with a `receipt_id`), `days` (recent_meals; default 7),
+    `week_start` (plan_week; default this week's Monday), `receipt_id`
+    (receipt_text). 200 {blocks: [{need, text}] in the order asked, note};
+    400 {error, field?} with a fixed sentence for anything else. Besides
+    the blocks, only fixed sentences."""
+    args = request.args
+    if any(k not in AI_PREVIEW_ARGS or len(args.getlist(k)) != 1 for k in args):
+        return _ai_refused(None, AI_PREVIEW_FIELDS)
+    if "needs" in args:
+        needs = args["needs"].split(",")
+    else:
+        needs = [n for n in ai_registry.NEEDS
+                 if n != "receipt_text" or "receipt_id" in args]
+    # A parameter given empty is checked as given (400), as any other value.
+    params = {"days": args.get("days", AI_PREVIEW_DEFAULT_DAYS),
+              "week_start": args.get("week_start", None)}
+    if params["week_start"] is None:
+        params["week_start"] = _monday_of("")
+    if "receipt_id" in args:
+        params["receipt_id"] = args["receipt_id"]
+    try:
+        blocks = ai_router.default_router().context_preview(needs, params)
+    except ai_registry.InputError as exc:
+        field = exc.field if exc.field in AI_PREVIEW_INVALID else "needs"
+        return _ai_refused(field, AI_PREVIEW_INVALID[field])
+    except sqlite3.Error as exc:
+        log.warning("ai context preview unavailable: %s", type(exc).__name__)
+        return jsonify({"error": AI_SETTINGS_UNAVAILABLE}), 503
+    return jsonify({"blocks": [{"need": n, "text": t} for n, t in blocks.items()],
+                    "note": AI_PREVIEW_NOTE})
+
+
+# R3.4: "Test with household data". The pantry list goes to the confirmed
+# local provider through the normal personal path (ai.router.Router
+# .self_test); the answer is checked against the true count and only a
+# fixed sentence comes back, never the model's text. Refused (409, nothing
+# read or sent) for a provider not confirmed as local. 10 an hour, as the
+# manual Test; the task itself has a daily cap. Not in the setup allow-list.
+AI_SELF_TEST_NO_BODY = "The household data test takes no parameters."
+AI_SELF_TEST_NOT_LOCAL = ("Only a provider confirmed as local can be tested with "
+                          "household data. Confirm it as local first.")
+AI_SELF_TEST_SENTENCES = {
+    "passed": "Passed: this server read your pantry list and counted its items "
+              "correctly.",
+    "wrong_count": "Failed: the server answered with the wrong number of pantry "
+                   "items. Its model may be too small for household data.",
+    "empty_pantry": "Not tested: the pantry is empty, so there was nothing to "
+                    "count. Add an item to the pantry and test again.",
+    "no_answer": "Failed: the server did not answer. Check that it is running, "
+                 "then test again.",
+    "no_count": "Failed: the server answered, but not with a number. Test again, "
+                "or try another model.",
+    "unavailable": "Failed: this server cannot take the test now. Check that it "
+                   "is enabled and has a fast model.",
+    "too_long": "Failed: the pantry list is too long for this server's context. "
+                "Raise its context in its settings.",
+    "cap_reached": "Today's limit for this test has been reached. Try again tomorrow.",
+    "busy": "AI is busy with other requests. Try again in a moment.",
+}
+AI_SELF_TEST_FAILED = "The test could not run. Try again later."
+
+
+@app.route("/api/ai/providers/<int:provider_id>/self-test", methods=["POST"])
+@limiter.limit("10 per hour")
+def ai_local_self_test(provider_id: int):
+    """Run the household self-test on a provider confirmed as local. The
+    body is an empty object. 200 {ok, code, message} (a fixed sentence);
+    404 for no such provider; 409 {error} when it is not confirmed as
+    local (nothing read or sent)."""
+    if request.get_json(silent=True) not in (None, {}):
+        return _ai_refused(None, AI_SELF_TEST_NO_BODY)
+    try:
+        outcome = ai_router.default_router().self_test(provider_id)
+    except Exception as exc:  # a store error or a bug: no text, no traceback
+        failed = type(exc).__name__
+    else:
+        if outcome.code == "not_found":
+            return jsonify({"error": AI_PROVIDER_NOT_FOUND}), 404
+        if outcome.code == "not_local":
+            return jsonify({"error": AI_SELF_TEST_NOT_LOCAL}), 409
+        return jsonify({"ok": outcome.ok, "code": outcome.code,
+                        "message": AI_SELF_TEST_SENTENCES[outcome.code]}), 200
+    log.warning("ai self-test failed: %s", failed)
+    return jsonify({"ok": False, "code": "internal_error",
+                    "message": AI_SELF_TEST_FAILED}), 200
 
 
 @app.route("/api/settings/recompute-targets", methods=["POST"])
@@ -2873,16 +3079,24 @@ def shopping_done():
 @app.route("/api/recipes/generate", methods=["POST"])
 @limiter.limit("10 per hour")
 def recipe_generate():
-    """AI recipe generator (task recipe_generate, at most 5 runs a day: the
-    task's daily_cap). Returns a *proposed* recipe holding only the task's
-    declared fields; errors are the AI layer's fixed sentences."""
+    """AI recipe generator: task recipe_generate, or recipe_generate_local
+    while the owner's switch keeps typed requests on the local AI (R3.6;
+    with no confirmed local AI that answers local_ai_required and nothing is
+    sent). At most 5 runs a day for both together (their shared daily_cap).
+    Returns a *proposed* recipe holding only the task's declared fields;
+    errors are the AI layer's fixed sentences."""
     body = object_body(request)
     reject_unknown(body, {"prompt"})
     prompt_input = text(
         body.get("prompt"), "prompt", required=True, max_length=2000
     )
     try:
-        result = ai.run("recipe_generate", request=prompt_input)
+        task = _generate_task()
+    except sqlite3.Error as exc:  # fail closed: never guess the switch is off
+        log.warning("generate: switch unreadable (%s); nothing sent", type(exc).__name__)
+        return jsonify({"error": GENERATE_UNAVAILABLE}), 503
+    try:
+        result = ai.run(task, request=prompt_input)
     except ai.AIUnavailable as e:
         return _ai_unavailable(e)
     return jsonify({"ok": True, "proposal": result.data})

@@ -168,9 +168,13 @@ class StatusTests(RoutesTestCase):
         self.assertLessEqual(TASKS, set(tasks))
         for name, task in tasks.items():
             with self.subTest(name):
+                # A personal task (R3.4's self-test) needs a confirmed local
+                # server: off with local_ai_required whatever the key.
+                reason = ("local_ai_required" if task["privacy"] == "personal"
+                          else "not_configured")
                 self.assertEqual(task["state"], "off")
-                self.assertEqual(task["reason"], "not_configured")
-                self.assertEqual(task["message"], R.REASONS["not_configured"])
+                self.assertEqual(task["reason"], reason)
+                self.assertEqual(task["message"], R.REASONS[reason])
                 self.assertIsNone(task["provider"])
         self.assertEqual(self.upstream.requests, [])
 
@@ -265,11 +269,27 @@ class KeySourceWarningTests(unittest.TestCase):
 # ------------------------------------------------------------------- usage
 
 
+# UsageTests pin the clocks of the route and of ai.store here, 1 ms
+# before a UTC midnight weeks away from the real clock (review #60).
+USAGE_NOW = datetime(2026, 11, 30, 23, 59, 59, 999000, tzinfo=timezone.utc)
+
+
+def pinned_datetime(at: datetime) -> type:
+    """A datetime class whose now() is always `at` (to patch a module's
+    `datetime`); everything else is the real class."""
+    class Pinned(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return at.astimezone(tz) if tz is not None else at.replace(tzinfo=None)
+    return Pinned
+
+
 def add_row(*, task="recipe_generate", status="ok", provider_id=None,
             provider_kind="gemini", locality="hosted", model="gemini-2.5-pro",
             error_code=None, ts=None, run_id=None, in_t=None, out_t=None,
             role="quality"):
-    ts = ts or datetime.now(timezone.utc)
+    # The store's clock: pinned in UsageTests, the real one elsewhere.
+    ts = ts or store.datetime.now(timezone.utc)
     db._conn().execute(
         "INSERT INTO ai_calls (ts, run_id, attempt, task, role, privacy, "
         "provider_id, provider_kind, locality, model, status, error_code, "
@@ -282,6 +302,13 @@ def add_row(*, task="recipe_generate", status="ok", provider_id=None,
 
 
 class UsageTests(RoutesTestCase):
+
+    def setUp(self):
+        super().setUp()
+        for module in (app_module, store):
+            patcher = mock.patch.object(module, "datetime", pinned_datetime(USAGE_NOW))
+            patcher.start()
+            self.addCleanup(patcher.stop)
 
     def usage(self):
         response = self.client.get("/api/ai/usage")
@@ -299,10 +326,11 @@ class UsageTests(RoutesTestCase):
                 error_code="cap_reached", run_id="e")
         add_row(provider_id=gid, status="started", run_id="f")  # in flight
         add_row(task="translate", provider_id=gid, model="gemini-2.5-flash",
-                role="fast", ts=datetime.now(timezone.utc) - timedelta(days=8),
+                role="fast", ts=USAGE_NOW - timedelta(days=8),
                 run_id="legacy-7")
         body = self.usage()
-        self.assertEqual(set(body), {"today", "week", "month", "tasks", "providers"})
+        self.assertEqual(set(body), {"today", "week", "month", "ledger", "tasks",
+                                     "providers"})
         today = {(g["task"], g["provider"], g["locality"], g["status"], g["reason"]):
                  (g["n"], g["in_t"], g["out_t"]) for g in body["today"]}
         self.assertEqual({(g["provider"], g["provider_id"], g["provider_deleted"])
@@ -370,8 +398,10 @@ class ProvidersTests(RoutesTestCase):
                                   "enabled", "priority", "models", "daily_caps",
                                   "context_tokens", "context_tokens_set",
                                   "context_tokens_default", "key", "key_set",
-                                  "state", "rung"})
+                                  "state", "rung", "local_confirmed",
+                                  "local_confirmed_at"})
         self.assertIsNone(p["rung"])  # Gemini has no structured-output ladder
+        self.assertEqual((p["local_confirmed"], p["local_confirmed_at"]), (False, None))
         self.assertEqual(p["key"], {"set": False, "length": 0})
         self.assertIsNone(p["base_url"])
         self.assertIsNone(p["context_tokens"])  # hosted: no check by default
@@ -954,8 +984,9 @@ class SettingsPageTests(RoutesTestCase):
         self.assertIn('id="genSentTo"', page)
         self.assertNotIn("Pro model", page)
         source = (REPO / "static/js/recipes.js").read_text(encoding="utf-8")
-        self.assertIn("`Sent to: ${task.provider}`", source)
-        self.assertIn('king.aiTask("recipe_generate")', source)
+        self.assertIn('`Sent to: ${task.provider}${local ? " (your local AI only)" : ""}`',
+                      source)
+        self.assertIn("king.generateTask()", source)  # R3.6: the task the route runs
         shared = (REPO / "static/js/app.js").read_text(encoding="utf-8")
         self.assertIn('king.fetchJSON("/api/ai/status")', shared)
 

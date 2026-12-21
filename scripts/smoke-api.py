@@ -166,11 +166,14 @@ def _ai_checks(client, headers) -> None:
     assert status.status_code == 200, status.get_data(as_text=True)
     tasks = status.get_json()["tasks"]
     assert set(tasks) == {"recipe_generate", "recipe_import_page",
-                          "translate_terms"}, tasks
+                          "translate_terms", "household_self_test",
+                          "recipe_generate_local"}, tasks
     for name, task in tasks.items():
+        # R3.4: a personal task needs a confirmed local server.
+        reason = "local_ai_required" if task["privacy"] == "personal" else "not_configured"
         assert task["state"] == "off", (name, task)
-        assert task["reason"] == "not_configured", (name, task)
-        assert task["message"] == REASONS["not_configured"], (name, task)
+        assert task["reason"] == reason, (name, task)
+        assert task["message"] == REASONS[reason], (name, task)
 
     generated = client.post("/api/recipes/generate",
                             json={"prompt": "a quick leek soup"}, headers=headers)
@@ -267,7 +270,8 @@ def _provider_crud_then_no_ai(client, headers, env_file: Path) -> None:
 
 def _no_ai_pass(client, headers) -> None:
     """With zero providers: every AI task is off with the not_configured
-    sentence, every AI entry point's API answers a fixed sentence (or works
+    sentence (a personal one with local_ai_required's), every AI entry
+    point's API answers a fixed sentence (or works
     without AI), and every page and the APIs they read answer 200."""
     import threading
     from unittest import mock
@@ -275,10 +279,13 @@ def _no_ai_pass(client, headers) -> None:
     from i18n import translate
     from recipes import ai_import
     tasks = client.get("/api/ai/status").get_json()["tasks"]
-    assert set(tasks) == {"recipe_generate", "recipe_import_page", "translate_terms"}
+    assert set(tasks) == {"recipe_generate", "recipe_import_page", "translate_terms",
+                          "household_self_test", "recipe_generate_local"}
     for task_name, task in tasks.items():
-        assert (task["state"], task["reason"]) == ("off", "not_configured"), (task_name, task)
-        assert task["message"] == REASONS["not_configured"], (task_name, task)
+        # R3.4: a personal task needs a confirmed local server.
+        reason = "local_ai_required" if task["privacy"] == "personal" else "not_configured"
+        assert (task["state"], task["reason"]) == ("off", reason), (task_name, task)
+        assert task["message"] == REASONS[reason], (task_name, task)
     # "Generate with AI" (Recipes) and "Or generate one with AI." (Today).
     generated = client.post("/api/recipes/generate", json={"prompt": "leek soup"},
                             headers=headers)

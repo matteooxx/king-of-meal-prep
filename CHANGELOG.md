@@ -3,6 +3,107 @@
 All notable changes are documented here. The project follows semantic
 versioning from the first public release.
 
+## 4.1.0 - 2026-12-21
+
+### Added
+
+- **Confirm a private provider as local.**
+  `POST /api/ai/providers/<id>/confirm-local` confirms that a private
+  provider runs on machines you control, and `DELETE` on the same route
+  revokes it (30 an hour each; neither is allowed while setup is
+  unfinished). A confirmation is refused for Gemini, for a provider with a
+  `boundary_violation_at` mark and for any class but private. It is stored
+  with the base URL it was given for and holds only while the provider has
+  that URL. `GET /api/ai/providers` shows `local_confirmed` and
+  `local_confirmed_at`. In Settings, "Confirm as local" opens a native
+  `<dialog>` that carries the caveat (below), and Revoke is offered for a
+  confirmed provider.
+- **Household data for a local AI.** A task marked personal can now reach a
+  provider, but only one confirmed as local, and only after that attempt's
+  own address check found the confirmed URL, no mark and private addresses
+  only. It receives the household data as blocks: pantry list, items
+  expiring soon, targets (goal, weight and the calorie and macro targets;
+  never height, age, sex or activity level), preferences (allergies,
+  dislikes, equipment, shops, and favourite recipes by name, archived ones
+  left out), recent meals, the week plan and one receipt's text. Each block
+  reads named columns, has row and size limits and is written as JSON
+  Lines. A receipt is skipped when it is discarded, and every number of 8
+  digits or more is replaced with `[number]` before sending (card, loyalty,
+  phone and barcode numbers; SECURITY.md lists the limits). With no
+  confirmed provider, nothing is read or sent. In this release only the
+  household data test sends a block.
+- **Preview household context.** `GET /api/ai/context-preview` (60 an hour)
+  returns the blocks exactly as a request would carry them, built by the
+  same call an attempt makes. The defaults are the last 7 days of meals and
+  this week's plan; a receipt appears only when named. It reads the
+  database only: no provider is needed and nothing is sent.
+- **Test with household data.** `POST /api/ai/providers/<id>/self-test` (10
+  an hour, at most 20 a day) sends a confirmed local provider the pantry
+  list and asks how many items it holds, then compares the answer with the
+  true count. It answers a fixed sentence, never the model's text. A
+  provider that is not confirmed answers `409`. With an empty pantry
+  nothing is sent and the answer is "Not tested".
+- **Where your data went.** AI activity in Settings opens with a table
+  (`ledger` in `GET /api/ai/usage`, for today, 7 days and 30 days) of the
+  tries of general requests and of household data, by destination: a local
+  AI you confirmed, your network but not confirmed, the internet, or
+  nothing sent. It counts tries, not requests. A try that started or
+  failed counts as sent (part of it may have arrived). A try stopped by the
+  transport's connection checks reads "stopped at the connection check,
+  nothing sent", and any pair the code cannot write is shown first as
+  unexpected.
+- **"Typed recipe requests stay on your local AI".** A switch in Settings
+  (`ai_generate_local_only`, off by default, kept in `settings_kv` and in
+  the portable exports). On, Generate with AI runs `recipe_generate_local`:
+  the same prompt, schema and limits, registered as personal, so the typed
+  text goes only to a provider confirmed as local, or nowhere
+  (`local_ai_required`). It sends no household data. Both tasks share the 5
+  a day limit. The switch is
+  read on the server for every request, and if it cannot be read the route
+  answers `503` and sends nothing. `GET /api/ai/status` names the task in
+  `generate_task`, and the Recipes and Today pages show where a request
+  will go.
+
+### Changed
+
+- **Drift ends a local confirmation.** Any boundary violation (a class
+  change, a refused address, a redirect in a run or in a Test) clears the
+  confirmation in the same write that sets the mark. A passing Test
+  clears the mark but brings the provider back as private and
+  unconfirmed; confirm it again to send it household data.
+- `recipe_generate`, `recipe_import_page` and `translate_terms` stay
+  general tasks: no household data. The "household data never reaches a
+  hosted request" canary now runs with real household blocks in every
+  scenario.
+- The service worker cache moves to `king-static-v16`.
+
+### Security
+
+- The confirmation dialog and SECURITY.md carry the same caveat: confirm
+  only a server on machines you run that forwards requests only to
+  machines you run. King checks addresses, not what a gateway does with a
+  request, so revoke if where it forwards requests changes.
+- SECURITY.md "AI Provider Privacy" is rewritten for household data: the
+  confirmation, drift, the blocks and what each reads, receipt redaction
+  and its limits, the preview and test, the switch and the ledger.
+
+### Developer-facing
+
+- `ai/personal.py` builds the household blocks, and only `ai/router.py`
+  imports it. `boundary.verify_local()` is the only way to a local
+  endpoint, and the transport sends a personal request only to one.
+- `scripts/check-ai-provider.py` always tests the generic routing, even
+  with the switch on; it does not test confirmation or household data.
+- The suite has 1356 tests.
+
+### Migration
+
+- No schema change: the schema stays at version `9`. A 4.0.0 install
+  upgrades in place.
+- Nothing is confirmed after the upgrade. To use household data, confirm a
+  provider in Settings (after checking where it forwards requests) and
+  run "Test with household data".
+
 ## 4.0.0 - 2026-12-21
 
 ### Breaking

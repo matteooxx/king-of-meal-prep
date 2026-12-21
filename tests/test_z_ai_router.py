@@ -6,7 +6,8 @@ The Check of R1 step 6, one test each (names start with test_check_):
 - a fourth concurrent interactive call returns `busy`;
 - the breaker opens and half-opens under a fake clock;
 - a registered fake personal task returns `local_ai_required` with zero
-  transport calls;
+  transport calls when no provider is confirmed as local (R3.2: a
+  confirmed one serves it);
 - one invalid output -> one retry -> next provider;
 - the total budget (90 s) is enforced under a fake clock.
 
@@ -667,11 +668,12 @@ class PersonalTests(RouterCase):
                          role="quality")
 
     def test_check_fake_personal_task_is_local_ai_required_with_zero_transport_calls(self):
-        # A confirmed private provider exists too: Release 1 cannot verify
-        # an endpoint as local, so nothing is sent anywhere.
-        add_provider("Home", base_url=PRIVATE_URL, address_class="private",
-                     confirmed=True, priority=1)
-        send = FakeSend(gemini=[gem(answer())], **{"10": [compat(answer())]})
+        # Gemini, a hosted server and an unconfirmed private one: none may
+        # serve a personal task (§3.3, point 1), so nothing is sent anywhere.
+        add_provider("Hosted", base_url=OTHER_URL, priority=1)
+        add_provider("Home", base_url=PRIVATE_URL, address_class="private", priority=2)
+        send = FakeSend(gemini=[gem(answer())], llm_other=[compat(answer())],
+                        **{"10": [compat(answer())]})
         r = self.router(send, self.personal())
         self.assertUnavailable("local_ai_required", r.run, "fake_personal",
                                {"text": "household sentinel"})
@@ -685,12 +687,27 @@ class PersonalTests(RouterCase):
         self.assertEqual(r.available("fake_personal"),
                          R.Availability("off", "local_ai_required"))
 
-    def test_not_even_the_providers_are_read(self):
-        r = self.router(FakeSend(), self.personal())
-        with mock.patch.object(R.store, "providers") as providers:
-            self.assertUnavailable("local_ai_required", r.run, "fake_personal",
-                                   {"text": "x"})
-        providers.assert_not_called()
+    def test_only_a_provider_confirmed_for_its_url_serves_a_personal_task(self):
+        add_provider("Hosted", base_url=OTHER_URL, priority=1)
+        home = add_provider("Home", base_url=PRIVATE_URL, address_class="private",
+                            confirmed=True, priority=2)
+        send = FakeSend(gemini=[gem(answer())], llm_other=[compat(answer())],
+                        **{"10": [compat(answer("local"))]})
+        r = self.router(send, self.personal())
+        self.assertEqual(r.available("fake_personal"),
+                         R.Availability("ready", None, "Home"))
+        result = r.run("fake_personal", {"text": "household sentinel"})
+        self.assertEqual((result.data, result.privacy, result.locality),
+                         ({"answer": "local"}, "personal", "local"))
+        self.assertEqual(send.hosts(), ["10"])
+        self.assertEqual(send.calls[0]["privacy"], PERSONAL)
+        self.assertEqual([(x["privacy"], x["locality"], x["provider_id"]) for x in rows()],
+                         [("personal", "local", home)])
+        # A confirmation given for another URL does not hold.
+        db._conn().execute("UPDATE ai_providers SET local_confirmed_url = ? WHERE id = ?",
+                           ("http://10.0.0.1:9090/v1", home))
+        self.assertUnavailable("local_ai_required", r.run, "fake_personal", {"text": "x"})
+        self.assertEqual(send.hosts(), ["10"])
 
 
 # ------------------------------------------------------- Check: retries

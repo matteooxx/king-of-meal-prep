@@ -19,7 +19,8 @@ Public surface (§3.1), for feature code:
 The router (and with it `ai.store`, hence `db`) is imported on first use,
 not when the package is imported: `ai.schema`, `ai.registry` and the task
 modules stay free of household imports. Nothing in `ai/` imports household
-modules (`db`, `app`, `settings`) except `ai.store`, which imports `db` as
+modules (`db`, `app`, `settings`) except `ai.store` and `ai.personal`
+(the household blocks, imported only by the router), which import `db` as
 the import fence of §3.3 allows (only `ai/store.py` and `ai/personal.py`
 may).
 """

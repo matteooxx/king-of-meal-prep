@@ -21,6 +21,11 @@ test_check_):
   never go to the blocker's address; 0.0.0.0 from a blocker is a failed
   lookup (breaker), not drift.
 
+Also (R3.2b, §3.3 point 2): a personal prompt goes only to the
+boundary.LocalEndpoint verify_local() made, pinned and peer-checked as any
+endpoint; a private Classification, a lookalike class or a subclass of
+LocalEndpoint is refused before any connection.
+
 Sockets are mocked under the real transport (a fake httpcore network
 backend: what was dialled, the peer it reports, every byte written, the
 TLS server name asked for); names are resolved by tests/_fake_dns.py. One
@@ -399,16 +404,65 @@ class PinnedTransportTests(unittest.TestCase):
         self.assertEqual(cm.exception.code, "refused")
         self.assertEqual(net.connects, [])
 
-    def test_a_personal_prompt_is_refused_even_for_a_private_endpoint(self):
-        # §3.3, point 2: the attempt's endpoint must come from verify_local()
-        # (Release 3); a Classification, even 'private', is not enough.
-        ep = endpoint(PRIVATE_NAME_URL, FakeDns({NAME: [PRIVATE_V4]}))
-        net = FakeNet().serve(PRIVATE_V4, http_reply(200, {}))
+    def local(self, ep: B.Classification, url: str = PRIVATE_NAME_URL) -> B.LocalEndpoint:
+        """verify_local() on `ep` for a provider confirmed for `url`."""
+        return B.verify_local(ep, base_url=url, address_class=B.PRIVATE,
+                              local_confirmed_at="2026-12-21T10:00:00+00:00",
+                              local_confirmed_url=url, boundary_violation_at=None)
+
+    def test_a_personal_prompt_reaches_a_verified_local_endpoint_pinned(self):
+        # §3.3, point 2 (R3.2b): the endpoint verify_local() made for the
+        # attempt receives the personal prompt, at its pinned address.
+        ep = self.local(endpoint(PRIVATE_NAME_URL, FakeDns({NAME: [PRIVATE_V4]})))
+        net = FakeNet().serve(PRIVATE_V4, http_reply(200, {"ok": 1}))
+        body = b'{"q": "SENTINEL-household"}'
+        self.assertEqual(self.send(self.post(PRIVATE_NAME_URL + "/x", body), ep, net,
+                                   privacy=PERSONAL), {"ok": 1})
+        self.assertEqual(net.connects, [(PRIVATE_V4, 8080)])
+        [stream] = net.streams
+        self.assertEqual(stream.written.split(b"\r\n\r\n", 1)[1], body)
+        self.assertEqual(header(stream, "Host"), [f"{NAME}:8080"])
+        self.assertEqual(T._LOCAL_ENDPOINTS, (B.LocalEndpoint,))
+
+    def test_a_verified_local_endpoint_keeps_the_peer_check(self):
+        ep = self.local(endpoint(PRIVATE_NAME_URL, FakeDns({NAME: [PRIVATE_V4]})))
+        net = FakeNet().serve(PRIVATE_V4, (http_reply(200, {"ok": 1}), "10.0.0.1"))
         with self.assertRaises(ProviderError) as cm:
             self.send(self.post(PRIVATE_NAME_URL + "/x"), ep, net, privacy=PERSONAL)
-        self.assertEqual(cm.exception.code, "refused")
-        self.assertEqual(net.connects, [])
-        self.assertEqual(T._LOCAL_ENDPOINTS, ())
+        self.assertEqual(cm.exception.code, "peer_mismatch")
+        self.assertEqual(net.streams[0].written, b"")
+
+    def test_a_personal_prompt_is_refused_for_any_other_endpoint(self):
+        # A Classification, even 'private', is not a confirmation; nor is a
+        # lookalike of the type verify_local() makes.
+        private = endpoint(PRIVATE_NAME_URL, FakeDns({NAME: [PRIVATE_V4]}))
+        hosted = endpoint("https://llm-other.example/v1", FakeDns())
+
+        class LocalEndpoint(B.Classification):  # same name, another class
+            pass
+
+        class Sub(B.LocalEndpoint):  # a subclass of the real one
+            pass
+
+        lookalike = LocalEndpoint(*(getattr(private, f) for f in (
+            "address_class", "scheme", "host", "port", "addresses", "host_is_literal")))
+        sub = object.__new__(Sub)
+        sub.__dict__.update(vars(private))
+        for label, ep, url in (("private", private, PRIVATE_NAME_URL + "/x"),
+                               ("hosted", hosted, "https://llm-other.example/v1/x"),
+                               ("lookalike", lookalike, PRIVATE_NAME_URL + "/x"),
+                               ("subclass", sub, PRIVATE_NAME_URL + "/x")):
+            with self.subTest(label):
+                net = FakeNet().serve(PRIVATE_V4, http_reply(200, {}))
+                with self.assertRaises(ProviderError) as cm:
+                    self.send(self.post(url), ep, net, privacy=PERSONAL)
+                self.assertEqual((cm.exception.code, cm.exception.status),
+                                 ("refused", "refused"))
+                self.assertEqual(net.connects, [])
+        # The same endpoints still carry a generic prompt.
+        net = FakeNet().serve(PRIVATE_V4, http_reply(200, {"ok": 1}))
+        self.assertEqual(self.send(self.post(PRIVATE_NAME_URL + "/x"), lookalike, net),
+                         {"ok": 1})
 
     def test_a_get_probe_through_the_pinned_connection(self):
         ep = endpoint(PRIVATE_NAME_URL, FakeDns({NAME: [PRIVATE_V4]}))

@@ -54,7 +54,7 @@
 
   // AI is optional: generation is offered only when it can run now.
   async function offerGeneration() {
-    const task = await king.aiTask("recipe_generate");
+    const task = await king.generateTask();
     const slot = $("momentumAI");
     if (slot && task && task.state === "ready") slot.textContent = " Or generate one with AI.";
   }

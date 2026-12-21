@@ -824,7 +824,10 @@ class NoAIAtAllTests(CrudCase):
             self.delete(p["id"])
         self.assertEqual(self.listed(), [])
         for name, task in self.status().items():
-            self.assertEqual((task["state"], task["reason"]), ("off", "not_configured"), name)
+            # A personal task (R3.4's self-test) is off for want of a
+            # confirmed local server: local_ai_required, never a failure.
+            reason = "local_ai_required" if task["privacy"] == "personal" else "not_configured"
+            self.assertEqual((task["state"], task["reason"]), ("off", reason), name)
             self.assertEqual(ai.available(name).state, "off")
         generated = self.client.post("/api/recipes/generate", json={"prompt": "leek soup"},
                                      headers=self.headers)

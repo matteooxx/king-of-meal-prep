@@ -306,8 +306,10 @@
 
   const AI_TASK_LABELS = {
     recipe_generate: "Recipe generation",
+    recipe_generate_local: "Recipe generation (local AI only)",
     recipe_import_page: "URL import",
     translate_terms: "Translations",
+    household_self_test: "Household data test",
   };
   const AI_ROLES = ["fast", "quality", "vision"];
   const AI_KIND_LABELS = {
@@ -349,6 +351,36 @@
     "http://10.0.0.1:11434/v1). Without it, Test answers that the server has no " +
     "model list at this address.";
   const AI_LOCAL_ONLY_HINT = "Disable every internet provider to use local AI only.";
+  // R3.6 [owner H3]: the switch that keeps typed recipe requests on the
+  // local AI (settings_kv ai_generate_local_only, off by default).
+  const GENERATE_LOCAL_ONLY_KEY = "ai_generate_local_only";
+  const GENERATE_LOCAL_ONLY_LABEL = "Typed recipe requests stay on your local AI";
+  const GENERATE_LOCAL_ONLY_HINT =
+    "When on, Generate with AI sends what you type only to a local AI server you " +
+    "confirmed here, and is unavailable while there is none. When off, it may use " +
+    "any provider above, internet ones included.";
+  // R3.1: the text of the confirm-local dialog (confirmLocalDialog). The
+  // one copy of this text in the page. R3.8a: it is the upstream caveat of
+  // SECURITY.md "AI Provider Privacy", word for word (one sentence, no
+  // quotes or backslashes); tests/test_z_ai_confirm_local.py compares them.
+  const CONFIRM_LOCAL_SENTENCE =
+    "Confirm only a server on machines you run that forwards requests only to " +
+    "machines you run; King cannot see behind a gateway, so if where it forwards " +
+    "requests changes, revoke the confirmation.";
+  // R3.4: the household data test and the context preview.
+  const SELF_TEST_HINT =
+    "Test with household data sends your pantry list to this server and checks " +
+    "that it counts the items. Only a sentence comes back.";
+  const AI_BLOCK_LABELS = {
+    pantry_snapshot: "Pantry",
+    expiring_soon: "Expiring soon",
+    targets: "Targets",
+    preferences: "Preferences",
+    recent_meals: "Recent meals (last 7 days)",
+    plan_week: "This week's plan",
+    receipt_text: "Receipt",
+  };
+  const AI_BLOCK_EMPTY = "Empty: nothing of this kind is sent.";
   const AI_GEMINI_KEY_NOTE =
     "Gemini's key is GEMINI_API_KEY in app.env. Adding Gemini without a key here " +
     "clears that line; deleting Gemini clears it too.";
@@ -429,6 +461,8 @@
     // Owner H6: local AI only is the enabled flags; said under the list.
     body.appendChild(el("p", { className: "hint", dataset: { aiLocalOnly: "" },
                                text: AI_LOCAL_ONLY_HINT }));
+    body.appendChild(generateLocalOnlySwitch());
+    body.appendChild(contextPreviewControl());
     body.appendChild(addProviderForm(ctx));
     body.appendChild(el("p", { className: "eyebrow", text: "Status" }));
     const tasks = el("ul", { dataset: { aiStatus: "" } });
@@ -441,6 +475,48 @@
     body.appendChild(tasks);
     body.appendChild(el("p", { className: "hint",
       text: "Daily limits count UTC days. Keys are kept in app.env and never shown again." }));
+  }
+
+  // The "Typed recipe requests stay on your local AI" switch (R3.6). A
+  // native checkbox with the switch attribute (Modern Web Guidance
+  // forms/switch.md; role="switch" for browsers without it), a visible
+  // label and the explanation as its description. Saved on change; never
+  // disabled (it keeps focus), saves run one after another. The switch and
+  // its status always show the server's value: the answer of a save, or
+  // after a refused one the last value stored (review #62).
+  function generateLocalOnlyState(on) {
+    return on ? "On: typed recipe requests stay on your local AI."
+              : "Off: typed recipe requests may use any provider.";
+  }
+
+  function generateLocalOnlySwitch() {
+    const id = "ai-generate-local-only";
+    const input = el("input", { type: "checkbox", id, switch: "", role: "switch",
+                                "aria-describedby": `${id}-hint` });
+    input.checked = data.kv[GENERATE_LOCAL_ONLY_KEY]?.value === true;
+    const out = el("p", { className: "result", role: "status" });
+    let saving = Promise.resolve();
+    input.addEventListener("change", () => {
+      const value = input.checked;
+      saving = saving.then(async () => {
+        try {
+          const r = await king.fetchJSON(`/api/settings/kv/${GENERATE_LOCAL_ONLY_KEY}`, {
+            method: "PATCH", body: JSON.stringify({ value }) });
+          data.kv[GENERATE_LOCAL_ONLY_KEY] = { value: r.value, is_default: false };
+          input.checked = r.value === true;
+          showResult(out, true, generateLocalOnlyState(input.checked));
+        } catch (e) {
+          input.checked = data.kv[GENERATE_LOCAL_ONLY_KEY]?.value === true;
+          showResult(out, false, `${e.message} ${generateLocalOnlyState(input.checked)}`);
+        }
+      });
+    });
+    const text = el("span", {}, [
+      el("label", { for: id }, [el("strong", { text: GENERATE_LOCAL_ONLY_LABEL })]),
+      el("small", { id: `${id}-hint`, text: GENERATE_LOCAL_ONLY_HINT }),
+    ]);
+    return el("div", { dataset: { aiGenerateLocalOnly: "" } }, [
+      el("div", { className: "toggle-row" }, [text, input]), out]);
   }
 
   // The model, daily-limit and context fields of a provider form, filled
@@ -475,9 +551,99 @@
       "internet provider." + (least ? ` At least ${least}.` : "");
   }
 
+  // A UTC stamp from the server ("2026-12-21T06:43:26.267823+00:00") as a
+  // date in the app's time zone, e.g. "21 Dec 2026". Cut to the second
+  // first: not every browser parses more than three fraction digits.
+  function readableDate(stamp) {
+    const d = new Date(`${String(stamp).slice(0, 19)}Z`);
+    if (Number.isNaN(d.getTime())) return String(stamp).slice(0, 10);
+    return d.toLocaleDateString("en-IE", {
+      day: "numeric", month: "short", year: "numeric", timeZone: king.timezone });
+  }
+
+  // The confirm-local question (R3.1): a native modal <dialog>, which gives
+  // the semantics, focus handling and Esc by itself (no role, no trap). The
+  // owner's label and CONFIRM_LOCAL_SENTENCE are set as text. `onConfirm`
+  // runs only when the Confirm button closed it (Esc leaves "").
+  function confirmLocalDialog(label, onConfirm) {
+    const title = el("h1", { id: "confirm-local-title", text: `Confirm ${label} as local?` });
+    const dialog = el("dialog", { className: "modal-card confirm-dialog",
+                                  "aria-labelledby": "confirm-local-title" }, [
+      el("div", { className: "modal-head" }, [title]),
+      el("p", { text: CONFIRM_LOCAL_SENTENCE }),
+      el("form", { method: "dialog", className: "modal-actions" }, [
+        el("button", { className: "btn", value: "cancel", autofocus: "", text: "Cancel" }),
+        el("button", { className: "btn btn-primary", value: "confirm", text: "Confirm as local" }),
+      ]),
+    ]);
+    dialog.addEventListener("close", () => {
+      const choice = dialog.returnValue;
+      dialog.returnValue = "";
+      dialog.remove();
+      if (choice === "confirm") onConfirm();
+    });
+    document.body.appendChild(dialog);
+    dialog.showModal();
+  }
+
+  // R3.4: the household context a personal AI task sends, shown without
+  // sending anything (GET /api/ai/context-preview), in a native modal
+  // <dialog> as confirmLocalDialog: no role, no trap, Esc and focus return
+  // by the browser. Each block is a scrollable <pre><code> region named by
+  // its caption; every value is set as text. The button is never disabled
+  // (that drops keyboard focus, and the dialog could not return it): an
+  // in-memory flag ignores a second click while the preview loads.
+  function contextPreviewControl() {
+    const open = el("button", { className: "btn", type: "button",
+                                dataset: { act: "context-preview" },
+                                text: "Preview household context" });
+    const out = el("span", { className: "result", role: "status" });
+    let loading = false;
+    open.addEventListener("click", async () => {
+      if (loading) return;
+      loading = true;
+      out.textContent = "";
+      try {
+        contextPreviewDialog(await king.fetchJSON("/api/ai/context-preview"));
+      } catch (e) {
+        showResult(out, false, e.message);
+      } finally {
+        loading = false;
+      }
+    });
+    return el("div", { dataset: { aiPreview: "" } }, [open, out]);
+  }
+
+  function contextPreviewDialog(preview) {
+    const title = el("h1", { id: "context-preview-title", text: "Household context" });
+    const blocks = preview.blocks.map((block, i) => {
+      const id = `context-preview-block-${i}`;
+      const shown = block.text
+        ? el("pre", { role: "region", "aria-labelledby": id, tabindex: "0" },
+             [el("code", { text: block.text })])
+        : el("p", { className: "dim", text: AI_BLOCK_EMPTY });
+      return el("figure", { className: "context-block" }, [
+        el("figcaption", { id, text: AI_BLOCK_LABELS[block.need] || block.need }), shown]);
+    });
+    const dialog = el("dialog", { className: "modal-card confirm-dialog context-preview",
+                                  "aria-labelledby": "context-preview-title" }, [
+      el("div", { className: "modal-head" }, [title]),
+      el("p", { className: "hint", text: preview.note }),
+      ...blocks,
+      el("form", { method: "dialog", className: "modal-actions" }, [
+        el("button", { className: "btn btn-primary", value: "close", autofocus: "",
+                       text: "Close" }),
+      ]),
+    ]);
+    dialog.addEventListener("close", () => dialog.remove());
+    document.body.appendChild(dialog);
+    dialog.showModal();
+  }
+
   function providerCard(p, index, ctx) {
     const card = el("div", { className: "data-tool", dataset: { providerId: String(p.id) } });
-    const where = p.locality === "hosted" ? "internet" : "your network";
+    const where = p.locality === "hosted" ? "internet"
+      : p.local_confirmed ? "your network · confirmed as local" : "your network";
     const kind = AI_KIND_LABELS[p.kind] || p.kind;
     const head = el("p", {}, [el("strong", { text: p.label })]);
     head.appendChild(document.createTextNode(
@@ -493,6 +659,13 @@
     if (p.rung) {
       card.appendChild(el("p", { className: "hint",
         text: `Reply format in use: ${p.rung} (King steps down by itself when a server does not support one).` }));
+    }
+    if (p.local_confirmed) {
+      card.appendChild(el("p", { className: "hint", dataset: { localConfirmed: "" },
+        text: `Confirmed as local on ${readableDate(p.local_confirmed_at)}. ` +
+              "Saving a new address clears this." }));
+      card.appendChild(el("p", { className: "hint", dataset: { selfTestHint: "" },
+                                 text: SELF_TEST_HINT }));
     }
 
     const label = textInput(p.label, { maxlength: "60", dataset: { field: "label" } });
@@ -523,6 +696,17 @@
     const test = button("provider-test", "Test");
     const actions = [save, test];
     if (p.key.set) actions.push(button("provider-remove-key", "Remove key"));
+    // Only a server on your network can be confirmed, never Gemini; the
+    // server refuses anything else with its own sentence.
+    if (p.local_confirmed) {
+      actions.push(button("provider-revoke-local", "Revoke"));
+    } else if (p.kind !== "gemini" && p.locality === "private" &&
+               p.state !== "boundary_violation") {
+      actions.push(button("provider-confirm-local", "Confirm as local"));
+    }
+    // R3.4: it sends household data, so only for a provider confirmed as
+    // local (the server refuses any other, with nothing sent).
+    if (p.local_confirmed) actions.push(button("provider-self-test", "Test with household data"));
     const providers = ctx.listing.providers;
     const up = button("provider-up", "Move up");
     const down = button("provider-down", "Move down");
@@ -570,6 +754,48 @@
           await king.fetchJSON(`/api/ai/providers/${p.id}`, {
             method: "PATCH", body: JSON.stringify({ key: null }) });
           king.toast("Key removed.", "success");
+          ctx.reload();
+        } catch (e) { showResult(out, false, writeError(e)); }
+      });
+    });
+    card.querySelector('[data-act="provider-confirm-local"]')?.addEventListener("click", (ev) => {
+      const btn = ev.currentTarget;
+      confirmLocalDialog(p.label, () => busy(btn, async () => {
+        try {
+          await king.fetchJSON(`/api/ai/providers/${p.id}/confirm-local`, {
+            method: "POST", body: "{}" });
+          king.toast("Confirmed as local.", "success");
+          ctx.reload();
+        } catch (e) { showResult(out, false, writeError(e)); }
+      }));
+    });
+    // The status line gets the result only; "Testing…" is on the button,
+    // not in the live region (Modern Web Guidance: no interstitial states).
+    // Never disabled (that drops keyboard focus): a flag ignores a second
+    // click while the test runs.
+    let selfTesting = false;
+    card.querySelector('[data-act="provider-self-test"]')?.addEventListener("click", async (ev) => {
+      if (selfTesting) return;
+      selfTesting = true;
+      const btn = ev.currentTarget;
+      out.className = "result"; out.textContent = "";
+      btn.textContent = "Testing…";
+      try {
+        const r = await king.fetchJSON(`/api/ai/providers/${p.id}/self-test`, {
+          method: "POST", body: "{}" });
+        showResult(out, r.ok, r.message);
+      } catch (e) { showResult(out, false, e.message); }
+      finally {
+        btn.textContent = "Test with household data";
+        selfTesting = false;
+      }
+    });
+    card.querySelector('[data-act="provider-revoke-local"]')?.addEventListener("click", (ev) => {
+      if (!confirm(`Revoke the local confirmation of ${p.label}?`)) return;
+      busy(ev.currentTarget, async () => {
+        try {
+          await king.fetchJSON(`/api/ai/providers/${p.id}/confirm-local`, { method: "DELETE" });
+          king.toast("Confirmation revoked.", "success");
           ctx.reload();
         } catch (e) { showResult(out, false, writeError(e)); }
       });
@@ -747,6 +973,52 @@
     return table;
   }
 
+  // R3.5: the privacy ledger, one row per group, one column per window.
+  // Labels are the server's fixed sentences; every value is set as text.
+  const AI_LEDGER_WINDOWS = [["today", "Today (UTC)"], ["week", "Last 7 days"],
+                             ["month", "Last 30 days"]];
+  function ledgerTable(ledger) {
+    const key = (g) => `${g.privacy}|${g.locality}|${g.attempted}`;
+    const groups = new Map();
+    // The server orders each window (unexpected records first); the 30
+    // days hold the other windows, the rest are added after them.
+    ["month", "week", "today"].forEach((w) => (ledger[w] || []).forEach((g) => {
+      if (!groups.has(key(g))) groups.set(key(g), g);
+    }));
+    if (!groups.size) {
+      return el("p", { className: "dim", dataset: { aiLedger: "" },
+                       text: "Where your data went: nothing in the last 30 days." });
+    }
+    const table = el("table", { dataset: { aiLedger: "" },
+      style: "width:100%; border-collapse: collapse; font-size: var(--fs-sm);" });
+    table.appendChild(el("caption", { className: "eyebrow",
+      style: "text-align:left; caption-side: top;", text: "Where your data went" }));
+    const headRow = el("tr");
+    headRow.appendChild(el("th", { scope: "col", style: "text-align:left; padding: 4px;",
+                                   text: "What was sent, and where" }));
+    AI_LEDGER_WINDOWS.forEach(([, title]) => headRow.appendChild(
+      el("th", { scope: "col", style: "text-align:right; padding: 4px;", text: title })));
+    table.appendChild(el("thead", {}, [headRow]));
+    const tbody = el("tbody");
+    groups.forEach((g, k) => {
+      const tr = el("tr", { style: "border-top:1px dotted var(--hairline);" });
+      // An unexpected record says so in its label, and is drawn in bold red.
+      const th = el("th", { scope: "row", text: g.label, style: g.expected
+        ? "text-align:left; padding: 4px; font-weight: normal;"
+        : "text-align:left; padding: 4px; color: var(--urgent);" });
+      if (!g.expected) th.dataset.unexpected = "";
+      tr.appendChild(th);
+      AI_LEDGER_WINDOWS.forEach(([w]) => {
+        const found = (ledger[w] || []).find((x) => key(x) === k);
+        tr.appendChild(el("td", { className: "num", style: "padding:4px; text-align:right;",
+                                  text: String(found ? found.n : 0) }));
+      });
+      tbody.appendChild(tr);
+    });
+    table.appendChild(tbody);
+    return table;
+  }
+
   async function renderAIActivity(body) {
     body.replaceChildren(el("p", { className: "dim", text: "Loading…" }));
     let d;
@@ -756,10 +1028,16 @@
       return;
     }
     body.replaceChildren();
+    body.appendChild(ledgerTable(d.ledger || {}));
+    body.appendChild(el("p", { className: "hint",
+      text: "Each try at a provider counts once, even if it failed or is still running: " +
+            "part of it may have arrived. Household data goes only to a local AI you " +
+            "confirmed. Nothing sent: a request refused, or a provider skipped, before " +
+            "anything left King." }));
     [["Today (UTC)", d.today], ["Last 7 days", d.week], ["Last 30 days", d.month]]
-      .forEach(([title, rows], i) => {
+      .forEach(([title, rows]) => {
         body.appendChild(el("p", { className: "eyebrow",
-          style: i ? "margin-top: var(--sp-3);" : "", text: title }));
+          style: "margin-top: var(--sp-3);", text: title }));
         body.appendChild(activityTable(rows));
       });
     body.appendChild(el("p", { className: "eyebrow", style: "margin-top: var(--sp-3);",

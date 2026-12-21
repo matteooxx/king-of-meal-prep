@@ -37,6 +37,11 @@ sent and is the reservation against the daily caps.
     set_base_url(id, url, resolver=None, now=None) -> Provider | None
                                  an edit of the base URL: re-classified,
                                  confirmation and boundary violation cleared
+    confirm_local(id, resolver=None, now=None) -> Provider | None
+                                 the owner's confirmation that a private
+                                 provider runs on their own machines (R3.1),
+                                 stored with the URL it was given for
+    revoke_local(id, now=None) -> Provider | None   that confirmation cleared
     context_kv_key(id) -> str    where a provider's context figure is kept
 
 Provider writes (R2.4). Every write checks the row as it would be stored
@@ -56,8 +61,13 @@ private provider and None (no check) for a hosted one.
     mark_boundary_violation(id, base_url=, address_class=, now=None) -> bool
     clear_boundary_violation(id, base_url=, address_class=) -> bool
                                  drift (§3.3), set by the router at attempt
-                                 time, cleared by a passing manual Test
+                                 time (or a 3xx from a confirmed provider),
+                                 ending any local confirmation; cleared by
+                                 a passing manual Test (unconfirmed then)
     activity(now=None) -> dict   AI activity: today / week / month groups
+    ledger(now=None) -> dict     the privacy ledger (R3.5): the same windows
+                                 grouped by privacy, locality and whether
+                                 anything was sent, with fixed labels
     task_runs_today(tasks, now=None) -> int   runs counted against a cap
     provider_attempts_today(id, role, now=None) -> int   the same, per
                                  provider and role
@@ -148,6 +158,9 @@ __all__ = [
     "record_refusal",
     "reserve",
     "activity",
+    "LEDGER_LABELS",
+    "ledger",
+    "ledger_label",
     "BASE_URL_FIXED",
     "DEFAULT_PRIVATE_CONTEXT_TOKENS",
     "EDITABLE",
@@ -155,6 +168,7 @@ __all__ = [
     "SUGGESTED_DAILY_CAP",
     "classify_base_url",
     "clear_boundary_violation",
+    "confirm_local",
     "context_kv_key",
     "create_provider",
     "default_context_tokens",
@@ -162,6 +176,7 @@ __all__ = [
     "mark_boundary_violation",
     "provider_attempts_today",
     "reorder_providers",
+    "revoke_local",
     "set_base_url",
     "task_runs_today",
     "update_provider",
@@ -1316,6 +1331,107 @@ def set_base_url(provider_id: int, base_url: object, *, resolver=None,
     return updated
 
 
+# Fixed sentences of a refused confirmation (R3.1).
+CONFIRM_GEMINI = "Gemini is an internet provider and cannot be confirmed as local."
+CONFIRM_NOT_PRIVATE = ("Only a provider whose address is on your own network can be "
+                       "confirmed as local.")
+CONFIRM_UNRESOLVABLE = ("The address could not be resolved; confirm again when the "
+                        "server is reachable.")
+CONFIRM_VIOLATION = ("This provider is blocked because its address changed. Press "
+                     "Test first: a pass clears it.")
+CONFIRM_CHANGED = "The provider changed while it was being checked. Try again."
+
+
+def confirm_local(provider_id: int, *, resolver=None,
+                  now: datetime | None = None) -> Provider | None:
+    """The owner's confirmation that provider `provider_id` runs on their
+    own machines (§3.3, R3.1): return the provider, confirmed, or None when
+    there is no such provider.
+
+    Refused (InvalidChange, field '', a fixed sentence; nothing written):
+    Gemini (CONFIRM_GEMINI; the schema CHECK forbids it too); a provider
+    with a boundary violation (CONFIRM_VIOLATION: a passing Test first);
+    a provider whose stored class is not private, or whose base URL,
+    classified again now (boundary.classify_url, outside any transaction,
+    a lookup of at most boundary.LOOKUP_TIMEOUT_S), is not private
+    (CONFIRM_NOT_PRIVATE: hosted or Refused) or does not resolve
+    (CONFIRM_UNRESOLVABLE). A refusal records no drift: the next attempt
+    or Test classifies again and does that.
+
+    Stored: local_confirmed_at (now) with local_confirmed_url, the base URL
+    it was given for (Provider.confirmed holds only while base_url equals
+    it; an edit of the URL clears both, _base_url_columns), in one
+    transaction that checks the row still has the classified URL, the
+    private class and no violation (else CONFIRM_CHANGED). updated_at is
+    bumped: the confirmation is an owner's settings change."""
+    if type(provider_id) is not int:
+        raise ValueError("provider_id must be an int")
+    _require_no_tx()
+    stored = provider(provider_id)
+    if stored is None:
+        return None
+    if stored.kind == "gemini":
+        raise InvalidChange("", CONFIRM_GEMINI)
+    if stored.boundary_violation_at is not None:
+        raise InvalidChange("", CONFIRM_VIOLATION)
+    if stored.address_class != _boundary.PRIVATE or stored.base_url is None:
+        raise InvalidChange("", CONFIRM_NOT_PRIVATE)
+    try:
+        verdict = _boundary.classify_url(stored.base_url, resolver=resolver)
+    except _boundary.Unresolvable as exc:
+        log.info("ai provider %s not confirmed: lookup failed (%s)", provider_id,
+                 exc.code)
+        raise InvalidChange("", CONFIRM_UNRESOLVABLE) from None
+    except _boundary.Refused as exc:
+        log.info("ai provider %s not confirmed: refused (%s)", provider_id, exc.code)
+        raise InvalidChange("", CONFIRM_NOT_PRIVATE) from None
+    if verdict.address_class != _boundary.PRIVATE:
+        log.info("ai provider %s not confirmed: class %s", provider_id,
+                 verdict.address_class)
+        raise InvalidChange("", CONFIRM_NOT_PRIVATE)
+    at = _utc(now)
+    with db.tx() as c:
+        row = _row(c, provider_id)
+        if row is None:
+            return None
+        if (row["kind"] == "gemini" or row["base_url"] != stored.base_url
+                or row["address_class"] != _boundary.PRIVATE
+                or row["boundary_violation_at"] is not None):
+            raise InvalidChange("", CONFIRM_CHANGED)
+        c.execute("UPDATE ai_providers SET local_confirmed_at = ?, "
+                  "local_confirmed_url = ?, updated_at = ? WHERE id = ?",
+                  (_stamp(at), row["base_url"],
+                   _stamp(_after(at, row["updated_at"])), provider_id))
+        confirmed = _stored_provider(c, provider_id)
+    log.warning("ai provider %s confirmed as local by the owner", provider_id)
+    return confirmed
+
+
+def revoke_local(provider_id: int, *, now: datetime | None = None) -> Provider | None:
+    """Clear provider `provider_id`'s local confirmation (R3.1) and return
+    the provider, or None when there is no such provider. Nothing is
+    written when there is none to clear; otherwise updated_at is bumped
+    (an owner's settings change)."""
+    if type(provider_id) is not int:
+        raise ValueError("provider_id must be an int")
+    at = _utc(now)
+    _require_no_tx()
+    with db.tx() as c:
+        row = _row(c, provider_id)
+        if row is None:
+            return None
+        cleared = (row["local_confirmed_at"] is not None
+                   or row["local_confirmed_url"] is not None)
+        if cleared:
+            c.execute("UPDATE ai_providers SET local_confirmed_at = NULL, "
+                      "local_confirmed_url = NULL, updated_at = ? WHERE id = ?",
+                      (_stamp(_after(at, row["updated_at"])), provider_id))
+        revoked = _stored_provider(c, provider_id)
+    if cleared:
+        log.warning("ai provider %s: local confirmation revoked", provider_id)
+    return revoked
+
+
 def mark_boundary_violation(provider_id: int, *, base_url: str | None,
                             address_class: str,
                             now: datetime | None = None) -> bool:
@@ -1325,14 +1441,20 @@ def mark_boundary_violation(provider_id: int, *, base_url: str | None,
     yet. Persisted, so it survives a restart; the provider then serves
     nothing (router eligibility, reserve) until a passing manual Test that
     computes the stored class again (clear_boundary_violation) or an edit
-    of the URL (set_base_url). updated_at is not touched (not a settings
-    change). Returns True when the mark was written."""
+    of the URL (set_base_url). Drift also ends a local confirmation (owner
+    decision 2026-12-21): the same UPDATE sets local_confirmed_at and
+    local_confirmed_url to NULL, so every drift path (attempt-time class
+    change or refused address, a 3xx from a confirmed provider in a run or
+    a Test) clears it in one write, and no clearing of the mark brings it
+    back: the owner confirms again. updated_at is not touched (not a
+    settings change). Returns True when the mark was written."""
     if type(provider_id) is not int:
         raise ValueError("provider_id must be an int")
     at = _utc(now)
     _require_no_tx()
     cursor = db._conn().execute(
-        "UPDATE ai_providers SET boundary_violation_at = ? WHERE id = ? "
+        "UPDATE ai_providers SET boundary_violation_at = ?, "
+        "local_confirmed_at = NULL, local_confirmed_url = NULL WHERE id = ? "
         "AND base_url IS ? AND address_class = ? AND boundary_violation_at IS NULL",
         (_stamp(at), provider_id, base_url, address_class))
     if cursor.rowcount:
@@ -1344,13 +1466,19 @@ def clear_boundary_violation(provider_id: int, *, base_url: str | None,
                              address_class: str) -> bool:
     """Clear boundary_violation_at after a passing manual Test that
     computed `address_class`, the stored class, for `base_url` (§3.3);
-    nothing changes when the row has another URL or class by now. Returns
-    True when a mark was cleared."""
+    nothing changes when the row has another URL or class by now. The local
+    confirmation the mark ended is not restored (mark_boundary_violation):
+    the provider comes back unconfirmed. The same UPDATE also sets
+    local_confirmed_at and local_confirmed_url to NULL, so a row that is
+    both marked and confirmed (which the app never writes, but a hand-edited
+    or restored database can hold) comes back unconfirmed too. Returns True
+    when a mark was cleared."""
     if type(provider_id) is not int:
         raise ValueError("provider_id must be an int")
     _require_no_tx()
     cursor = db._conn().execute(
-        "UPDATE ai_providers SET boundary_violation_at = NULL WHERE id = ? "
+        "UPDATE ai_providers SET boundary_violation_at = NULL, "
+        "local_confirmed_at = NULL, local_confirmed_url = NULL WHERE id = ? "
         "AND base_url IS ? AND address_class = ? "
         "AND boundary_violation_at IS NOT NULL",
         (provider_id, base_url, address_class))
@@ -1386,17 +1514,10 @@ def activity(*, now: datetime | None = None) -> dict[str, list[dict]]:
     the row names a provider that no longer exists; `reason` is
     the refusal code of a `refused` row (REFUSAL_CODES: busy, cap_reached,
     local_ai_required; or SKIP_CODES: context_truncated, a provider skipped
-    by the size check, with its label), else None. `privacy` and `locality` are kept so the Release 3
-    ledger can group by them. Rows `started` (in flight) are left out."""
-    at = _utc(now)
-    start, end = _day_bounds(at)
-    windows = {
-        "today": (start, end),
-        "week": (_second(at - timedelta(days=7)), end),
-        "month": (_second(at - timedelta(days=30)), end),
-    }
+    by the size check, with its label), else None. `privacy` and `locality` are kept per group; ledger()
+    groups by them. Rows `started` (in flight) are left out."""
     out: dict[str, list[dict]] = {}
-    for name, (low, high) in windows.items():
+    for name, (low, high) in _windows(_utc(now)).items():
         rows = db._conn().execute(
             "SELECT a.task AS task, a.provider_id AS provider_id, "
             "p.label AS provider, "
@@ -1416,4 +1537,110 @@ def activity(*, now: datetime | None = None) -> dict[str, list[dict]]:
         ).fetchall()
         out[name] = [{**dict(r), "provider_deleted": bool(r["provider_deleted"])}
                      for r in rows]
+    return out
+
+
+def _windows(at: datetime) -> dict[str, tuple[str, str]]:
+    """The [low, high) text bounds on `ts` of AI activity's windows: `today`
+    (the UTC day of `at`), `week` (the last 7 days) and `month` (the last
+    30 days), each ending at the end of that UTC day."""
+    start, end = _day_bounds(at)
+    return {
+        "today": (start, end),
+        "week": (_second(at - timedelta(days=7)), end),
+        "month": (_second(at - timedelta(days=30)), end),
+    }
+
+
+# R3.5, the privacy ledger: where each try's data went, one ai_calls row
+# per try (a retry, a fallback or a skip before a send are more rows of the
+# same request), keyed by (privacy, locality, attempted). `attempted` is
+# status <> 'refused': a try handed to a provider (ok, any failure such as
+# a timeout or no_budget, or still `started`; part of it may have arrived,
+# a prudent overcount). A `refused` row sent nothing. It is either
+# - a row of locality 'none': a run refused (record_refusal) or a provider
+#   skipped by the size check (record_skip), written refused; or
+# - a reserved try (locality local, private or hosted) that ai/transport.py
+#   refused before any byte of the request (ai.adapters.CODES `refused` and
+#   `peer_mismatch`: the endpoint checks before connecting, the pinned
+#   origin, the connected peer checked before TLS): the "stopped at the
+#   connection check" sentences, one per destination (review of R3.8a).
+# Fixed sentences only.
+LEDGER_LABELS = MappingProxyType({
+    ("personal", "local", True): "Household data → local AI you confirmed",
+    ("personal", "local", False): ("Household data → local AI you confirmed: stopped "
+                                   "at the connection check, nothing sent"),
+    ("personal", "none", False): "Household data → nothing sent (refused or skipped)",
+    ("generic", "local", True): "General request → local AI you confirmed",
+    ("generic", "local", False): ("General request → local AI you confirmed: stopped "
+                                  "at the connection check, nothing sent"),
+    ("generic", "private", True): "General request → your network (not confirmed as local)",
+    ("generic", "private", False): ("General request → your network (not confirmed as "
+                                    "local): stopped at the connection check, nothing "
+                                    "sent"),
+    ("generic", "hosted", True): "General request → internet",
+    ("generic", "hosted", False): ("General request → internet: stopped at the "
+                                   "connection check, nothing sent"),
+    ("generic", "none", False): "General request → nothing sent (refused or skipped)",
+})
+# Any other combination is a record the code never writes (e.g. a
+# hand-edited row, or a database without the privacy CHECK): shown, never
+# merged into an expected group, its words from fixed vocabularies. They
+# are: personal with locality private or hosted, sent or not (the schema's
+# CHECK privacy = 'generic' OR locality IN ('local','none') refuses the
+# row); and locality 'none' with anything sent (a 'none' row is written
+# `refused` by record_refusal / record_skip, and only `started` rows are
+# ever closed with another status; reserve writes the provider's stored
+# locality, never 'none').
+LEDGER_UNEXPECTED = ("Unexpected record: {privacy} data, locality {locality}, "
+                     "{attempted}. Please report it.")
+_LEDGER_PRIVACY = frozenset({"generic", "personal"})
+_LEDGER_LOCALITY = frozenset({"local", "private", "hosted", "none"})
+
+
+def ledger_label(privacy: object, locality: object, attempted: bool) -> tuple[str, bool]:
+    """The ledger's fixed sentence for one group, and whether the group is
+    one the code writes (False: an unexpected record, labelled visibly)."""
+    label = LEDGER_LABELS.get((privacy, locality, attempted))
+    if label is not None:
+        return label, True
+    return LEDGER_UNEXPECTED.format(
+        privacy=privacy if privacy in _LEDGER_PRIVACY else "unknown",
+        locality=locality if locality in _LEDGER_LOCALITY else "unknown",
+        attempted="sent to a provider" if attempted else "nothing sent"), False
+
+
+def ledger(*, now: datetime | None = None) -> dict[str, list[dict]]:
+    """The privacy ledger for Settings (R3.5): for each window of activity()
+    (`today`, `week`, `month`), every ai_calls row (one try) counted once,
+    grouped by {privacy, locality, attempted} with its `label`
+    (ledger_label), `expected` and `n`. `attempted`: the row is not
+    `refused`, so the try was handed to a provider, whatever its outcome; a
+    refused row sent nothing (LEDGER_LABELS). Unlike activity(), `started`
+    rows are counted (the try may already have arrived) and no provider is joined
+    (a deleted provider's rows keep the locality recorded when they were
+    written). Unexpected groups come first, then the expected ones in
+    LEDGER_LABELS order."""
+    order = {key: i for i, key in enumerate(LEDGER_LABELS)}
+    out: dict[str, list[dict]] = {}
+    for name, (low, high) in _windows(_utc(now)).items():
+        rows = db._conn().execute(
+            "SELECT privacy, locality, status <> 'refused' AS attempted, "
+            "COUNT(*) AS n FROM ai_calls "
+            "WHERE substr(ts, 1, 19) >= ? AND ts < ? "
+            "GROUP BY privacy, locality, attempted",
+            (low, high),
+        ).fetchall()
+        groups = []
+        for r in rows:
+            attempted = bool(r["attempted"])
+            label, expected = ledger_label(r["privacy"], r["locality"], attempted)
+            groups.append({"privacy": r["privacy"], "locality": r["locality"],
+                           "attempted": attempted, "label": label,
+                           "expected": expected, "n": r["n"]})
+        groups.sort(key=lambda g: (
+            g["expected"],
+            order.get((g["privacy"], g["locality"], g["attempted"]), -1),
+            str(g["privacy"]), str(g["locality"]), g["attempted"]))
+        out[name] = groups
     return out

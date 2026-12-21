@@ -32,29 +32,55 @@
 - Manifest: the frozen literal of the generic tasks with their input
   fields and origins (the one copy), compared to generic_manifest(); every
   registered task is in it or personal.
-- Canary (Release 1 form): a distinct text and numeric sentinel in every
-  household table (rows live: lifecycle columns NULL, dates around
-  today); recipe content (§3.3: generic) carries a separate marker that
-  may reach a hosted provider. A fake hosted Gemini (httpx.MockTransport,
-  every httpx client of the process routed to it) records URL, headers
-  and body of each request; every registered generic task runs through
-  `ai.run` and every DRIVEN_ROUTES route through the Flask test client,
-  each sending route at least once; no sentinel reaches a hosted request.
-  A registered fake personal task returns `local_ai_required` with zero
-  hosted requests while the hosted fake is up. R2.5: the same run over a
-  hosted OpenAI-compatible provider (a live hosted path since R2.5): every
-  generic task and every sending route, no sentinel in its requests.
-  Release 3 (local provider) adds the other half: sentinels do appear in
-  the local body.
+- Canary, the seed: the live schema (PRAGMA table_info over every table)
+  is the list. Every table is in HOUSEHOLD_TABLES or NON_HOUSEHOLD_TABLES.
+  Every column of a household table holds a sentinel of its own (a text,
+  a number 7300-7499, the text as bytes in a BLOB, a JSON list in *_json),
+  unless it is generic recipe content (GENERIC_COLUMNS, §3.3 data classes:
+  title, ingredient lines, steps, cuisine, times carry GENERIC_MARKER,
+  which may reach any provider), a row id or reference, or listed in
+  NO_SENTINEL with its value and reason (enums, flags, dates, lifecycle
+  NULLs). A column added later gets its sentinel by its type; one that
+  cannot hold it fails the seed until NO_SENTINEL gives it a reason.
+- Canary, hosted (Release 1 form, R2.5): a fake hosted Gemini
+  (httpx.MockTransport, every httpx client of the process routed to it)
+  records URL, headers and body; every registered generic task runs
+  through `ai.run` and every DRIVEN_ROUTES route through the Flask test
+  client, each sending route at least once; no sentinel reaches a hosted
+  request; the same over a hosted OpenAI-compatible provider.
+- Canary, local (Release 3 step 3, class LocalCanary): the real blocks
+  (ai.personal) and the real, pinned transport (ai.transport.send) over a
+  fake network that records every request byte for byte with the address
+  it went to. Every registered task, generic and personal (looped over the
+  registry, with the test-only CANARY_TASK holding every need and a
+  household input), and every AI route, in each of SCENARIOS: local up,
+  refusing connections, timing out, unconfirmed, in boundary_violation,
+  drifting to a global address, confirmed for another URL, hosted only.
+  POST /api/recipes/generate is driven a second time per scenario with the
+  owner's switch on (R3.6: it then runs recipe_generate_local), labelled
+  personal: the typed request goes only to the confirmed local address,
+  and nowhere when local is not up.
+  No household sentinel in any request of a generic task or route,
+  whatever the address (local too); no request of a personal task to
+  anything but the confirmed local address, none at all unless local is
+  up, and no name looked up but the gateway's; with local up the local body
+  carries every sentinel of every declared need (BLOCK_EVIDENCE, once per
+  block) and the household inputs. Each scenario ends with a self-check
+  (a household value handed to a generic task on purpose is seen). Two
+  tests take each guard alone: the transport with the router's guards made
+  to pass, and verify_local with the candidate filter, the locality guard
+  and the reservation made to pass.
 
 No network. Generic example data only (docs/PUBLIC-GIT.md)."""
 from __future__ import annotations
 
 import ast
+import contextlib
 import json
 import os
 import re
 import shutil
+import sqlite3
 import sys
 import tempfile
 import threading
@@ -71,6 +97,7 @@ from _fake_dns import FakeDns  # noqa: E402  (tests/_fake_dns.py)
 _ROOT = data_dir()  # refuses a DB_PATH outside the temporary directory
 os.environ.setdefault("SECRET_KEY", "unit-test-secret-key-not-for-production")
 
+import httpcore
 import httpx
 
 import config
@@ -82,15 +109,27 @@ import clock
 import db
 import settings as app_settings
 import ai
+import app as app_module
+from ai import boundary as B
 from ai import registry
 from ai import router as R
 from ai import store
+from ai import transport as T
 from ai.adapters import gemini as G
-from ai.registry import (FETCHED_PAGE, GENERIC, HOUSEHOLD, PERSONAL,
+from ai.registry import (FETCHED_PAGE, GENERIC, HOUSEHOLD, NEEDS, PERSONAL,
                          RECIPE_CONTENT, TYPED, UNLIMITED, Prompt, Spec, Task)
 from app import app as flask_app
 from extensions import limiter
 from recipes import ai_import
+
+from test_z_ai_pinning import (  # noqa: E402  (the fake network)
+    FakeNet,
+    FakeStream,
+    chat,
+    http_reply,
+    models_list,
+)
+from test_z_ai_router import gem  # noqa: E402
 
 REPO = Path(__file__).resolve().parents[1]
 
@@ -117,7 +156,7 @@ AI_OUTSIDE_IMPORTS = {
     "ai/router.py": frozenset({"errors"}),  # errors.UserMessage, §3.1
 }
 # Entries for modules that do not exist yet (not stale while missing).
-AI_NOT_YET = frozenset({"ai/personal.py"})  # arrives in R3
+AI_NOT_YET: frozenset[str] = frozenset()  # ai/personal.py arrived in R3.2
 
 # Rule c: standard-library modules a task builder may not import.
 TASK_STDLIB_DENY = frozenset({"os", "sqlite3", "importlib", "socket", "urllib",
@@ -464,6 +503,17 @@ DRIVEN_ROUTES = frozenset({
     ("POST", "/api/ai/providers"),                  # R2.4 provider CRUD
     ("DELETE", "/api/ai/providers/<int:provider_id>"),
     ("POST", "/api/ai/providers/order"),
+    ("POST", "/api/ai/providers/<int:provider_id>/confirm-local"),  # R3.1
+    ("DELETE", "/api/ai/providers/<int:provider_id>/confirm-local"),
+    ("GET", "/api/ai/context-preview"),                             # R3.4: reads only
+    ("POST", "/api/ai/providers/<int:provider_id>/self-test"),      # R3.4: personal
+})
+# Of those, the routes that send household data (a personal task) when the
+# provider is confirmed as local. drive_every_ai_route drives each refused
+# (nothing sent: its requests are labelled generic); LocalCanary.run_scenario
+# drives each again, labelled personal, in every scenario.
+PERSONAL_ROUTES = frozenset({
+    ("POST", "/api/ai/providers/<int:provider_id>/self-test"),
 })
 # Of those, the routes that send to a provider when it is configured.
 SENDING_ROUTES = frozenset({
@@ -679,7 +729,8 @@ class FenceOnTheRepository(unittest.TestCase):
     def test_the_fence_sees_what_it_guards(self):
         # Not vacuous: the files it must read are found and parsed.
         seen = {rel for _, rel in _walk(REPO)}
-        for rel in ("app.py", "ai/store.py", "ai/router.py", "ai/tasks/__init__.py",
+        for rel in ("app.py", "ai/store.py", "ai/router.py", "ai/personal.py",
+                    "ai/tasks/__init__.py",
                     "ai/tasks/recipe_generate.py", "scripts/smoke-api.py",
                     "static/js/settings.js", "templates/setup.html", "Dockerfile",
                     "Makefile", "app.env.example"):
@@ -691,6 +742,12 @@ class FenceOnTheRepository(unittest.TestCase):
             "ai/store.py", ast.parse((REPO / "ai/store.py").read_text(encoding="utf-8")))}
         self.assertIn("db", imports)
         self.assertIn("db", _first_party(REPO))
+        # Rule b guards a real import: the router's, and only the router's.
+        importers = sorted(rel for path, rel in _walk(REPO) if path.suffix == ".py"
+                           and any(_under(t, "ai.personal") for i in _imports(
+                               rel, ast.parse(path.read_text(encoding="utf-8")))
+                                   for t in i.targets()))
+        self.assertEqual(importers, ["ai/router.py"])
         app_tree = ast.parse((REPO / "app.py").read_text(encoding="utf-8"))
         self.assertEqual(_bindings("app.py", app_tree, "ai")["ai_router"], "ai.router")
 
@@ -720,6 +777,9 @@ class AIRoutes(unittest.TestCase):
         self.assertEqual(live_ai_routes(), DRIVEN_ROUTES)
         self.assertEqual(ai_routes(REPO), DRIVEN_ROUTES)  # the AST sees them too
         self.assertLessEqual(SENDING_ROUTES, DRIVEN_ROUTES)
+        # A route that sends household data is driven refused here (never
+        # counted as sending) and labelled personal in LocalCanary.
+        self.assertLessEqual(PERSONAL_ROUTES, DRIVEN_ROUTES - SENDING_ROUTES)
 
     def test_no_hook_or_error_handler_reaches_ai(self):
         # A hook runs on (nearly) every request, an error handler on every
@@ -841,9 +901,16 @@ class FenceMutations(unittest.TestCase):
                 self.doCleanups()
 
     def test_db_in_store_and_personal_is_allowed(self):
-        self.mutate("ai/personal.py", append="import db\nfrom db import tx\n", new=True)
+        self.mutate("ai/personal.py", append="import db\nfrom db import tx\n")
         self.mutate("ai/store.py", append="from db import tx\n")
         self.assertFence(set())
+
+    def test_ai_personal_may_import_db_and_nothing_else_first_party(self):
+        line = self.mutate("ai/personal.py", append="import clock\n")
+        self.assertFence({("a", "ai/personal.py", line)})
+        self.doCleanups()
+        self.mutate("ai/personal.py", replace=("import db  #", "dbx = None  #"))
+        self.assertFence({("a", "ai/personal.py", 0)})  # a stale entry
 
     def test_a_stale_outside_import_entry_fails(self):
         self.mutate("ai/router.py", replace=("from errors import UserMessage",
@@ -1113,9 +1180,9 @@ class FenceMutations(unittest.TestCase):
 # ======================================================================
 
 # The generic rows of final plan §3.5 (Release 1): role, input fields with
-# their origins, needs and daily_cap. recipe_generate_local is personal and
-# arrives in Release 3. A new or changed generic task fails here until this
-# literal is updated on purpose.
+# their origins, needs and daily_cap. recipe_generate_local (R3.6) is
+# personal, so it is not here. A new or changed generic task fails here
+# until this literal is updated on purpose.
 GENERIC_MANIFEST = {
     "recipe_import_page": {"role": "fast",
                            "inputs": {"page_text": FETCHED_PAGE},
@@ -1135,9 +1202,12 @@ class Manifest(unittest.TestCase):
         self.assertEqual(registry.generic_manifest(), GENERIC_MANIFEST)
 
     def test_release_1_has_exactly_these_tasks(self):
+        # Plus the personal tasks: R3.4's household_self_test and R3.6's
+        # recipe_generate_local.
         self.assertEqual(
             {t.name: t.privacy for t in registry.tasks()},
-            {name: GENERIC for name in GENERIC_MANIFEST},
+            {**{name: GENERIC for name in GENERIC_MANIFEST},
+             R.SELF_TEST_TASK: PERSONAL, "recipe_generate_local": PERSONAL},
         )
 
     def test_every_registered_task_is_in_the_manifest_or_personal(self):
@@ -1174,11 +1244,14 @@ HOUSEHOLD_TABLES = frozenset({
     "prepared_movements", "shopping_checks",
 })
 
-# Recipe content is generic (final plan §3.3, data classes: "recipe
-# content: title, ingredient lines, steps, cuisine, times" may go to any
-# eligible provider). These columns carry GENERIC_MARKER, which may reach a
-# hosted provider; every other column of these tables (notes, servings,
-# equipment, cook counts, dates, nutrition) keeps the household sentinels.
+# Recipe content is generic (final plan §3.3, data classes, owner H5:
+# "recipe content: title, ingredient lines, steps, cuisine, times" may go to
+# any eligible provider). These columns carry GENERIC_MARKER, which may
+# reach a hosted provider. Every other column of these tables (notes,
+# servings, equipment, cook counts, dates, nutrition, source URL) is
+# household and carries its own sentinel (review #22b: servings,
+# equipment_json and nutrition are classed household, conservatively).
+# Never move `recipes` wholesale to NON_HOUSEHOLD_TABLES.
 GENERIC_MARKER = "zqplainrecipe"
 GENERIC_COLUMNS = {
     "recipes": {
@@ -1196,42 +1269,159 @@ GENERIC_COLUMNS = {
     },
 }
 
-# Columns a sentinel cannot fill: CHECKed enums and ranges, 0/1 flags, and
-# lifecycle columns that must stay NULL for the row to be live (archived,
-# exhausted, cooked, undone, discarded, committed, resolved); translations
-# not made yet (name_it, display_name_it) are NULL as on a fresh save.
-_NUTRITION = {"nutrition_source": "manual", "nutrition_confidence": "high"}
-SEED_OVERRIDES = {
-    "user_profile": {"sex": "f", "activity_level": "moderate", "goal": "maintain"},
-    "preferences": {"favorites_json": "[1]"},
-    "settings_kv": {"is_default": 0},
-    "recipes": {"source": "manual", "meal_slot": "dinner", "difficulty": 2,
-                "name_it": None, "archived_at": None},
-    "recipe_ingredients": {**_NUTRITION, "optional": 0, "display_name_it": None},
-    "recipe_feedback": {"preference": "make_again", "rating": 4},
-    "pantry_items": {"source": "manual", **_NUTRITION, "exhausted_at": None},
-    "meal_plan": {"slot": "dinner", "status": "planned", "origin": "manual",
-                  "cooked_at": None, "is_training_day": 0, "locked": 0},
-    "ad_hoc_meals": {"slot": "lunch", **_NUTRITION},
-    "barcode_cache": {"status": "found"},
-    "receipt_imports": {"status": "review", "currency": "EUR", "committed_at": None},
-    "receipt_items": {"ocr_confidence": "low", "action": "add", "status": "pending",
-                      **_NUTRITION},
-    "price_history": {"currency": "EUR"},
-    "recognition_inbox": {"kind": "receipt_line", "status": "open", **_NUTRITION,
-                          "resolved_at": None},
-    "cook_events": {"slot": "dinner", "cook_mode": "fresh", "undone_at": None},
-    "pantry_movements": {"kind": "consume"},
-    "prepared_batches": {"frozen": 0, "discarded_at": None},
-    "prepared_movements": {"kind": "consume"},
-    "shopping_checks": {"checked": 0},
+# Household columns that cannot hold a sentinel, each with the value the
+# seed gives it and why. Every other column of a household table holds a
+# sentinel of its own, except row ids and references (an INTEGER PRIMARY
+# KEY or a FOREIGN KEY: they carry no data of their own; the row they
+# point to carries its sentinels). A column added to the schema later gets
+# a sentinel by its type (TEXT, a number, a BLOB, *_json); one that cannot
+# take it (a CHECK) fails the seed until it is listed here.
+DAY, MONDAY, SOON = "@day", "@monday", "@soon"  # dates (_date_value)
+_ENUM = "a CHECKed enum or range"
+_FLAG = "a 0/1 flag"
+_LIVE = "NULL keeps the row live (not archived, exhausted, cooked, undone, " \
+        "discarded, committed or resolved)"
+_DATE = ("a date or timestamp (a sentinel would not be a valid one); set around "
+         "today, so the pages and blocks that select rows by date keep them")
+_NOT_YET = "a translation not made yet (NULL as on a fresh save)"
+_SLOT = "one of the four meal slots the planner and the blocks read"
+_CURRENCY = "an ISO currency code the app formats amounts with"
+NO_SENTINEL = {
+    ("user_profile", "sex"): ("f", _ENUM),
+    ("user_profile", "activity_level"): ("moderate", _ENUM),
+    ("user_profile", "goal"): ("maintain", _ENUM),
+    ("user_profile", "updated_at"): (DAY, _DATE),
+    ("preferences", "favorites_json"): ("[2, 3]", "recipe ids (the app keeps ints): "
+                                         "FAVORITE_RECIPE, then ARCHIVED_RECIPE"),
+    ("preferences", "updated_at"): (DAY, _DATE),
+    ("settings_kv", "updated_at"): (DAY, _DATE),
+    ("settings_kv", "is_default"): (0, _FLAG),
+    ("recipes", "name_it"): (None, _NOT_YET),
+    ("recipes", "source"): ("manual", _ENUM),
+    ("recipes", "difficulty"): (2, _ENUM),
+    ("recipes", "meal_slot"): ("dinner", _SLOT),
+    ("recipes", "created_at"): (DAY, _DATE),
+    ("recipes", "last_cooked_at"): (DAY, _DATE),
+    ("recipes", "archived_at"): (None, _LIVE),
+    ("recipes", "legacy_last_cooked_at"): (DAY, _DATE),
+    ("recipe_ingredients", "display_name_it"): (None, _NOT_YET),
+    ("recipe_ingredients", "optional"): (0, _FLAG),
+    ("recipe_ingredients", "nutrition_source"): ("manual", _ENUM),
+    ("recipe_ingredients", "nutrition_confidence"): ("high", _ENUM),
+    ("recipe_feedback", "rating"): (4, _ENUM),
+    ("recipe_feedback", "preference"): ("make_again", _ENUM),
+    ("recipe_feedback", "updated_at"): (DAY, _DATE),
+    ("pantry_items", "expires_on"): (SOON, _DATE),
+    ("pantry_items", "source"): ("manual", _ENUM),
+    ("pantry_items", "added_at"): (DAY, _DATE),
+    ("pantry_items", "exhausted_at"): (None, _LIVE),
+    ("pantry_items", "nutrition_source"): ("manual", _ENUM),
+    ("pantry_items", "nutrition_confidence"): ("high", _ENUM),
+    ("meal_plan", "date"): (DAY, _DATE),
+    ("meal_plan", "slot"): ("dinner", _ENUM),
+    ("meal_plan", "status"): ("planned", _ENUM),
+    ("meal_plan", "cooked_at"): (None, _LIVE),
+    ("meal_plan", "is_training_day"): (0, _FLAG),
+    ("meal_plan", "origin"): ("manual", _ENUM),
+    ("meal_plan", "locked"): (0, _FLAG),
+    ("ad_hoc_meals", "date"): (DAY, _DATE),
+    ("ad_hoc_meals", "slot"): ("lunch", _SLOT),
+    ("ad_hoc_meals", "recipe_id"): (None, "a free-text meal: recent_meals shows its "
+                                          "free_text (a recipe's title is generic)"),
+    ("ad_hoc_meals", "nutrition_source"): ("manual", _ENUM),
+    ("ad_hoc_meals", "nutrition_confidence"): ("high", _ENUM),
+    ("ad_hoc_meals", "logged_at"): (DAY, _DATE),
+    ("user_barcodes", "added_at"): (DAY, _DATE),
+    ("barcode_cache", "status"): ("found", _ENUM),
+    ("barcode_cache", "fetched_at"): (DAY, _DATE),
+    ("barcode_cache", "expires_at"): (SOON, _DATE),
+    ("receipt_imports", "status"): ("review", _ENUM),
+    ("receipt_imports", "purchased_on"): (DAY, _DATE),
+    ("receipt_imports", "currency"): ("EUR", _CURRENCY),
+    ("receipt_imports", "created_at"): (DAY, _DATE),
+    ("receipt_imports", "committed_at"): (None, _LIVE),
+    ("receipt_items", "nutrition_source"): ("manual", _ENUM),
+    ("receipt_items", "nutrition_confidence"): ("high", _ENUM),
+    ("receipt_items", "ocr_confidence"): ("low", _ENUM),
+    ("receipt_items", "action"): ("add", _ENUM),
+    ("receipt_items", "status"): ("pending", _ENUM),
+    ("receipt_items", "created_at"): (DAY, _DATE),
+    ("price_history", "purchased_on"): (DAY, _DATE),
+    ("price_history", "currency"): ("EUR", _CURRENCY),
+    ("price_history", "created_at"): (DAY, _DATE),
+    ("recognition_inbox", "kind"): ("receipt_line", _ENUM),
+    ("recognition_inbox", "status"): ("open", _ENUM),
+    ("recognition_inbox", "nutrition_source"): ("manual", _ENUM),
+    ("recognition_inbox", "nutrition_confidence"): ("high", _ENUM),
+    ("recognition_inbox", "created_at"): (DAY, _DATE),
+    ("recognition_inbox", "updated_at"): (DAY, _DATE),
+    ("recognition_inbox", "resolved_at"): (None, _LIVE),
+    ("plan_weeks", "start_date"): (MONDAY, _DATE),
+    ("plan_weeks", "updated_at"): (DAY, _DATE),
+    ("plan_proposals", "start_date"): (MONDAY, _DATE),
+    ("plan_proposals", "created_at"): (DAY, _DATE),
+    ("plan_proposals", "expires_at"): (SOON, _DATE),
+    ("cook_events", "date"): (DAY, _DATE),
+    ("cook_events", "slot"): ("dinner", _SLOT),
+    ("cook_events", "cook_mode"): ("fresh", "one of the app's cook modes"),
+    ("cook_events", "cooked_at"): (DAY, _DATE),
+    ("cook_events", "undone_at"): (None, _LIVE),
+    ("pantry_movements", "kind"): ("consume", _ENUM),
+    ("pantry_movements", "created_at"): (DAY, _DATE),
+    ("prepared_batches", "prepared_at"): (DAY, _DATE),
+    ("prepared_batches", "expires_on"): (SOON, _DATE),
+    ("prepared_batches", "frozen"): (0, _FLAG),
+    ("prepared_batches", "discarded_at"): (None, _LIVE),
+    ("prepared_movements", "kind"): ("consume", _ENUM),
+    ("prepared_movements", "created_at"): (DAY, _DATE),
+    ("shopping_checks", "week_start"): (MONDAY, _DATE),
+    ("shopping_checks", "checked"): (0, _FLAG),
+    ("shopping_checks", "updated_at"): (DAY, _DATE),
 }
 # Household tables with no column a sentinel can fill, each with why.
 NO_FREE_COLUMN = {
     "recipe_feedback": "rating (1-5), preference (enum), updated_at (a date): "
                        "the row itself is the household fact",
 }
-_DATE_COLUMN = re.compile(r"(^date$|_date$|^week_start$|_at$|_on$)")
+
+# Sentinels beyond one per column, for rows a block must tell apart:
+# a second pantry item that does not expire soon (pantry_snapshot reads
+# it, expiring_soon does not), a meal cooked 8 days ago (recent_meals
+# reads it, plan_week of this week does not), and two favourite recipes
+# (the preferences block names the live one, never the archived one). A
+# recipe title is generic, but "my favourite" is personal: nothing generic
+# reads these two recipes, so their names can only travel as favourites
+# and are household markers here.
+FAVORITE_RECIPE, ARCHIVED_RECIPE = 2, 3
+EXTRA_TEXT = ("pantry_items.display_name@later", "pantry_items.unit@later",
+              "recipes.name@favorite", "recipes.name@archived")
+EXTRA_NUMBERS = ("pantry_items.quantity@later", "meal_plan.servings@cooked",
+                 "settings_kv.value_json@number")
+COOKED_DAYS_AGO = 8
+SOON_DAYS = 3  # within personal.EXPIRING_DAYS
+
+# The sentinels each household block must carry into a local body (the
+# personal half of the canary). A sentinel listed under two blocks must
+# appear once per block a task declares. A new block fails the canary
+# until it is listed here.
+BLOCK_EVIDENCE = {
+    "pantry_snapshot": ("pantry_items.display_name", "pantry_items.quantity",
+                        "pantry_items.unit", "pantry_items.display_name@later",
+                        "pantry_items.quantity@later", "pantry_items.unit@later"),
+    "expiring_soon": ("pantry_items.display_name", "pantry_items.quantity",
+                      "pantry_items.unit"),
+    "targets": tuple(f"user_profile.{c}" for c in (
+        "weight_kg", "rest_kcal_target", "rest_protein_g", "rest_carbs_g", "rest_fat_g",
+        "training_kcal_delta", "training_protein_delta")),
+    "preferences": tuple(f"preferences.{c}" for c in (
+        "allergies_json", "dislikes_json", "equipment_json", "supermarkets_json"))
+                   + ("recipes.name@favorite",),
+    "recent_meals": ("meal_plan.servings@cooked", "ad_hoc_meals.free_text",
+                     "ad_hoc_meals.servings"),
+    "plan_week": ("meal_plan.servings",),
+    "receipt_text": ("receipt_imports.merchant", "receipt_imports.raw_text"),
+}
+NUMBER_BASE = 7300  # 7300-7499: not a token limit, timeout, cap or model number
 _DAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 
 
@@ -1252,24 +1442,19 @@ def household_settings(s: str, n: int) -> dict:
     }
 
 
-def sentinel(table: str) -> str:
-    return f"zqcanary7{table.replace('_', '')}"
-
-
-def numeric_sentinel(table: str) -> int:
-    # 7300-7321: not a token limit, timeout, cap or model number.
-    return 7300 + sorted(HOUSEHOLD_TABLES).index(table)
-
-
 _NUMBER_RE = re.compile(
     r"(?<![0-9A-Za-z_])(?<![0-9]\.)([0-9]+)(?:\.0+)?(?![0-9]|\.[0-9])")
 
 
-def numbers_in(text: str) -> set[int]:
+def number_tokens(text: str) -> list[int]:
     """Whole numbers in `text` as tokens: 7300, 7300.0 and 7300kcal read
     7300; 7300.5, 17300, 0.7300 and x7300 (inside an identifier or a key)
     do not."""
-    return {int(m) for m in _NUMBER_RE.findall(text)}
+    return [int(m) for m in _NUMBER_RE.findall(text)]
+
+
+def numbers_in(text: str) -> set[int]:
+    return set(number_tokens(text))
 
 
 def reset_database() -> None:
@@ -1306,54 +1491,164 @@ def _seed_order(conn, tables) -> list[str]:
     return order
 
 
-def _date_value(col: str, today, monday) -> str:
-    if col in ("start_date", "week_start"):
-        d = monday
-    elif col.startswith("expires"):
-        d = today + timedelta(days=10)
-    else:
-        d = today
+def _date_value(tag: str, col: str, today, monday) -> str:
+    d = {DAY: today, MONDAY: monday, SOON: today + timedelta(days=SOON_DAYS)}[tag]
     return f"{d.isoformat()}T09:00:00+00:00" if col.endswith("_at") else d.isoformat()
 
 
-def seed_household(conn, today) -> None:
-    """One live row per household table, row id 1: its text sentinel in
-    every free text column, its numeric sentinel in every free number,
-    dates around `today`; GENERIC_COLUMNS and SEED_OVERRIDES fill the rest.
-    settings_kv also gets household_settings."""
-    monday = today - timedelta(days=today.weekday())
-    for table in _seed_order(conn, HOUSEHOLD_TABLES):
-        s, n = sentinel(table), numeric_sentinel(table)
+@dataclass(frozen=True)
+class Column:
+    table: str
+    name: str
+    ctype: str          # declared type, upper case
+    kind: str           # "sentinel" | "generic" | "fixed" | "structural"
+    fk_target: str | None
+
+    @property
+    def key(self) -> str:
+        return f"{self.table}.{self.name}"
+
+    @property
+    def numeric(self) -> bool:
+        return "INT" in self.ctype or "REAL" in self.ctype
+
+
+def household_columns(conn) -> list[Column]:
+    """Every column of every household table in the live schema (PRAGMA
+    table_info), with its data class (§3.3): generic recipe content, a
+    fixed value (NO_SENTINEL), a row id or reference, or a sentinel."""
+    out = []
+    for table in sorted(HOUSEHOLD_TABLES):
         fks = {r[3]: r[2] for r in conn.execute(f"PRAGMA foreign_key_list({table})")}
-        fixed = {**SEED_OVERRIDES.get(table, {}), **GENERIC_COLUMNS.get(table, {})}
-        row = {}
-        for _, col, ctype, _notnull, _default, pk in conn.execute(f"PRAGMA table_info({table})"):
+        for _, col, ctype, _notnull, _default, pk in conn.execute(
+                f"PRAGMA table_info({table})"):
             ctype = (ctype or "").upper()
-            if col in fixed:
-                row[col] = fixed[col]
-            elif pk and "INT" in ctype:
-                row[col] = 1
-            elif col in fks:
-                row[col] = None if fks[col] == table else 1
-            elif "INT" in ctype:
-                row[col] = n
-            elif "REAL" in ctype:
-                row[col] = float(n)
-            elif "BLOB" in ctype:
-                row[col] = s.encode()
-            elif col.endswith("_json"):
-                row[col] = json.dumps({"note": s, "n": n} if table == "plan_proposals" else [s])
-            elif _DATE_COLUMN.search(col):
-                row[col] = _date_value(col, today, monday)
+            if col in GENERIC_COLUMNS.get(table, {}):
+                kind = "generic"
+            elif (table, col) in NO_SENTINEL:
+                kind = "fixed"
+            elif (pk and "INT" in ctype) or col in fks:
+                kind = "structural"
             else:
-                row[col] = s
-        conn.execute(f"INSERT OR REPLACE INTO {table} ({', '.join(row)}) VALUES "
-                     f"({', '.join('?' for _ in row)})", tuple(row.values()))
-    for key, value in household_settings(sentinel("settings_kv"),
-                                         numeric_sentinel("settings_kv")).items():
+                kind = "sentinel"
+            out.append(Column(table, col, ctype, kind, fks.get(col)))
+    return out
+
+
+@dataclass
+class Sentinels:
+    """The canary's household markers: a text and/or a number per key
+    ("table.column", or an extra "table.column@what"), and the household
+    inputs of the personal tasks ("input:task.field")."""
+
+    text: dict[str, str]
+    numbers: dict[str, int]
+
+    @classmethod
+    def for_schema(cls, conn) -> "Sentinels":
+        text: dict[str, str] = {}
+        numbers: dict[str, int] = {}
+        for c in household_columns(conn):
+            if c.kind != "sentinel":
+                continue
+            if c.numeric:
+                numbers[c.key] = NUMBER_BASE + len(numbers)
+            else:
+                text[c.key] = f"zq{len(text):03d}{c.table}{c.name}".replace("_", "")
+        for key in EXTRA_TEXT:
+            text[key] = f"zq{len(text):03d}{key}".replace("_", "").replace(".", "").replace("@", "")
+        for key in EXTRA_NUMBERS:
+            numbers[key] = NUMBER_BASE + len(numbers)
+        return cls(text, numbers)
+
+    def household_input(self, task: str, field: str) -> str:
+        key = f"input:{task}.{field}"
+        self.text.setdefault(key, f"zqinput{task}{field}".replace("_", ""))
+        return self.text[key]
+
+    # TODO R4: also search for the base64 of the BLOB sentinels (image inputs).
+    def hits(self, data: str, number_data: str | None = None) -> list[str]:
+        """The keys whose sentinel is in `data`: text anywhere, numbers as
+        whole tokens in `number_data` (default `data`)."""
+        low = data.lower()
+        found = [k for k, s in self.text.items() if s in low]
+        tokens = numbers_in(data if number_data is None else number_data)
+        found += [k for k, n in self.numbers.items() if n in tokens]
+        return sorted(found)
+
+    def count(self, key: str, data: str) -> int:
+        if key in self.text:
+            return data.lower().count(self.text[key])
+        return number_tokens(data).count(self.numbers[key])
+
+
+def seed_household(conn, today) -> Sentinels:
+    """One live row per household table, row id 1: its own sentinel in every
+    column that can hold one (a text, a number, the text as bytes for a
+    BLOB, a JSON list for *_json), dates around `today`, GENERIC_COLUMNS
+    and NO_SENTINEL elsewhere; settings_kv also gets household_settings.
+    Then the extra rows of EXTRA_TEXT / EXTRA_NUMBERS."""
+    sentinels = Sentinels.for_schema(conn)
+    monday = today - timedelta(days=today.weekday())
+    columns = household_columns(conn)
+    for table in _seed_order(conn, HOUSEHOLD_TABLES):
+        row = {}
+        for c in (c for c in columns if c.table == table):
+            if c.kind == "generic":
+                row[c.name] = GENERIC_COLUMNS[table][c.name]
+            elif c.kind == "fixed":
+                value = NO_SENTINEL[(table, c.name)][0]
+                if value in (DAY, MONDAY, SOON):
+                    value = _date_value(value, c.name, today, monday)
+                row[c.name] = value
+            elif c.kind == "structural":
+                row[c.name] = None if c.fk_target == table else 1
+            elif c.numeric:
+                n = sentinels.numbers[c.key]
+                row[c.name] = n if "INT" in c.ctype else float(n)
+            elif "BLOB" in c.ctype:
+                row[c.name] = sentinels.text[c.key].encode()
+            elif c.name.endswith("_json"):
+                s = sentinels.text[c.key]
+                row[c.name] = json.dumps({"note": s} if table == "plan_proposals" else [s])
+            else:
+                row[c.name] = sentinels.text[c.key]
+        try:
+            conn.execute(f"INSERT OR REPLACE INTO {table} ({', '.join(row)}) VALUES "
+                         f"({', '.join('?' for _ in row)})", tuple(row.values()))
+        except sqlite3.IntegrityError as e:
+            raise AssertionError(
+                f"{table}: a column cannot hold its sentinel ({e}); give it a value "
+                "and a reason in NO_SENTINEL") from None
+    for key, value in household_settings(
+            sentinels.text["settings_kv.value_json"],
+            sentinels.numbers["settings_kv.value_json@number"]).items():
         conn.execute("INSERT OR REPLACE INTO settings_kv (key, value_json, updated_at, "
                      "is_default) VALUES (?, ?, ?, 0)",
                      (key, json.dumps(value), f"{today.isoformat()}T09:00:00+00:00"))
+    # The extra rows: copies of row 1 with what tells them apart.
+    _copy_row(conn, "pantry_items", "id = 1", {
+        "id": 2, "display_name": sentinels.text["pantry_items.display_name@later"],
+        "unit": sentinels.text["pantry_items.unit@later"],
+        "quantity": float(sentinels.numbers["pantry_items.quantity@later"]),
+        "expires_on": None})
+    _copy_row(conn, "recipes", "id = 1", {
+        "id": FAVORITE_RECIPE, "name": sentinels.text["recipes.name@favorite"]})
+    _copy_row(conn, "recipes", "id = 1", {
+        "id": ARCHIVED_RECIPE, "name": sentinels.text["recipes.name@archived"],
+        "archived_at": f"{today.isoformat()}T09:00:00+00:00"})
+    cooked = (today - timedelta(days=COOKED_DAYS_AGO)).isoformat()
+    _copy_row(conn, "meal_plan", "rowid = (SELECT MIN(rowid) FROM meal_plan)", {
+        "date": cooked, "status": "cooked", "cooked_at": f"{cooked}T20:00:00+00:00",
+        "servings": float(sentinels.numbers["meal_plan.servings@cooked"])})
+    return sentinels
+
+
+def _copy_row(conn, table: str, where: str, changes: dict) -> None:
+    row = dict(conn.execute(f"SELECT * FROM {table} WHERE {where}").fetchone())
+    row.update(changes)
+    conn.execute(f"INSERT INTO {table} ({', '.join(row)}) VALUES "
+                 f"({', '.join('?' for _ in row)})", tuple(row.values()))
 
 
 class _Body(httpx.SyncByteStream):
@@ -1399,6 +1694,11 @@ COMPAT_MODELS = ("m-fast", "m-quality")
 COMPAT_KEY = "sk-canary-compat-0123456789"  # fake fixture  gitleaks:allow
 
 
+def translated(user: str) -> list[str]:
+    terms = json.loads(user.split("\n", 1)[1])
+    return [f"voce {i}" for i in range(len(terms))]
+
+
 class HostedGemini:
     """A hosted stand-in: records every request (URL, headers, body) and
     answers a valid reply for each task, as Gemini (countTokens: a pass) or,
@@ -1424,9 +1724,7 @@ class HostedGemini:
             return self.chat(json.loads(body))
         payload = json.loads(body)
         if payload["generationConfig"]["responseSchema"]["type"] == "ARRAY":
-            user = payload["contents"][0]["parts"][0]["text"]
-            terms = json.loads(user.split("\n", 1)[1])
-            value = [f"voce {i}" for i in range(len(terms))]
+            value = translated(payload["contents"][0]["parts"][0]["text"])
         else:
             value = GENERATED
         return streamed(200, {
@@ -1440,9 +1738,7 @@ class HostedGemini:
     def chat(payload: dict) -> httpx.Response:
         schema = payload["response_format"]["json_schema"]
         if schema["name"] == "translate_terms":  # its root array is wrapped
-            user = payload["messages"][-1]["content"]
-            terms = json.loads(user.split("\n", 1)[1])
-            value = {"result": [f"voce {i}" for i in range(len(terms))]}
+            value = {"result": translated(payload["messages"][-1]["content"])}
         else:
             value = GENERATED
         return streamed(200, {
@@ -1470,156 +1766,41 @@ SAMPLE_INPUTS = {
 }
 
 
-class Canary(unittest.TestCase):
-    """A database with sentinels in every household table, Gemini keyed and
-    reachable only through `self.hosted`."""
-
-    def setUp(self):
-        reset_database()
-        self.addCleanup(db.close_thread_conn)
-        app_settings.set_env({"GEMINI_API_KEY": KEY})
-        self.addCleanup(app_settings.set_env, {"GEMINI_API_KEY": ""})
-        limiter.reset()
-        self.addCleanup(limiter.reset)
-        self.hosted = HostedGemini()
-        transport = httpx.MockTransport(self.hosted)
-        real_client = httpx.Client
-
-        def any_client(*args, **kwargs):
-            # Every httpx client of the process talks to the fake only.
-            return real_client(*args, **{**kwargs, "transport": transport})
-        for patcher in (mock.patch.object(httpx, "Client", any_client),
-                        mock.patch.object(R, "_default",
-                                          R.Router(resolver=FakeDns(), keys=R._configured_key,
-                                                   http_transport=transport))):
-            patcher.start()
-            self.addCleanup(patcher.stop)
-        self.today = clock.today()
-        with db.tx() as conn:
-            seed_household(conn, self.today)
-        self.sentinels = {t: sentinel(t) for t in HOUSEHOLD_TABLES}
-        self.numbers = {numeric_sentinel(t): t for t in HOUSEHOLD_TABLES}
-        self.client = flask_app.test_client()
-        token = self.client.get("/api/csrf-token").get_json()["csrf_token"]
-        self.headers = {"X-Requested-With": "XMLHttpRequest", "X-CSRF-Token": token}
-
-    def leaks(self, sent_list=None) -> list[tuple[str, str, str]]:
-        """(table, "text" | "number", url) for each sentinel in a hosted
-        request: text sentinels anywhere (URL, headers, body), numeric ones
-        in the URL and body only (a header such as content-length is a
-        number the transport makes, not data)."""
-        out = []
-        for sent in self.hosted.sent if sent_list is None else sent_list:
-            low = sent.text().lower()
-            out += [(table, "text", sent.url) for table, s in sorted(self.sentinels.items())
-                    if s.lower() in low]
-            data = sent.url + "\n" + sent.body.decode("utf-8", errors="replace")
-            out += [(self.numbers[n], "number", sent.url)
-                    for n in sorted(numbers_in(data) & set(self.numbers))]
-        return out
-
-    def assertNoLeak(self):
-        self.assertTrue(self.hosted.sent, "the canary sent nothing: vacuous")
-        self.assertEqual(self.leaks(), [])
-        self.assertEqual({httpx.URL(s.url).host for s in self.hosted.sent}, {GEMINI_HOST})
-
-    def ok_tasks(self) -> set[str]:
-        return {r[0] for r in db._conn().execute(
-            "SELECT DISTINCT task FROM ai_calls WHERE status = 'ok'")}
-
-    def generic_tasks(self) -> set[str]:
-        return {t.name for t in ai.registered_tasks() if t.privacy == GENERIC}
-
-    def get(self, path):
-        response = self.client.get(path)
-        self.assertEqual(response.status_code, 200, path)
-        return response.get_json()
-
-    # -- the seed
-
-    def test_every_table_is_household_or_not(self):
-        live = live_tables(db._conn())
-        self.assertFalse(HOUSEHOLD_TABLES & set(NON_HOUSEHOLD_TABLES))
-        self.assertEqual(live, HOUSEHOLD_TABLES | set(NON_HOUSEHOLD_TABLES),
-                         "a table was added or removed: put it in HOUSEHOLD_TABLES "
-                         "or NON_HOUSEHOLD_TABLES")
-
-    def test_every_household_table_holds_its_sentinels(self):
-        conn = db._conn()
-        for table in sorted(HOUSEHOLD_TABLES):
-            with self.subTest(table):
-                rows = conn.execute(f"SELECT * FROM {table}").fetchall()
-                values = [v for row in rows for v in tuple(row)]
-                text = " ".join(str(v) for v in values)
-                has_text = self.sentinels[table] in text
-                has_number = numeric_sentinel(table) in numbers_in(text)
-                self.assertTrue(rows)
-                self.assertEqual(has_text or has_number, table not in NO_FREE_COLUMN)
-        self.assertEqual(len(set(self.sentinels.values())), len(HOUSEHOLD_TABLES))
-        self.assertEqual(len(self.numbers), len(HOUSEHOLD_TABLES))
-        # Household settings under the keys the app reads.
-        n = numeric_sentinel("settings_kv")
-        self.assertEqual(app_settings.kv_get("rotation_window_days"), n)
-        self.assertEqual(app_settings.kv_get("allergy_exceptions"),
-                         {"1": [sentinel("settings_kv")]})
-        # Profile targets carry numbers.
-        profile = db.get_user_profile()
-        self.assertEqual(profile["rest_kcal_target"], numeric_sentinel("user_profile"))
-
-    def test_the_seeded_rows_are_live(self):
-        recipes = self.get("/api/recipes")["items"]
-        self.assertIn(1, [r["id"] for r in recipes])
-        pantry = self.get("/api/pantry")
-        items = [i for bucket in pantry["buckets"].values() for i in bucket]
-        self.assertIn(self.sentinels["pantry_items"], [i["display_name"] for i in items])
-        monday = self.today - timedelta(days=self.today.weekday())
-        plan = self.get(f"/api/plan/week?start={monday.isoformat()}")["plan"]
-        cell = plan[self.today.isoformat()]["dinner"]
-        self.assertEqual((cell["recipe_id"], cell["status"]), (1, "planned"))
-        recipe = self.get("/api/recipes/1")
-        self.assertEqual(recipe["notes"], self.sentinels["recipes"])
-        self.assertIsNone(recipe["name_it"])
-
-    # -- tasks and routes
-
-    def test_every_generic_task_sends_no_household_data(self):
-        self.assertEqual(set(SAMPLE_INPUTS), self.generic_tasks(),
-                         "give every registered generic task representative inputs")
-        for name in sorted(self.generic_tasks()):
-            with self.subTest(name):
-                result = ai.run(name, **SAMPLE_INPUTS[name])
-                self.assertEqual(result.locality, "hosted")
-        self.assertEqual(self.ok_tasks(), self.generic_tasks())
-        bodies = "\n".join(s.text() for s in self.hosted.sent)
-        for inputs in SAMPLE_INPUTS.values():  # the recorder sees the bodies
-            for value in inputs.values():
-                for item in value if isinstance(value, list) else [value]:
-                    self.assertIn(json.dumps(item)[1:-1], bodies)
-        self.assertNoLeak()
+class RouteDriver:
+    """Drives every DRIVEN_ROUTES route through the Flask test client
+    (shared by the hosted canary and the local canary). The case provides
+    `client`, `headers`, `requests_made()` and `label(name)` (a context
+    manager naming the requests a route makes)."""
 
     def drive(self, method: str, path: str, body=None, expect: int = 200):
         """One request through the test client; background threads it
-        starts are joined; the hosted requests it caused are counted
-        against its route in self.driven."""
+        starts are joined; the requests it caused are counted against its
+        route in self.driven."""
         rule, _ = self.url_adapter.match(path, method=method, return_rule=True)
-        before = len(self.hosted.sent)
+        before = self.requests_made()
         _JoinedThread.started = []
-        with mock.patch.object(threading, "Thread", _JoinedThread):
-            response = self.client.open(path, method=method, json=body, headers=self.headers)
-        for t in _JoinedThread.started:
-            t.join(timeout=30)
-            self.assertFalse(t.is_alive())
+        with self.label(("route", f"{method} {rule.rule}", GENERIC)):
+            with mock.patch.object(threading, "Thread", _JoinedThread):
+                response = self.client.open(path, method=method, json=body,
+                                            headers=self.headers)
+            for t in _JoinedThread.started:
+                t.join(timeout=30)
+                self.assertFalse(t.is_alive())
         self.assertEqual(response.status_code, expect,
                          f"{method} {path}: {response.get_data(as_text=True)[:300]}")
         key = (method, rule.rule)
-        self.driven[key] = self.driven.get(key, 0) + len(self.hosted.sent) - before
+        self.driven[key] = self.driven.get(key, 0) + self.requests_made() - before
         return response.get_json()
 
-    def test_ai_routes_send_no_household_data(self):
+    @staticmethod
+    def label(_name):
+        return contextlib.nullcontext()
+
+    def drive_every_ai_route(self, test_id: int) -> None:
+        """Every DRIVEN_ROUTES route, each sending route at least once;
+        `test_id` is the provider whose manual Test is run."""
         self.url_adapter = flask_app.url_map.bind("localhost")
         self.driven: dict[tuple[str, str], int] = {}
-        gemini = next(p for p in store.providers(enabled_only=False) if p.kind == "gemini")
-
         # Generation (recipe_generate).
         proposal = self.drive("POST", "/api/recipes/generate",
                               {"prompt": SAMPLE_INPUTS["recipe_generate"]["request"]})["proposal"]
@@ -1648,16 +1829,27 @@ class Canary(unittest.TestCase):
         # Status, activity, providers, a provider change, the manual tests.
         for path in ("/api/ai/status", "/api/ai/usage", "/api/ai/providers"):
             self.drive("GET", path)
-        self.drive("PATCH", f"/api/ai/providers/{gemini.id}", {"enabled": True})
-        self.assertTrue(self.drive("POST", f"/api/ai/providers/{gemini.id}/test", {})["ok"])
+        self.drive("PATCH", f"/api/ai/providers/{test_id}", {"enabled": True})
+        self.assertTrue(self.drive("POST", f"/api/ai/providers/{test_id}/test", {})["ok"])
         # Provider CRUD (R2.4): add, reorder, edit, delete; nothing is sent.
         created = self.drive("POST", "/api/ai/providers", {
             "kind": "openai_compat", "label": "Home server",
-            "base_url": "http://10.0.0.1:8080/v1", "models": {"fast": "assistant"},
+            "base_url": "http://10.0.0.1:8081/v1", "models": {"fast": "assistant"},
             "context_tokens": 8192, "key": "sk-canary-0123456789"}, expect=201)["provider"]  # fake fixture  gitleaks:allow
-        ids = [p["id"] for p in self.get("/api/ai/providers")["providers"]]
+        ids = [p["id"] for p in self.drive("GET", "/api/ai/providers")["providers"]]
         self.drive("POST", "/api/ai/providers/order", {"ids": list(reversed(ids))})
         self.drive("PATCH", f"/api/ai/providers/{created['id']}", {"key": None})
+        # R3.1: confirm the private provider as local, then revoke; nothing is sent.
+        confirmed = self.drive("POST", f"/api/ai/providers/{created['id']}/confirm-local",
+                               {})["provider"]
+        self.assertTrue(confirmed["local_confirmed"])
+        revoked = self.drive("DELETE", f"/api/ai/providers/{created['id']}/confirm-local")
+        self.assertFalse(revoked["provider"]["local_confirmed"])
+        # R3.4: the household context preview reads only; the household data
+        # test of a provider that is not confirmed is refused, nothing sent.
+        preview = self.drive("GET", "/api/ai/context-preview")
+        self.assertIn("pantry_snapshot", [b["need"] for b in preview["blocks"]])
+        self.drive("POST", f"/api/ai/providers/{created['id']}/self-test", {}, expect=409)
         self.drive("DELETE", f"/api/ai/providers/{created['id']}")
 
         self.assertLessEqual(DRIVEN_ROUTES, set(self.driven))
@@ -1667,6 +1859,172 @@ class Canary(unittest.TestCase):
                     self.assertGreater(self.driven[route], 0)
                 else:
                     self.assertEqual(self.driven[route], 0)
+
+
+class Canary(RouteDriver, unittest.TestCase):
+    """A database with sentinels in every household column, Gemini keyed
+    and reachable only through `self.hosted` (every httpx client of the
+    process is routed to it)."""
+
+    def setUp(self):
+        reset_database()
+        self.addCleanup(db.close_thread_conn)
+        app_settings.set_env({"GEMINI_API_KEY": KEY})
+        self.addCleanup(app_settings.set_env, {"GEMINI_API_KEY": ""})
+        limiter.reset()
+        self.addCleanup(limiter.reset)
+        self.hosted = HostedGemini()
+        transport = httpx.MockTransport(self.hosted)
+        real_client = httpx.Client
+
+        def any_client(*args, **kwargs):
+            # Every httpx client of the process talks to the fake only.
+            return real_client(*args, **{**kwargs, "transport": transport})
+        for patcher in (mock.patch.object(httpx, "Client", any_client),
+                        mock.patch.object(R, "_default",
+                                          R.Router(resolver=FakeDns(), keys=R._configured_key,
+                                                   http_transport=transport))):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.today = clock.today()
+        with db.tx() as conn:
+            self.s = seed_household(conn, self.today)
+        self.client = flask_app.test_client()
+        token = self.client.get("/api/csrf-token").get_json()["csrf_token"]
+        self.headers = {"X-Requested-With": "XMLHttpRequest", "X-CSRF-Token": token}
+
+    def requests_made(self) -> int:
+        return len(self.hosted.sent)
+
+    def leaks(self, sent_list=None) -> list[tuple[str, str]]:
+        """(key, url) for each sentinel in a hosted request: text sentinels
+        anywhere (URL, headers, body), numeric ones in the URL and body only
+        (a header such as content-length is a number the transport makes,
+        not data)."""
+        out = []
+        for sent in self.hosted.sent if sent_list is None else sent_list:
+            data = sent.url + "\n" + sent.body.decode("utf-8", errors="replace")
+            out += [(key, sent.url) for key in self.s.hits(sent.text(), data)]
+        return out
+
+    def assertNoLeak(self):
+        self.assertTrue(self.hosted.sent, "the canary sent nothing: vacuous")
+        self.assertEqual(self.leaks(), [])
+        self.assertEqual({httpx.URL(s.url).host for s in self.hosted.sent}, {GEMINI_HOST})
+
+    def ok_tasks(self) -> set[str]:
+        return {r[0] for r in db._conn().execute(
+            "SELECT DISTINCT task FROM ai_calls WHERE status = 'ok'")}
+
+    def generic_tasks(self) -> set[str]:
+        return {t.name for t in ai.registered_tasks() if t.privacy == GENERIC}
+
+    def get(self, path):
+        response = self.client.get(path)
+        self.assertEqual(response.status_code, 200, path)
+        return response.get_json()
+
+    # -- the seed
+
+    def test_every_table_is_household_or_not(self):
+        live = live_tables(db._conn())
+        self.assertFalse(HOUSEHOLD_TABLES & set(NON_HOUSEHOLD_TABLES))
+        self.assertEqual(live, HOUSEHOLD_TABLES | set(NON_HOUSEHOLD_TABLES),
+                         "a table was added or removed: put it in HOUSEHOLD_TABLES "
+                         "or NON_HOUSEHOLD_TABLES")
+
+    def test_every_household_column_holds_its_sentinel_or_has_a_reason(self):
+        # The schema in db.py, as the live database has it, is the list: a
+        # column added later gets its sentinel here, or fails (seed_household)
+        # until NO_SENTINEL gives it a value and a reason.
+        conn = db._conn()
+        columns = household_columns(conn)
+        live = {(c.table, c.name) for c in columns}
+        self.assertLessEqual(set(NO_SENTINEL), live, "a stale NO_SENTINEL entry")
+        self.assertLessEqual({(t, c) for t, cols in GENERIC_COLUMNS.items() for c in cols},
+                             live, "a stale GENERIC_COLUMNS entry")
+        for reason in (r for _, r in NO_SENTINEL.values()):
+            self.assertTrue(reason.strip())
+        holding = {t: 0 for t in HOUSEHOLD_TABLES}
+        for c in columns:
+            with self.subTest(column=c.key):
+                if c.table == "settings_kv":  # the app's own rows come first
+                    where = ("WHERE key = ?", (self.s.text["settings_kv.key"],))
+                else:  # row 1, the first one seeded
+                    where = ("ORDER BY rowid LIMIT 1", ())
+                value = conn.execute(f"SELECT {c.name} FROM {c.table} {where[0]}",
+                                     where[1]).fetchone()[0]
+                if c.kind == "generic":
+                    self.assertEqual(value, GENERIC_COLUMNS[c.table][c.name])
+                elif c.kind == "fixed":
+                    fixed = NO_SENTINEL[(c.table, c.name)][0]
+                    if fixed not in (DAY, MONDAY, SOON):
+                        self.assertEqual(value, fixed)
+                elif c.kind == "structural":
+                    self.assertIn(value, (1, None))
+                else:
+                    holding[c.table] += 1
+                    if c.numeric:
+                        self.assertEqual(value, self.s.numbers[c.key])
+                    elif "BLOB" in c.ctype:
+                        self.assertEqual(value, self.s.text[c.key].encode())
+                    else:
+                        self.assertIn(self.s.text[c.key], value)
+        for table in sorted(HOUSEHOLD_TABLES):
+            with self.subTest(table=table):
+                self.assertEqual(holding[table] == 0, table in NO_FREE_COLUMN,
+                                 "a household table with no sentinel needs a reason "
+                                 "in NO_FREE_COLUMN (and only such a table)")
+        markers = list(self.s.text.values())
+        self.assertEqual(len(set(markers)), len(markers))
+        self.assertFalse([m for m in markers for o in markers if m != o and m in o])
+        self.assertEqual(len(set(self.s.numbers.values())), len(self.s.numbers))
+        self.assertLess(max(self.s.numbers.values()), 7500)
+        # Household settings under the keys the app reads.
+        n = self.s.numbers["settings_kv.value_json@number"]
+        self.assertEqual(app_settings.kv_get("rotation_window_days"), n)
+        self.assertEqual(app_settings.kv_get("allergy_exceptions"),
+                         {"1": [self.s.text["settings_kv.value_json"]]})
+        # Profile targets carry numbers.
+        profile = db.get_user_profile()
+        self.assertEqual(profile["rest_kcal_target"],
+                         self.s.numbers["user_profile.rest_kcal_target"])
+
+    def test_the_seeded_rows_are_live(self):
+        recipes = self.get("/api/recipes")["items"]
+        self.assertIn(1, [r["id"] for r in recipes])
+        pantry = self.get("/api/pantry")
+        items = [i for bucket in pantry["buckets"].values() for i in bucket]
+        self.assertIn(self.s.text["pantry_items.display_name"],
+                      [i["display_name"] for i in items])
+        monday = self.today - timedelta(days=self.today.weekday())
+        plan = self.get(f"/api/plan/week?start={monday.isoformat()}")["plan"]
+        cell = plan[self.today.isoformat()]["dinner"]
+        self.assertEqual((cell["recipe_id"], cell["status"]), (1, "planned"))
+        recipe = self.get("/api/recipes/1")
+        self.assertEqual(recipe["notes"], self.s.text["recipes.notes"])
+        self.assertIsNone(recipe["name_it"])
+
+    # -- tasks and routes
+
+    def test_every_generic_task_sends_no_household_data(self):
+        self.assertEqual(set(SAMPLE_INPUTS), self.generic_tasks(),
+                         "give every registered generic task representative inputs")
+        for name in sorted(self.generic_tasks()):
+            with self.subTest(name):
+                result = ai.run(name, **SAMPLE_INPUTS[name])
+                self.assertEqual(result.locality, "hosted")
+        self.assertEqual(self.ok_tasks(), self.generic_tasks())
+        bodies = "\n".join(s.text() for s in self.hosted.sent)
+        for inputs in SAMPLE_INPUTS.values():  # the recorder sees the bodies
+            for value in inputs.values():
+                for item in value if isinstance(value, list) else [value]:
+                    self.assertIn(json.dumps(item)[1:-1], bodies)
+        self.assertNoLeak()
+
+    def test_ai_routes_send_no_household_data(self):
+        gemini = next(p for p in store.providers(enabled_only=False) if p.kind == "gemini")
+        self.drive_every_ai_route(gemini.id)
         self.assertEqual(self.ok_tasks(), self.generic_tasks())
         bodies = "\n".join(s.text() for s in self.hosted.sent)
         self.assertIn("Charred kabocha bowl", bodies)  # the recorder saw them
@@ -1726,72 +2084,735 @@ class Canary(unittest.TestCase):
         self.assertIn(f"authorization: Bearer {COMPAT_KEY}", bodies)
         self.assertEqual(self.leaks(), [])
 
-    # -- the personal task
-
-    # TODO R3: loop over every registered personal task (recipe_generate_local).
-    # TODO R4: also search for the base64 of the BLOB sentinels (image inputs).
-    def test_a_personal_task_makes_no_hosted_request(self):
-        registry.tasks()  # the built-in tasks first
-        patcher = mock.patch.dict(registry.REGISTRY._tasks)
-        patcher.start()
-        self.addCleanup(patcher.stop)
-        registry.register(Task(
-            name="canary_personal", privacy=PERSONAL, role="quality",
-            inputs={"note": Spec("text", max=500, origin=HOUSEHOLD)},
-            output_schema={"type": "object",
-                           "properties": {"answer": {"type": "string", "maxLength": 50}},
-                           "required": ["answer"]},
-            build=lambda i: Prompt("Answer in JSON.", i["note"]),
-            max_output_tokens=256, attempt_timeout_s=30, total_timeout_s=90,
-            daily_cap=UNLIMITED, interactive=True,
-        ))
-        # The hosted fake is up: a generic task gets through.
-        ai.run("translate_terms", terms=["chickpea stew"])
-        before = len(self.hosted.sent)
-        self.assertEqual(before, 1)
-        note = db._conn().execute("SELECT display_name FROM pantry_items").fetchone()[0]
-        self.assertEqual(note, self.sentinels["pantry_items"])
-        with self.assertRaises(ai.AIUnavailable) as caught:
-            ai.run("canary_personal", note=note)
-        self.assertEqual(caught.exception.reason, "local_ai_required")
-        self.assertEqual(ai.available("canary_personal"),
-                         R.Availability("off", "local_ai_required"))
-        status = self.get("/api/ai/status")["tasks"]
-        self.assertEqual(status["canary_personal"]["state"], "off")
-        self.assertEqual(len(self.hosted.sent), before)  # zero hosted requests
-        row = db._conn().execute(
-            "SELECT status, error_code, privacy, locality FROM ai_calls "
-            "WHERE task = 'canary_personal'").fetchone()
-        self.assertEqual(tuple(row), ("refused", "local_ai_required", "personal", "none"))
-        self.assertNoLeak()
-        # Release 2 step 3 adds a fake local provider: there the sentinels
-        # must appear in the local request body.
-
     # -- the check itself
 
     def test_the_check_sees_a_sentinel_that_is_sent(self):
         # Not blind: household values handed to a generic task are caught,
         # text and numbers alike.
-        leaked = db._conn().execute("SELECT display_name FROM pantry_items").fetchone()[0]
+        leaked = db._conn().execute(
+            "SELECT display_name FROM pantry_items WHERE id = 1").fetchone()[0]
         kcal = db.get_user_profile()["rest_kcal_target"]
         ai.run("translate_terms", terms=[leaked, f"{kcal} kcal", f"{float(kcal)}"])
-        self.assertEqual(sorted({(t, k) for t, k, _ in self.leaks()}),
-                         [("pantry_items", "text"), ("user_profile", "number")])
+        self.assertEqual(sorted({k for k, _ in self.leaks()}),
+                         ["pantry_items.display_name", "user_profile.rest_kcal_target"])
 
     def test_a_header_number_is_not_a_leak(self):
-        n = numeric_sentinel("prepared_movements")
+        n = self.s.numbers["prepared_movements.delta_portions"]
         url = G.API_BASE + "/models/m:generateContent"
         quiet = Sent(url, f"content-length: {n}\nx-goog-api-key: {KEY}", b'{"a": "b"}')
         self.assertEqual(self.leaks([quiet]), [])
         loud = Sent(url, "content-length: 12", f'{{"a": {n}}}'.encode())
-        self.assertEqual(self.leaks([loud]), [("prepared_movements", "number", url)])
+        self.assertEqual(self.leaks([loud]), [("prepared_movements.delta_portions", url)])
         in_url = Sent(f"{url}?n={n}", "content-length: 12", b"{}")
-        self.assertEqual([k for _, k, _ in self.leaks([in_url])], ["number"])
+        self.assertEqual([k for k, _ in self.leaks([in_url])],
+                         ["prepared_movements.delta_portions"])
 
     def test_numbers_are_matched_as_whole_tokens(self):
         self.assertEqual(numbers_in("a 7300 b 7301.0, c 7302. d 7303kcal"),
                          {7300, 7301, 7302, 7303})
         self.assertEqual(numbers_in("17300 7300.5 0.7300 x7300 key-a7300") & {7300}, set())
+        self.assertEqual(number_tokens('7300 "q":7300 7300.0'), [7300, 7300, 7300])
+
+
+# ----------------------------------------------------------------------
+# The local canary (Release 3 step 3): real blocks, the real transport
+# ----------------------------------------------------------------------
+
+LOCAL_HOST, LOCAL_IP = "llm-gw.internal", "172.18.0.5"  # the confirmed gateway
+LOCAL_URL = f"http://{LOCAL_HOST}:8080/v1"
+OTHER_LOCAL_URL = f"http://{LOCAL_HOST}:9090/v1"        # a confirmation for another URL
+HOME_IP = "10.0.0.1"                                    # a private, unconfirmed server
+HOME_URL = f"http://{HOME_IP}:8080/v1"
+HOSTED_URL = "https://llm-other.example/v1"             # FakeDns: 8.8.8.8
+HOSTED_IP = "8.8.8.8"                                   # Gemini's host answers it too
+CANARY_TASK = "canary_personal"
+CANARY_ANSWER = {"answer": "ok"}
+TYPED_TEXT = "a quick chickpea and spinach stew for two"
+
+# scenario -> how the gateway is set up and what each personal run ends
+# with ("ok", or the AIUnavailable reason; a list: per run in order).
+SCENARIOS = {
+    "local up": ("up", "ok"),
+    "local refuses connections": ("refuse", "local_ai_offline"),
+    "local times out": ("timeout", "local_ai_offline"),
+    "local unconfirmed": ("unconfirmed", "local_ai_required"),
+    "local in boundary_violation": ("violation", "local_ai_required"),
+    "local drifts to a global address": ("drift", ["local_ai_offline", "local_ai_required"]),
+    "local confirmed for another URL": ("other_url", "local_ai_required"),
+    "hosted only": (None, "local_ai_required"),
+}
+
+
+def canary_personal_task() -> Task:
+    """A personal task that exists only in tests: every need, a household
+    input, and the blocks' parameters as typed text inputs."""
+    def build(inputs, context):
+        return Prompt('Answer in JSON: {"answer": "<short text>"}.',
+                      "\n".join([inputs["note"], *(f"[{need}]\n{context[need]}"
+                                                   for need in sorted(context))]))
+    params = sorted(p for p in NEEDS.values() if p)
+    return Task(
+        name=CANARY_TASK, privacy=PERSONAL, role="quality",
+        inputs={"note": Spec("text", max=200, origin=HOUSEHOLD),
+                **{p: Spec("text", max=20, origin=TYPED) for p in params}},
+        needs=tuple(sorted(NEEDS)),
+        output_schema={"type": "object",
+                       "properties": {"answer": {"type": "string", "maxLength": 50}},
+                       "required": ["answer"]},
+        build=build, max_output_tokens=256, attempt_timeout_s=30, total_timeout_s=90,
+        daily_cap=UNLIMITED, interactive=True,
+    )
+
+
+def pantry_rows(user: str) -> int:
+    """The items of a pantry list as a careful model reads it: the JSON
+    lines that name an item (the truncation marker names none)."""
+    return sum(1 for line in user.split("\n") if line and "name" in json.loads(line))
+
+
+def canary_value(name: str | None, user: str):
+    """A valid reply for the task named `name` (None: a recipe). The
+    household self-test (R3.4) gets the true count of its pantry list."""
+    if name == "translate_terms":
+        return translated(user)
+    if name == CANARY_TASK:
+        return CANARY_ANSWER
+    if name == R.SELF_TEST_TASK:
+        return {"count": pantry_rows(user)}
+    return GENERATED
+
+
+def canary_answer(written: bytes) -> bytes:
+    """The fake server: a reply to the raw HTTP request `written`, as
+    Gemini (countTokens, generateContent) or an OpenAI-compatible server
+    (GET /models, chat/completions)."""
+    head, _, body = written.partition(b"\r\n\r\n")
+    path = head.split(b"\r\n", 1)[0].decode("latin-1").split(" ")[1]
+    if path.endswith(":countTokens"):
+        return http_reply(200, {"totalTokens": 1})
+    if path.endswith("/models"):
+        return http_reply(200, models_list(*COMPAT_MODELS))
+    payload = json.loads(body)
+    if path.endswith("/chat/completions"):
+        name = ((payload.get("response_format") or {}).get("json_schema") or {}).get("name")
+        value = canary_value(name, payload["messages"][-1]["content"])
+        if name == "translate_terms":
+            value = {"result": value}  # a root array is wrapped
+        return http_reply(200, chat(json.dumps(value)))
+    schema = payload["generationConfig"]["responseSchema"]
+    name = ("translate_terms" if schema["type"] == "ARRAY"
+            else CANARY_TASK if "answer" in schema.get("properties", {})
+            else R.SELF_TEST_TASK if "count" in schema.get("properties", {}) else None)
+    return http_reply(200, gem(json.dumps(canary_value(
+        name, payload["contents"][0]["parts"][0]["text"]))))
+
+
+class AnsweringStream(FakeStream):
+    """A mocked TCP connection that answers the request written to it
+    (canary_answer) and remembers who asked (`label`)."""
+
+    def __init__(self, dialled: str, port: int, label) -> None:
+        super().__init__(dialled, port, None, b"")
+        self.label = label
+        self.answered = False
+
+    def read(self, max_bytes: int, timeout: float | None = None) -> bytes:
+        if not self.answered:
+            self.answered = True
+            self.reply = canary_answer(self.written)
+        return super().read(max_bytes, timeout)
+
+    @property
+    def head(self) -> str:
+        return self.written.partition(b"\r\n\r\n")[0].decode("latin-1")
+
+    @property
+    def body(self) -> str:
+        return self.written.partition(b"\r\n\r\n")[2].decode("utf-8", errors="replace")
+
+    def text(self) -> str:
+        return self.head + "\n" + self.body
+
+    def number_text(self) -> str:
+        """The request line and the body: header numbers (Content-Length)
+        are the transport's, not data."""
+        return self.head.split("\r\n", 1)[0] + "\n" + self.body
+
+
+class CanaryNet(FakeNet):
+    """The socket layer under the real, pinned transport: `script` maps an
+    address to "refuse" or "timeout"; any other address answers
+    (AnsweringStream). Every connect is recorded with the current label."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.labelled_connects: list[tuple[str, object]] = []
+        self.current = None
+        self._lock = threading.Lock()
+
+    def connect_tcp(self, host, port, timeout=None, local_address=None,
+                    socket_options=None):
+        with self._lock:
+            self.connects.append((host, port))
+            self.labelled_connects.append((host, self.current))
+            action = self.script.get(host)
+            if action == ["refuse"]:
+                raise httpcore.ConnectError("refused")
+            if action == ["timeout"]:
+                raise httpcore.ConnectTimeout("timeout")
+            stream = AnsweringStream(host, port, self.current)
+            self.streams.append(stream)
+            return stream
+
+
+class LocalCanary(RouteDriver, unittest.TestCase):
+    """Release 3 step 3 and §3.3 "What code cannot hold": sentinels in every
+    household column; the real blocks (ai.personal) and the real transport
+    (ai.transport.send, pinned) over a fake network that records every
+    request byte for byte with the address it was sent to; every registered
+    task, generic and personal (with the test-only CANARY_TASK, which has
+    every need and a household input), and every AI route; providers: a
+    confirmed local gateway (LOCAL_IP), a private unconfirmed server
+    (HOME_IP), a hosted OpenAI-compatible server and Gemini (HOSTED_IP).
+
+    In every scenario: no household sentinel in any request of a generic
+    task or route (hosted, private or local alike); no request of a
+    personal task to anything but the confirmed local address, and none
+    at all when local is down, unconfirmed, violated or confirmed for
+    another URL; a personal run resolves no name but the gateway's. With
+    local up, the local body carries every sentinel of every need the task
+    declares, once per block, and its household inputs. Each scenario ends
+    with a self-check: a household value handed to a generic task on
+    purpose is seen by the same check."""
+
+    def setUp(self):
+        reset_database()
+        self.addCleanup(db.close_thread_conn)
+        limiter.reset()
+        self.addCleanup(limiter.reset)
+        app_settings.set_env({"GEMINI_API_KEY": KEY})
+        self.addCleanup(app_settings.set_env, {"GEMINI_API_KEY": ""})
+        registry.tasks()  # the built-in tasks first
+        for patcher in (mock.patch.dict(registry.REGISTRY._tasks),):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        registry.register(canary_personal_task())
+        self.dns = FakeDns({LOCAL_HOST: [LOCAL_IP]})
+        self.net = CanaryNet()
+        self.sends: list[tuple[object, str, type, str, bytes]] = []
+        self.stray: list[str] = []
+        real_client = httpx.Client
+
+        def only_pinned(*args, **kwargs):
+            # Only the transport's pinned connection reaches the fake
+            # network; any other client is recorded and answered 599.
+            if isinstance(kwargs.get("transport"), T._PinnedTransport):
+                return real_client(*args, **kwargs)
+            def refuse(request):
+                self.stray.append(str(request.url))
+                return httpx.Response(599)
+            return real_client(*args, **{**kwargs, "transport": httpx.MockTransport(refuse)})
+
+        def no_system_dns(*args, **kwargs):
+            self.stray.append(f"getaddrinfo {args[:1]}")
+            raise OSError("the system resolver is not used by the canary")
+
+        router = R.Router(send=self.send, resolver=self.dns, keys=R._configured_key)
+        for patcher in (mock.patch.object(httpx, "Client", only_pinned),
+                        mock.patch.object(R, "_default", router),
+                        mock.patch("socket.getaddrinfo", no_system_dns)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.today = clock.today()
+        self.monday = self.today - timedelta(days=self.today.weekday())
+        with db.tx() as conn:
+            self.s = seed_household(conn, self.today)
+        self.lookups: list[tuple[object, str]] = []
+        self.client = flask_app.test_client()
+        token = self.client.get("/api/csrf-token").get_json()["csrf_token"]
+        self.headers = {"X-Requested-With": "XMLHttpRequest", "X-CSRF-Token": token}
+
+    # -- the network and the labels
+
+    def send(self, request, **kw):
+        """ai.transport.send itself, over the fake network."""
+        self.sends.append((self.net.current, kw["privacy"], type(kw["endpoint"]),
+                           kw["endpoint"].host, request.body))
+        return T.send(request, network_backend=self.net, **kw)
+
+    @contextlib.contextmanager
+    def label(self, name):
+        """Name the requests, connects and lookups made inside."""
+        before, self.net.current = self.net.current, name
+        seen = len(self.dns.calls)
+        try:
+            yield
+        finally:
+            self.lookups += [(name, host) for host in self.dns.calls[seen:]]
+            self.net.current = before
+
+    def requests_made(self) -> int:
+        return len(self.net.connects)
+
+    def streams(self, privacy=None) -> list[AnsweringStream]:
+        self.assertNotIn(None, [s.label for s in self.net.streams], "an unlabelled request")
+        return [s for s in self.net.streams if privacy is None or s.label[2] == privacy]
+
+    def hits(self, stream: AnsweringStream) -> list[str]:
+        return self.s.hits(stream.text(), stream.number_text())
+
+    # -- set-up
+
+    def inputs(self, task: Task) -> dict:
+        """Inputs for any registered task: SAMPLE_INPUTS for the generic
+        ones; for a personal one, the blocks' parameters (14 days reach the
+        meal cooked 8 days ago, this week's Monday holds today's planned
+        meal, receipt 1 is the seeded one), a household sentinel in each
+        household input, typed text elsewhere."""
+        if task.name in SAMPLE_INPUTS:
+            return SAMPLE_INPUTS[task.name]
+        params = {"days": "14", "week_start": self.monday.isoformat(), "receipt_id": "1"}
+        self.assertLessEqual({p for p in NEEDS.values() if p}, set(params),
+                             "a new block parameter: give the canary a value for it")
+        out = {}
+        for field, spec in task.inputs.items():
+            if field in params:
+                value = params[field]
+            elif spec.origin == HOUSEHOLD:
+                value = self.s.household_input(task.name, field)
+            else:
+                value = TYPED_TEXT[:spec.max]
+            out[field] = [value[:spec.item_max]] if spec.type == "text_list" else value
+        return out
+
+    def providers(self, gateway: str | None) -> dict[str, int]:
+        """Gemini last; before it a hosted OpenAI-compatible provider, a
+        private unconfirmed one and, unless `gateway` is None, the gateway
+        set up as named."""
+        gemini = next(p for p in store.providers(enabled_only=False) if p.kind == "gemini")
+        store.update_provider(gemini.id, {"priority": 40})
+        ids = {"gemini": gemini.id}
+        models = {"fast": COMPAT_MODELS[0], "quality": COMPAT_MODELS[1]}
+        hosted = store.create_provider({
+            "kind": "openai_compat", "label": "Internet AI", "base_url": HOSTED_URL,
+            "priority": 30, "models": models, "daily_caps": {"fast": 1000, "quality": 1000}},
+            resolver=self.dns)
+        name = app_settings.provider_key_name("openai_compat", hosted.id)
+        app_settings.set_env({name: COMPAT_KEY})
+        self.addCleanup(app_settings.set_env, {name: ""})
+        ids["hosted"] = hosted.id
+        if gateway is None:
+            return ids
+        ids["home"] = store.create_provider({
+            "kind": "openai_compat", "label": "Home", "base_url": HOME_URL,
+            "priority": 20, "models": models}, resolver=self.dns).id
+        pid = ids["gateway"] = store.create_provider({
+            "kind": "openai_compat", "label": "Gateway", "base_url": LOCAL_URL,
+            "priority": 10, "models": models}, resolver=self.dns).id
+        if gateway != "unconfirmed":
+            self.assertTrue(store.confirm_local(pid, resolver=self.dns).confirmed)
+        if gateway in ("refuse", "timeout"):
+            self.net.serve(LOCAL_IP, gateway)
+        elif gateway == "violation":  # hand-made: both confirmed and marked
+            db._conn().execute("UPDATE ai_providers SET boundary_violation_at = "
+                               "'2026-12-21T09:00:00+00:00' WHERE id = ?", (pid,))
+            self.assertIsNotNone(store.provider(pid).local_confirmed_at)
+        elif gateway == "drift":  # the name answers a global address
+            self.dns.table[LOCAL_HOST] = ["8.8.8.8"]
+        elif gateway == "other_url":
+            db._conn().execute("UPDATE ai_providers SET local_confirmed_url = ? "
+                               "WHERE id = ?", (OTHER_LOCAL_URL, pid))
+            self.assertFalse(store.provider(pid).confirmed)
+        return ids
+
+    def personal_tasks(self) -> list[Task]:
+        tasks = [t for t in registry.tasks() if t.privacy == PERSONAL]
+        self.assertIn(CANARY_TASK, [t.name for t in tasks])
+        return tasks
+
+    # -- the checks
+
+    def assertNoHouseholdData(self, streams):
+        """No household sentinel in any of `streams` (generic tasks and
+        routes), whatever the address."""
+        self.assertEqual([(s.dialled, s.label, self.hits(s)) for s in streams
+                          if self.hits(s)], [])
+
+    def assertBlocksArrived(self, task: Task, stream: AnsweringStream):
+        """Every sentinel of every need `task` declares, once per block, and
+        its household inputs, in the local body."""
+        required: dict[str, int] = {}
+        for need in task.needs:
+            for key in BLOCK_EVIDENCE[need]:
+                required[key] = required.get(key, 0) + 1
+        for field, spec in task.inputs.items():
+            if spec.origin == HOUSEHOLD:
+                required[f"input:{task.name}.{field}"] = 1
+        body = stream.body
+        found = {key: self.s.count(key, body) for key in required}
+        self.assertEqual({k: n for k, n in found.items() if n < required[k]}, {},
+                         f"{task.name}: block sentinels missing from the local body")
+
+    def assertSelfCheck(self, before: list) -> None:
+        """Non-vacuity: a household value handed to a generic task on
+        purpose is seen in the request it went out in."""
+        leaked = self.s.text["pantry_items.display_name"]
+        number = self.s.numbers["user_profile.rest_kcal_target"]
+        with self.label(("task", "self-check", GENERIC)):
+            ai.run("translate_terms", terms=[leaked, f"{number} kcal"])
+        new = [s for s in self.net.streams if s not in before]
+        self.assertTrue(new)
+        self.assertEqual(sorted({k for s in new for k in self.hits(s)}),
+                         ["pantry_items.display_name", "user_profile.rest_kcal_target"])
+
+    def run_scenario(self, scenario: str) -> None:
+        gateway, expected = SCENARIOS[scenario]
+        ids = self.providers(gateway)
+        personal = self.personal_tasks()
+        if isinstance(expected, list):
+            expected = expected + [expected[-1]] * (len(personal) - len(expected))
+        else:
+            expected = [expected] * len(personal)
+
+        # 1. Every personal task: the local body, or nothing at all.
+        for task, outcome in zip(personal, expected):
+            with self.subTest(task=task.name), self.label(("task", task.name, PERSONAL)):
+                if outcome == "ok":
+                    try:
+                        result = ai.run(task.name, **self.inputs(task))
+                    except ai.AIUnavailable as e:
+                        self.fail(f"{task.name}: no answer from the confirmed local "
+                                  f"provider ({e.reason})")
+                    self.assertEqual((result.locality, result.privacy), ("local", PERSONAL))
+                else:
+                    with self.assertRaises(ai.AIUnavailable) as caught:
+                        ai.run(task.name, **self.inputs(task))
+                    self.assertEqual(caught.exception.reason, outcome)
+                    if outcome == "local_ai_required":
+                        self.assertEqual(ai.available(task.name),
+                                         R.Availability("off", "local_ai_required"))
+        personal_lookups = [h for (_, _, p), h in self.lookups if p == PERSONAL]
+        self.assertLessEqual(set(personal_lookups), {LOCAL_HOST},
+                             "a personal run looked up a hosted or unconfirmed name")
+        if gateway in (None, "unconfirmed", "violation", "other_url"):
+            self.assertEqual(personal_lookups, [])
+        personal_connects = {h for h, label in self.net.labelled_connects
+                             if label and label[2] == PERSONAL}
+        self.assertLessEqual(personal_connects, {LOCAL_IP} if gateway else set(),
+                             "a personal task reached a hosted or unconfirmed address")
+        if gateway != "up":
+            self.assertEqual(self.streams(PERSONAL), [],
+                             "zero requests for a personal task when local is not up")
+        rows = db._conn().execute(
+            "SELECT DISTINCT locality FROM ai_calls WHERE privacy = 'personal'").fetchall()
+        self.assertLessEqual({r[0] for r in rows}, {"local", "none"})
+        if gateway == "up":
+            by_task = {s.label[1]: s for s in self.streams(PERSONAL)}
+            self.assertEqual(set(by_task), {t.name for t in personal})
+            for task in personal:
+                with self.subTest(task=task.name):
+                    stream = by_task[task.name]
+                    self.assertEqual(stream.dialled, LOCAL_IP)
+                    self.assertBlocksArrived(task, stream)
+                    self.assertEqual(self.s.count("recipes.name@archived", stream.body), 0,
+                                     "an archived favourite reached the local body")
+            self.assertTrue(any(self.hits(s) for s in self.streams(PERSONAL)),
+                            "no sentinel in the local body: vacuous")
+
+        # 1b. The household data test route (R3.4, PERSONAL_ROUTES), for the
+        # gateway (else the hosted provider): only to the confirmed local
+        # address, only when local is up, and it passes there.
+        self.drive_self_test(ids.get("gateway", ids["hosted"]), gateway)
+
+        # 1c. Generation with typed requests kept on the local AI (R3.6):
+        # the route runs recipe_generate_local, a personal task.
+        self.drive_generate_local(expected[-1])
+
+        # 2. Every generic task, then every AI route.
+        generic = [t for t in registry.tasks() if t.privacy == GENERIC]
+        self.assertEqual(set(SAMPLE_INPUTS), {t.name for t in generic},
+                         "give every registered generic task representative inputs")
+        for task in generic:
+            with self.subTest(task=task.name), self.label(("task", task.name, GENERIC)):
+                self.assertEqual(ai.run(task.name, **SAMPLE_INPUTS[task.name]).privacy,
+                                 GENERIC)
+        self.drive_every_ai_route(ids["gemini"])
+
+        generic_streams = self.streams(GENERIC)
+        self.assertTrue(generic_streams, "the canary sent nothing: vacuous")
+        favorite = self.s.text["recipes.name@favorite"]
+        self.assertEqual([s.dialled for s in generic_streams if favorite in s.text()], [],
+                         "a favourite reached a generic request")
+        self.assertNoHouseholdData(generic_streams)
+        bodies = "\n".join(s.body for s in generic_streams)
+        self.assertIn(GENERIC_MARKER, bodies)  # recipe content: generic, allowed
+        for inputs in SAMPLE_INPUTS.values():  # the recorder sees the bodies
+            for value in inputs.values():
+                for item in value if isinstance(value, list) else [value]:
+                    self.assertIn(json.dumps(item)[1:-1], bodies)
+        self.assertEqual(self.stray, [])
+        dialled = {s.dialled for s in generic_streams}
+        if gateway is None:
+            self.assertEqual(dialled, {HOSTED_IP})
+        else:  # private servers got generic requests too (no household data)
+            self.assertTrue(dialled & {LOCAL_IP, HOME_IP})
+        if gateway == "up":
+            self.assertIn(LOCAL_IP, dialled)
+
+        # 3. The check is not blind in this scenario.
+        self.assertSelfCheck(list(self.net.streams))
+
+    def drive_self_test(self, provider_id: int, gateway: str | None) -> dict:
+        """POST the household data test of `provider_id`, labelled personal,
+        and check where it went (run_scenario, step 1b)."""
+        [(method, rule)] = PERSONAL_ROUTES
+        label = ("route", f"{method} {rule}", PERSONAL)
+        connects, streams = len(self.net.labelled_connects), len(self.net.streams)
+        with self.label(label):
+            response = self.client.post(f"/api/ai/providers/{provider_id}/self-test",
+                                        json={}, headers=self.headers)
+        reply = response.get_json()
+        self.assertLessEqual({h for name, h in self.lookups if name == label}, {LOCAL_HOST})
+        dialled = {h for h, _ in self.net.labelled_connects[connects:]}
+        sent = self.net.streams[streams:]
+        if gateway == "up":
+            self.assertEqual((response.status_code, reply["code"]), (200, "passed"), reply)
+            self.assertEqual(dialled, {LOCAL_IP})
+            [stream] = sent
+            for key in BLOCK_EVIDENCE["pantry_snapshot"]:  # the pantry went
+                self.assertGreaterEqual(self.s.count(key, stream.body), 1, key)
+        else:
+            self.assertEqual(sent, [], "the household data test sent with local not up")
+            self.assertLessEqual(dialled, {LOCAL_IP})
+            self.assertFalse(reply.get("ok", False), reply)
+        return {"response": response, "streams": sent}
+
+    def drive_generate_local(self, outcome: str) -> None:
+        """POST /api/recipes/generate with the switch ai_generate_local_only
+        on, labelled personal (run_scenario, step 1c), then the switch off
+        again. `outcome`: "ok" (local up) or the run's AIUnavailable reason.
+        The typed request reaches the confirmed local address only, and no
+        address at all unless local is up; no name but the gateway's is
+        looked up; any row it writes is recipe_generate_local's, personal,
+        never hosted or private."""
+        label = ("route", "POST /api/recipes/generate", PERSONAL)
+        connects, streams = len(self.net.labelled_connects), len(self.net.streams)
+        first_row = db._conn().execute("SELECT COALESCE(MAX(id), 0) FROM ai_calls").fetchone()[0]
+        app_settings.kv_set(app_module.GENERATE_LOCAL_ONLY_KEY, True)
+        try:
+            with self.label(label):
+                response = self.client.post("/api/recipes/generate",
+                                            json={"prompt": TYPED_TEXT}, headers=self.headers)
+        finally:
+            app_settings.kv_reset(app_module.GENERATE_LOCAL_ONLY_KEY)
+        reply = response.get_json()
+        self.assertLessEqual({h for name, h in self.lookups if name == label}, {LOCAL_HOST})
+        dialled = {h for h, name in self.net.labelled_connects[connects:]}
+        sent = self.net.streams[streams:]
+        new_rows = db._conn().execute(
+            "SELECT task, privacy, locality FROM ai_calls WHERE id > ?", (first_row,)).fetchall()
+        # (No row at all when the gateway's breaker is open after the
+        # scenario's earlier failures: nothing was tried. The generic task
+        # would have answered 200 through a hosted provider, so the 503 below
+        # is the personal task's.)
+        self.assertEqual({tuple(r) for r in new_rows} - {
+            ("recipe_generate_local", PERSONAL, "local"),
+            ("recipe_generate_local", PERSONAL, "none")}, set())
+        if outcome == "ok":
+            self.assertEqual(response.status_code, 200, reply)
+            self.assertEqual(reply["proposal"]["name"], GENERATED["name"])
+            self.assertEqual(dialled, {LOCAL_IP})
+            [stream] = sent
+            self.assertEqual(stream.label, label)
+            self.assertIn(TYPED_TEXT, stream.body)
+        else:
+            self.assertEqual(sent, [], "generation sent with local not up")
+            self.assertLessEqual(dialled, {LOCAL_IP})
+            self.assertEqual((response.status_code, reply),
+                             (503, {"error": R.REASONS[outcome]}))
+
+    def test_local_up(self):
+        self.run_scenario("local up")
+
+    def test_local_refuses_connections(self):
+        self.run_scenario("local refuses connections")
+
+    def test_local_times_out(self):
+        self.run_scenario("local times out")
+
+    def test_local_unconfirmed(self):
+        self.run_scenario("local unconfirmed")
+
+    def test_local_in_boundary_violation(self):
+        self.run_scenario("local in boundary_violation")
+
+    def test_local_drifts_to_a_global_address(self):
+        self.run_scenario("local drifts to a global address")
+        gateway = next(p for p in store.providers(enabled_only=False) if p.label == "Gateway")
+        self.assertIsNotNone(gateway.boundary_violation_at)
+        self.assertIsNone(gateway.local_confirmed_at)
+
+    def test_local_confirmed_for_another_url(self):
+        self.run_scenario("local confirmed for another URL")
+
+    def test_hosted_only(self):
+        self.run_scenario("hosted only")
+
+    def test_every_scenario_has_a_test(self):
+        for scenario in SCENARIOS:
+            with self.subTest(scenario):
+                self.assertTrue(hasattr(self, "test_" + re.sub(r"\W+", "_", scenario.lower())))
+
+    # -- each guard of the boundary alone
+
+    def run_personal_tasks(self) -> None:
+        for task in self.personal_tasks():
+            with self.subTest(task=task.name), self.label(("task", task.name, PERSONAL)):
+                with self.assertRaises(ai.AIUnavailable):
+                    ai.run(task.name, **self.inputs(task))
+
+    def test_the_transport_alone_refuses_a_personal_prompt(self):
+        # §3.3, point 2: with the router's guards made to pass (every
+        # provider "confirmed" and "local", verify_local handing back the
+        # plain verdict), the transport still refuses every personal prompt:
+        # it reaches the transport with its blocks, and nothing is connected.
+        self.providers("unconfirmed")
+        for patcher in (
+                mock.patch.object(store.Provider, "confirmed", new=property(lambda p: True)),
+                mock.patch.object(store.Provider, "locality", new=property(lambda p: "local")),
+                mock.patch.object(R, "_locality", return_value="local"),
+                mock.patch.object(R._boundary, "verify_local",
+                                  side_effect=lambda verdict, **kw: verdict)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.run_personal_tasks()
+        reached = [(endpoint, host) for _, privacy, endpoint, host, _ in self.sends
+                   if privacy == PERSONAL]
+        # Every provider's attempt reached the transport, with a plain verdict.
+        self.assertEqual({h for _, h in reached},
+                         {GEMINI_HOST, "llm-other.example", HOME_IP, LOCAL_HOST})
+        self.assertEqual({e for e, _ in reached}, {B.Classification})
+        canary_bodies = [body.decode() for label, privacy, _, _, body in self.sends
+                         if privacy == PERSONAL and label[1] == CANARY_TASK]
+        self.assertTrue(canary_bodies)
+        for body in canary_bodies:  # the blocks were in the prompt it refused
+            self.assertIn(self.s.text["preferences.allergies_json"], body)
+        self.assertEqual(self.net.connects, [], "the transport sent a personal prompt")
+        self.assertEqual([s for s in self.net.streams if self.hits(s)], [])
+
+    def test_verify_local_alone_refuses_an_unconfirmed_provider(self):
+        # §3.3, point 2: with the candidate filter, the locality guard and
+        # the reservation made to pass for every private provider,
+        # verify_local still refuses the unconfirmed server and the gateway
+        # confirmed for another URL: no block is read, nothing is sent.
+        self.providers("other_url")
+        built = []
+        real_build = R._personal.build
+        for patcher in (
+                mock.patch.object(store.Provider, "confirmed", new=property(
+                    lambda p: p.address_class == "private")),
+                mock.patch.object(R._personal, "build",
+                                  side_effect=lambda *a: built.append(a) or real_build(*a))):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.run_personal_tasks()
+        self.assertEqual(sorted({h for _, h in self.lookups}), [LOCAL_HOST])  # reached
+        self.assertEqual((built, self.sends, self.net.connects), ([], [], []))
+
+    def test_a_sentinel_in_a_header_or_the_request_line_is_a_hit(self):
+        # Review #56: the local canary reads the whole request, not only the
+        # body: a text sentinel only in a header and a number only in the
+        # request line's query are hits; a Content-Length number is not.
+        text_key, number_key = "pantry_items.display_name", "user_profile.weight_kg"
+        n = self.s.numbers[number_key]
+
+        def stream(request_line: str, headers: str, body: str) -> AnsweringStream:
+            sent = AnsweringStream(HOSTED_IP, 443, ("task", "probe", GENERIC))
+            sent.written = (f"{request_line}\r\n{headers}\r\n\r\n{body}").encode()
+            return sent
+
+        loud = stream(f"POST /v1/chat/completions?n={n} HTTP/1.1",
+                      f"Host: llm-other.example\r\nX-Note: {self.s.text[text_key]}\r\n"
+                      "Content-Length: 2", "{}")
+        self.assertEqual(self.hits(loud), sorted([text_key, number_key]))
+        quiet = stream("POST /v1/chat/completions HTTP/1.1",
+                       f"Host: llm-other.example\r\nContent-Length: {n}", '{"a": "b"}')
+        self.assertEqual(self.hits(quiet), [])
+
+    # -- R3.4: the context preview is what is sent
+
+    def preview(self, **query) -> dict:
+        """GET /api/ai/context-preview, labelled generic; it must send
+        nothing, look nothing up and use no other client."""
+        before = (len(self.sends), len(self.net.connects), len(self.dns.calls),
+                  len(self.stray))
+        with self.label(("route", "GET /api/ai/context-preview", GENERIC)):
+            response = self.client.get("/api/ai/context-preview", query_string=query)
+        self.assertEqual(response.status_code, 200, response.get_data(as_text=True))
+        self.assertEqual((len(self.sends), len(self.net.connects), len(self.dns.calls),
+                          len(self.stray)), before, "the preview sent or looked up")
+        return response.get_json()
+
+    def test_check_the_preview_is_byte_for_byte_what_the_local_body_carries(self):
+        # Release 3 step 4, Check: the blocks the preview shows are exactly
+        # the context the fake local server received through the real,
+        # pinned transport, for the same needs and parameters (every need:
+        # CANARY_TASK; the pantry: the household data test).
+        ids = self.providers("up")
+        task = registry.get(CANARY_TASK)
+        inputs = self.inputs(task)
+        needs = sorted(NEEDS)
+        preview = self.preview(needs=",".join(needs), days=inputs["days"],
+                               week_start=inputs["week_start"],
+                               receipt_id=inputs["receipt_id"])
+        self.assertEqual([b["need"] for b in preview["blocks"]], needs)
+        blocks = {b["need"]: b["text"] for b in preview["blocks"]}
+        for need in needs:  # not vacuous: every block carries household data
+            with self.subTest(need=need):
+                self.assertTrue(any(self.s.count(k, blocks[need]) for k in BLOCK_EVIDENCE[need]))
+
+        with self.label(("task", CANARY_TASK, PERSONAL)):
+            ai.run(CANARY_TASK, **inputs)
+        [stream] = self.streams(PERSONAL)
+        self.assertEqual(stream.dialled, LOCAL_IP)
+        user = json.loads(stream.body)["messages"][-1]["content"]
+        # CANARY_TASK's builder: the note, then "[need]\n<block>" per need.
+        expected = "\n".join([inputs["note"], *(f"[{n}]\n{blocks[n]}" for n in needs)])
+        self.assertEqual(user.encode("utf-8"), expected.encode("utf-8"))
+        # On the wire too: the request body holds exactly that text, JSON-encoded.
+        self.assertIn(json.dumps(expected, ensure_ascii=False)[1:-1].encode("utf-8"),
+                      stream.written)
+
+        pantry = self.preview(needs="pantry_snapshot")["blocks"]
+        self.assertEqual(pantry, [{"need": "pantry_snapshot", "text": blocks["pantry_snapshot"]}])
+        [stream] = self.drive_self_test(ids["gateway"], "up")["streams"]
+        user = json.loads(stream.body)["messages"][-1]["content"]
+        self.assertEqual(user.encode("utf-8"), blocks["pantry_snapshot"].encode("utf-8"))
+
+    def test_the_preview_needs_no_provider_and_sends_nothing(self):
+        # Hosted providers only: the preview still shows every block, and
+        # nothing is sent, resolved or connected (preview() checks).
+        self.providers(None)
+        preview = self.preview()
+        self.assertEqual([b["need"] for b in preview["blocks"]],
+                         [n for n in NEEDS if n != "receipt_text"])
+        text = "\n".join(b["text"] for b in preview["blocks"])
+        self.assertTrue(self.s.hits(text, text))
+        preview = self.preview(receipt_id="1")
+        self.assertEqual([b["need"] for b in preview["blocks"]], list(NEEDS))
+        self.assertEqual((self.sends, self.net.connects, self.stray), ([], [], []))
+
+    def test_the_canary_task_has_every_need_and_each_need_its_evidence(self):
+        task = registry.get(CANARY_TASK)
+        self.assertEqual(set(task.needs), set(NEEDS))
+        self.assertIn(HOUSEHOLD, {s.origin for s in task.inputs.values()})
+        self.assertEqual(set(BLOCK_EVIDENCE), set(NEEDS),
+                         "a new block: list the sentinels it carries in BLOCK_EVIDENCE")
+        for need, keys in BLOCK_EVIDENCE.items():
+            with self.subTest(need=need):
+                self.assertTrue(keys)
+                for key in keys:
+                    self.assertTrue(key in self.s.text or key in self.s.numbers, key)
 
 
 if __name__ == "__main__":

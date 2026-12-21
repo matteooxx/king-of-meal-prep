@@ -92,6 +92,29 @@ Codes and sentences are separate: `exc.code` is for logs and callers,
 the unresolvable sentence is fixed by §3.3; the refused sentences are
 this module's.
 
+Local verification (§3.3, enforcement point 2; Release 3).
+
+    verify_local(verdict, *, base_url, address_class, local_confirmed_at,
+                 local_confirmed_url, boundary_violation_at) -> LocalEndpoint
+        raises NotLocal     (`code` in NOT_LOCAL_CODES); nothing personal
+                            may be read or sent for this attempt
+
+The router calls it for a personal task on THIS attempt's verdict (the
+Classification classify_url just made for the provider's base URL; no
+second lookup) with the provider's stored fields. It re-checks, without
+I/O: the verdict and the stored class are private; the owner's
+confirmation exists and was given for `base_url`; no boundary violation;
+the verdict is for `base_url`'s scheme, host and port; it has addresses
+and every one is in the allow-list. Then it returns a LocalEndpoint: the
+verdict's values in a type only this module makes (its constructor needs
+a token private to this module; dataclasses.replace and copy.replace go
+through the constructor and fail; copy.copy, copy.deepcopy and pickle
+raise TypeError). ai/transport.py accepts a personal
+prompt only for an endpoint whose type is exactly LocalEndpoint. A
+LocalEndpoint is a Classification, so the transport pins to its
+addresses and checks the peer as for any endpoint. The router keeps it
+only for the attempt that made it.
+
 Standard library only; no household imports (tests/test_z_ai_boundary.py
 rule a). Name resolution only: this module never opens a connection
 (tests/test_z_ai_gemini.py, AdapterPurityTests).
@@ -102,16 +125,16 @@ import ipaddress
 import re
 import socket
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from typing import Any, Callable, Union
 from urllib.parse import urlsplit
 
 __all__ = [
-    "ALLOW_LIST", "Classification", "HOSTED", "LOOKUP_TIMEOUT_S",
-    "MAX_PENDING_LOOKUPS", "NEVER_HOSTED", "PRIVATE", "REFUSED_CODES",
-    "REFUSED_SENTENCES", "Refused", "UNRESOLVABLE_CODES",
-    "UNRESOLVABLE_SENTENCE", "Unresolvable", "canonical_address",
-    "classify_url",
+    "ALLOW_LIST", "Classification", "HOSTED", "LOOKUP_TIMEOUT_S", "LocalEndpoint",
+    "MAX_PENDING_LOOKUPS", "NEVER_HOSTED", "NOT_LOCAL_CODES", "NotLocal",
+    "PRIVATE", "REFUSED_CODES", "REFUSED_SENTENCES", "Refused",
+    "UNRESOLVABLE_CODES", "UNRESOLVABLE_SENTENCE", "Unresolvable",
+    "canonical_address", "classify_url", "verify_local",
 ]
 
 IPAddress = Union[ipaddress.IPv4Address, ipaddress.IPv6Address]
@@ -201,6 +224,88 @@ class Classification:
     port: int
     addresses: tuple[str, ...]
     host_is_literal: bool
+
+
+NOT_LOCAL_CODES = frozenset({"not_private", "not_confirmed", "url_mismatch",
+                             "boundary_violation", "address_not_allowed"})
+
+
+class NotLocal(Exception):
+    """The attempt's verdict does not make the provider local (verify_local);
+    `code` in NOT_LOCAL_CODES, for logs. Nothing personal may be read or
+    sent for the attempt."""
+
+    def __init__(self, code: str) -> None:
+        if code not in NOT_LOCAL_CODES:
+            raise ValueError(f"unknown not-local code {code!r}")
+        super().__init__(code)
+        self.code = code
+
+
+_MINT = object()  # held by verify_local only (module docstring)
+
+
+class LocalEndpoint(Classification):
+    """An attempt's Classification that verify_local() found local: the
+    only endpoint type ai/transport.py sends a personal prompt to. Only
+    verify_local() makes one; any other construction raises TypeError."""
+
+    def __init__(self, verdict: Classification, mint: object = None) -> None:
+        if mint is not _MINT or type(verdict) is not Classification:
+            raise TypeError("only boundary.verify_local() makes a LocalEndpoint")
+        for f in fields(Classification):
+            object.__setattr__(self, f.name, getattr(verdict, f.name))
+
+    # Not copied or pickled (R3.3): a copy or an unpickled object would be a
+    # LocalEndpoint verify_local() never made for the attempt at hand, so its
+    # freshness would rest on discipline alone. copy.copy, copy.deepcopy and
+    # pickle (any protocol) raise TypeError.
+    def __copy__(self):
+        raise TypeError("a LocalEndpoint cannot be copied")
+
+    def __deepcopy__(self, memo):
+        raise TypeError("a LocalEndpoint cannot be copied")
+
+    def __reduce_ex__(self, protocol):
+        raise TypeError("a LocalEndpoint cannot be pickled")
+
+    def __reduce__(self):
+        raise TypeError("a LocalEndpoint cannot be pickled")
+
+
+def verify_local(verdict: Classification, *, base_url: str | None,
+                 address_class: str | None, local_confirmed_at: str | None,
+                 local_confirmed_url: str | None,
+                 boundary_violation_at: str | None) -> LocalEndpoint:
+    """The LocalEndpoint for this attempt's `verdict` on a provider with
+    these stored fields, or NotLocal (module docstring, Local
+    verification). TypeError if `verdict` is not a Classification."""
+    if type(verdict) is not Classification:
+        raise TypeError("verify_local() takes the attempt's Classification")
+    if verdict.address_class != PRIVATE or address_class != PRIVATE:
+        raise NotLocal("not_private")
+    if boundary_violation_at is not None:
+        raise NotLocal("boundary_violation")
+    if local_confirmed_at is None or local_confirmed_url is None or base_url is None:
+        raise NotLocal("not_confirmed")
+    if local_confirmed_url != base_url:
+        raise NotLocal("url_mismatch")
+    try:
+        scheme, host, port, _ = _parse(base_url)
+    except Refused:
+        raise NotLocal("url_mismatch") from None
+    if (scheme, host, port) != (verdict.scheme, verdict.host, verdict.port):
+        raise NotLocal("url_mismatch")
+    if not verdict.addresses:
+        raise NotLocal("address_not_allowed")
+    for address in verdict.addresses:
+        try:
+            ip = ipaddress.ip_address(address)
+        except ValueError:
+            raise NotLocal("address_not_allowed") from None
+        if _address_class(ip) != PRIVATE:
+            raise NotLocal("address_not_allowed")
+    return LocalEndpoint(verdict, _MINT)
 
 
 def canonical_address(address: str) -> str:

@@ -119,26 +119,28 @@ are off, no task sends anything, and the rest of the app works unchanged. The
 manual Test in Settings is separate: it runs on any saved provider, disabled
 ones included, and sends its saved key, if any, with a fixed probe (Gemini: a
 token count of a fixed text per model; OpenAI-compatible:
-`GET {base}/models`), never household data.
+`GET {base}/models`), never household data. "Test with household data" is
+another button (see Preview and Household Test).
 
-A provider receives the task's fixed instructions, the model name, and only
+Each task is general or personal. A general task can go to any eligible
+provider. It receives the task's fixed instructions, the model name, and only
 the task's declared input: the text typed into the AI recipe request, the text
 of a recipe page fetched from a URL you give when recipe-scrapers cannot read
 it, or the English names of a saved recipe and its ingredients that neither
 the translation cache nor the built-in dictionary knows (sent in the
-background after the save). Profile, pantry, meal history, and other household
-data are not task inputs; a personal task is refused before any provider is
-consulted. The key travels in a header (`x-goog-api-key` for Gemini,
-`Authorization: Bearer` when an OpenAI-compatible provider has one), never in
-the URL. Keys are stored only in `runtime/app.env` (mode `0600`;
-`GEMINI_API_KEY`, `AI_PROVIDER_<n>_API_KEY`), which Compose also passes to the
-container's environment; a backup made by an earlier release may hold that
-file too (see Secret Handling). The API reports only whether a key is set and
-its length. A provider can observe what it receives, request times, and the
-address the request comes from. The AI activity log keeps attempt metadata
-(time, task, provider, model, status, a fixed error code, token counts,
-duration), never prompt, reply, or provider error text, and drops rows older
-than 90 days at start-up.
+background after the save). No general task takes household data. A personal
+task goes only to a provider confirmed as local (see Household Data). The key
+travels in a header (`x-goog-api-key` for Gemini, `Authorization: Bearer` when
+an OpenAI-compatible provider has one), never in the URL. Keys are stored
+only in `runtime/app.env` (mode `0600`; `GEMINI_API_KEY`,
+`AI_PROVIDER_<n>_API_KEY`), which Compose also passes to the container's
+environment; a backup made by an earlier release may hold that file too (see
+Secret Handling). The API reports only whether a key is set and its length. A
+provider can observe what it receives, request times, and the address the
+request comes from. The AI activity log keeps attempt metadata (time, task,
+whether it was general or personal, provider, where it went, model, status, a
+fixed error code, token counts, duration), never prompt, reply, or provider
+error text, and drops rows older than 90 days at start-up.
 
 Each provider has an address class, decided from its base URL when saved and
 again before every attempt, from every IPv4 and IPv6 address of the name:
@@ -158,10 +160,11 @@ again before every attempt, from every IPv4 and IPv6 address of the name:
   non-public IPv4; a literal `0.0.0.0` or `[::]` in the URL; or a mix of both
   classes. One refused address refuses the whole answer.
 
-Name resolution waits at most 5 seconds when saving and 2 before an attempt.
-A name that does not resolve, a timeout, or `0.0.0.0` / `::` alone or next to
-real addresses (a DNS blocker's answer) is a failed lookup: the URL is not
-saved, or the attempt sends nothing and counts as a connection failure.
+Name resolution waits at most 5 seconds when saving or confirming and 2
+before an attempt. A name that does not resolve, a timeout, or `0.0.0.0` /
+`::` alone or next to real addresses (a DNS blocker's answer) is a failed
+lookup: the URL is not saved, or the attempt sends nothing and counts as a
+connection failure.
 
 Each request is pinned to the addresses its attempt resolved: the name is not
 resolved again, and the connected peer is checked against the dialled address
@@ -171,28 +174,178 @@ sends no SNI); over https the certificate is verified with certifi's CAs.
 Environment proxy, CA, and netrc settings are ignored, and redirects are never
 followed.
 
-Drift, an attempt or a manual Test finding another class or a refused
-address, sends nothing and sets the provider's persistent
-`boundary_violation_at` mark: a private name now resolving to a public
-address, or a hosted name (Gemini's too) answered with a private one. The
-provider is skipped until a passing manual Test finds the stored class again
-or its URL is changed to a different one; saving the same URL does not clear
-the mark, and Gemini's URL cannot be changed.
+Drift sets the provider's persistent `boundary_violation_at` mark. It is an
+attempt or a manual Test finding another class or a refused address (a
+private name now resolving to a public address, or a hosted name, Gemini's
+too, answered with a private one), and then nothing is sent; or a provider
+confirmed as local answering with a redirect (3xx), which is not followed.
+The provider is skipped until a passing manual Test finds the stored class
+again or its URL is changed to a different one; saving the same URL does not
+clear the mark, and Gemini's URL cannot be changed. Drift also ends a local
+confirmation (see Confirmed Local Providers).
 
-Providers are tried in the order set under Settings > AI providers, and a
-failure falls back to the next enabled one, possibly hosted, with the same
-inputs. To use local AI only, disable every hosted (internet) provider, as the
-hint under the provider list says; a disabled provider runs no task (its
-manual Test still runs, as above). An enabled hosted
-provider other than Gemini needs a daily cap for every role it has a model
-for.
+Providers are tried in the order set under Settings > AI providers. A general
+task that fails falls back to the next enabled provider, possibly hosted, with
+the same inputs; a personal task falls back only to another provider
+confirmed as local. To use local AI only, disable every hosted (internet)
+provider, as the hint under the provider list says; a disabled provider runs
+no task (its manual Test still runs, as above). An enabled hosted provider
+other than Gemini needs a daily cap for every role it has a model for.
 
 Provider keys stay out of new backups (see Secret Handling), but a full
 backup holds the database, including the provider list (labels, base URLs,
-models, caps) and the AI activity log; portable exports leave both out.
+models, caps, local confirmations) and the AI activity log; portable exports
+leave both out.
+
+### Confirmed Local Providers
+
+A private provider can be confirmed as local under Settings > AI providers
+(`POST /api/ai/providers/<id>/confirm-local`). Confirming states that the
+server runs on your own machines, and it is what lets the provider receive
+personal tasks. It is refused, and nothing is stored, for Gemini (the
+database forbids it too), for a provider with a `boundary_violation_at` mark
+(a passing manual Test first), and for a provider whose stored class is not
+private or whose base URL, classified again at that moment, is not private
+or does not resolve. The confirmation is stored with the base URL it was
+given for and holds only while the provider has that URL: an edit of the URL
+ends it. Revoke (`DELETE` on the same route) ends it at any time.
+
+Drift ends the confirmation in the same write that sets the mark. A passing
+manual Test then clears the mark but does not restore the confirmation: the
+provider comes back as an unconfirmed private provider, which receives only
+general tasks, and it must be confirmed again before it receives a personal
+one. A confirmed provider also receives general tasks, like any private
+provider.
+
+King checks addresses, not what a server does with a request. A confirmed
+provider may be a gateway that passes requests on to other servers, and King
+cannot see where. The confirmation dialog shows this rule, word for word:
+
+> Confirm only a server on machines you run that forwards requests only to
+> machines you run; King cannot see behind a gateway, so if where it
+> forwards requests changes, revoke the confirmation.
+
+### Household Data
+
+Household data reach a request only as the blocks below. Each block reads
+its household rows with one read-only query of named columns (the blocks
+that depend on today's date also read the timezone setting), has a row and a
+size limit (text values cut to 120 characters), and is written as JSON
+Lines:
+
+- pantry list: name, quantity, unit and expiry date of each item in stock
+  (at most 100);
+- expiring soon: the same for items in stock that expire within 7 days,
+  expired ones included;
+- targets: goal, weight, the rest-day calorie, protein, carbohydrate and fat
+  targets, and the training-day calorie and protein changes; never height,
+  age, sex, or activity level;
+- preferences: allergies, dislikes, equipment, shops, and favourite recipes
+  by name (archived recipes left out);
+- recent meals: date, slot, servings, and recipe name or free text of the
+  cooked planned meals and logged meals of the last 1 to 14 days;
+- week plan: date, slot, servings, status, training-day flag, and recipe name
+  for 7 days;
+- a receipt: merchant, purchase date, and text lines, with long numbers
+  redacted (below); never the photo, and nothing for a discarded receipt.
+
+In this release one feature sends a block: "Test with household data" sends
+the pantry list. The other blocks appear only in the preview.
+
+A personal task's candidates are only enabled providers confirmed as local:
+never Gemini, another hosted provider, or an unconfirmed private one. With
+none, nothing is read or sent and the task answers that a local AI is
+required. The blocks are read for an attempt only after that attempt has
+resolved the provider's name, found the stored private class, and verified
+that the confirmation holds for the provider's current URL, that there is no
+mark, and that every address of the answer is private (`verify_local`). The
+transport sends a personal request only to an endpoint of the exact type that
+check returns, which the router uses for that attempt only and which cannot
+be copied, and refuses any other before connecting. The attempt's activity
+row is written before sending: the database refuses a personal row for any
+destination other than a confirmed local provider, and the destination is
+checked against the stored provider.
+
+Receipt redaction replaces with `[number]` every number of 8 digits or more
+in the merchant and the text lines, counting digits across groups joined by
+spaces, tabs, `/`, `_`, `-`, an en dash, a dot before a group of 3 or 4
+digits, or a thousands comma: card, loyalty, phone, VAT, and barcode numbers
+and transaction ids. Prices and other numbers under 8 digits stay, except as
+below. It is a pattern, not a detector. It also hides amounts of 8 digits or
+more; dates of 8 digits written plain or with `/` or `-` (21/12/2026); and a
+price grouped in thousands by spaces right after another number and one
+space, when together they reach 8 digits (`TV 55 799 356,80` becomes
+`TV [number],80`). It leaves numbers under 8 digits (a card's last four
+digits, a short code); numbers split by other characters (letters, `:`,
+other dashes, " - "); the part of a long number written right before a
+decimal part that can be read as a price (the last group of a card number
+followed by `,00`); and a number that a column gap (two or more spaces, or a
+tab) splits into parts each under 8 digits, followed by a decimal part:
+`1234567  8901234,00` stays whole. It does not look for names, addresses, or
+e-mail addresses, and no other block is redacted: pantry names, free-text
+meals, and preferences go as stored.
+
+### Preview and Household Test
+
+"Preview household context" (`GET /api/ai/context-preview`) shows the
+blocks exactly as a request would carry them, built by the same call an
+attempt makes: every block by default, a receipt only when one is named, the
+meals of the last 7 days and this week's plan unless other values are given.
+It reads the database only: no provider is needed or contacted and nothing is
+sent.
+
+"Test with household data" (`POST /api/ai/providers/<id>/self-test`) is
+offered for a confirmed provider. It sends that provider the pantry list and
+a fixed question asking how many items it holds, through the path of every
+personal task (checked again for that attempt, logged, at most 20 a day).
+The answer is compared with the true count, and only a fixed sentence comes
+back: passed, wrong count, no answer, no number, unavailable, too long,
+today's limit reached, busy, or could not run. The model's text and the count
+are never shown or stored. A provider that is not confirmed as local, or has
+a mark, is refused before anything is read or sent. For a confirmed one the
+pantry list is read once first, as the preview reads it; with an empty pantry
+the test sends nothing and answers "Not tested".
+
+### Typed Recipe Requests
+
+The switch "Typed recipe requests stay on your local AI", under Settings > AI
+providers, is off by default. Off, Generate with AI is a general task and can
+go to any eligible provider, internet ones included. On, the same request
+runs as a personal task, so the typed text goes only to a provider confirmed
+as local and verified for that attempt, or nowhere: with none, or none
+answering, generation fails and nothing is sent elsewhere. If the switch
+cannot be read, generation sends nothing. Either way it sends no household
+data, only the fixed instructions and what you type, and both settings share
+the limit of 5 a day. With the switch on, these requests are personal tasks,
+so "Where your data went" counts them under household data, although they
+carry only the typed text.
+
+### Where Your Data Went
+
+AI activity in Settings opens with the table "Where your data went": for
+today (UTC), the last 7 days, and the last 30 days, the number of tries of
+general requests and of household data, by destination (a local AI you
+confirmed, your network but not confirmed as local, the internet, or nothing
+sent). Each try is one activity row and counts once: a retry and a fallback
+to the next provider are separate tries. A try counts as sent once its row
+was written to send it, even if it failed or is still running, since part of
+it may have arrived, except a try stopped by the connection checks before
+any of the request left (such as a connection that reached the wrong
+address): that one counts as nothing sent under its destination, "stopped at
+the connection check". A refused run (limit reached, busy, no local AI) and a
+provider skipped because the text is too long count as nothing sent. A run
+with no AI set up writes no row, and neither does a try stopped by the
+address check before its row is written (a failed lookup, drift, or a
+provider not verified as local): such tries are not in the table. Each row
+keeps where it went when it was written. Only a combination the app cannot
+write, such as household data recorded for a provider not confirmed as local,
+is shown as an unexpected record, to be reported.
+
+### Shared Docker Network
 
 Joining the app to a shared Docker network to reach an AI server by name
 (`compose.ai-network.example.yaml`) is an accepted exposure: every container on
 that network reaches the app's HTTP port directly, with owner rights.
 `KING_BIND_ADDRESS`, CSRF tokens, and `TRUSTED_HOSTS` do not limit it; only
-trusted containers may join that network.
+trusted containers may join that network. Prefer a network created for this
+purpose that holds only the app and the AI gateway it calls.

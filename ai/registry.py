@@ -16,6 +16,7 @@ and passes declared inputs. A task is declared once, in `ai/tasks/*.py`:
         min_output_tokens=1024,                # optional: see below
         attempt_timeout_s=30, total_timeout_s=90,
         daily_cap=5,                           # or UNLIMITED; no default
+        cap_shared_with=("recipe_generate_local",),  # one count, optional
         interactive=True,
     ))
 
@@ -28,8 +29,15 @@ import time and in the tests:
 - an input without `Spec.max` (or, for a list, without `Spec.item_max`),
   without a known origin, or of an unknown type;
 - no `daily_cap` (a positive integer, or the explicit UNLIMITED);
+- a `cap_shared_with` that is not a tuple of other task names (no
+  repeats), or that comes with an UNLIMITED daily_cap; a task whose
+  shared-count group disagrees with a registered task of that group
+  (§3.5: tasks that share one daily total each name all the others and
+  have the same daily_cap);
 - a GENERIC task with `needs` or with a HOUSEHOLD-origin input (§3.3,
-  Decision 3);
+  Decision 3); a need not in NEEDS, or one with a parameter whose "text"
+  input the task does not declare;
+- a declaration that carries a `context` (set per attempt only);
 - a missing builder, role, token limit or timeouts outside the 90 s total
   budget (Decision 11); a duplicate name.
 The declaration is first copied read-only (each mapping read once); that
@@ -46,7 +54,10 @@ None means max_output_tokens (never reduced).
 What a registered task guarantees to its caller (§3.4):
 - `prompt(inputs)`: only the declared inputs, each checked by type and
   size, reach the builder; the builder returns a Prompt whose fixed text is
-  in `system` and whose data is in `user`. `Prompt.text()` joins the two
+  in `system` and whose data is in `user`. A task with `needs` is built as
+  `build(inputs, context)`, `context` holding one text per need: only the
+  router gives it, through `with_context` after the attempt's local
+  verification (§3.3); without it, prompt() raises TypeError. `Prompt.text()` joins the two
   with SEPARATOR for a provider without a system role; for the three R1
   tasks that join is byte for byte the single prompt sent before 3.2.0.
 - `output_schema` is stored read-only (mappings and tuples); `schema_for`
@@ -68,7 +79,7 @@ import dataclasses
 import importlib
 import math
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any, Callable, Mapping
 
@@ -84,6 +95,7 @@ __all__ = [
     "MAX_TOTAL_TIMEOUT_S",
     "MIN_ATTEMPT_S",
     "MIN_TOTAL_TIMEOUT_S",
+    "NEEDS",
     "ORIGINS",
     "PERSONAL",
     "PRIVACY_CLASSES",
@@ -140,6 +152,22 @@ TYPED = "typed"                    # text typed into an AI request field (Decisi
 HOUSEHOLD = "household"            # feature-computed household data (Decision 3)
 GENERIC_ORIGINS = frozenset({FETCHED_PAGE, RECIPE_CONTENT, TYPED})
 ORIGINS = GENERIC_ORIGINS | {HOUSEHOLD}
+
+# The household blocks a PERSONAL task may declare in `needs` (§3.3,
+# Decision 3), each with the name of the "text" input that carries its
+# parameter (None: the block takes none). This is the one list:
+# registration checks needs against it without a household import, and
+# ai/personal.py, which builds the blocks, refuses to import unless it
+# builds exactly these.
+NEEDS: Mapping[str, str | None] = MappingProxyType({
+    "pantry_snapshot": None,
+    "expiring_soon": None,
+    "targets": None,
+    "preferences": None,
+    "recent_meals": "days",        # a whole number of days, 1..14
+    "plan_week": "week_start",     # an ISO date, YYYY-MM-DD
+    "receipt_text": "receipt_id",  # a receipt_imports id
+})
 
 # Input types: "text" is a str of at most `max` characters; "text_list" is a
 # list of at most `max` strs, each of at most `item_max` characters.
@@ -270,6 +298,9 @@ class Task:
     # translate_terms); gets a deep copy of the schema and the inputs.
     fit_schema: Callable[[dict, Mapping[str, Any]], Mapping[str, Any]] | None = None
     max_output_tokens: int | None = None
+    # The household blocks of ONE attempt (with_context; never declared):
+    # need name -> text. Kept out of repr, so a logged task shows none.
+    context: Mapping[str, str] | None = field(default=None, repr=False, compare=False)
     # The least output worth asking for when a provider's window is tight
     # (module docstring): an int, a callable inputs -> int, or None (=
     # max_output_tokens).
@@ -277,7 +308,18 @@ class Task:
     attempt_timeout_s: float | None = None
     total_timeout_s: float | None = None
     daily_cap: Any = None
+    # The other tasks whose runs count against this task's daily_cap: one
+    # total for the group (§3.5: recipe_generate and recipe_generate_local
+    # share one 5-per-day count). Each task of a group names all the others
+    # and has the same daily_cap (Registry.register).
+    cap_shared_with: tuple[str, ...] = ()
     interactive: bool = True
+
+    @property
+    def cap_tasks(self) -> tuple[str, ...]:
+        """The tasks whose runs count against this task's daily_cap: this
+        one, then cap_shared_with (store.reserve's `cap_tasks`)."""
+        return (self.name, *self.cap_shared_with)
 
     # -- inputs and prompt
 
@@ -311,10 +353,26 @@ class Task:
                 out[name] = list(value)
         return out
 
+    def with_context(self, context: Mapping[str, str]) -> "Task":
+        """This task with the household blocks of one attempt (module
+        docstring): exactly one str per declared need. TypeError otherwise
+        (a router bug; the message names no value)."""
+        if (not self.needs or not isinstance(context, Mapping)
+                or set(context) != set(self.needs)
+                or not all(isinstance(v, str) for v in context.values())):
+            raise TypeError(f"task {self.name}: context must hold one text per need")
+        return dataclasses.replace(self, context=MappingProxyType(dict(context)))
+
     def prompt(self, inputs: Mapping[str, Any]) -> Prompt:
-        """Check the inputs and build the prompt."""
+        """Check the inputs and build the prompt (with the context, for a
+        task with needs)."""
         checked = self.check_inputs(inputs)
-        result = self.build(checked)
+        if self.needs:
+            if self.context is None:
+                raise TypeError(f"task {self.name}: needs its household context")
+            result = self.build(checked, dict(self.context))
+        else:
+            result = self.build(checked)
         if not isinstance(result, Prompt):
             raise TypeError(f"task {self.name}: build must return a Prompt")
         return result
@@ -478,6 +536,15 @@ def validate_task(task: Any) -> None:
             raise RegistrationError(f"{where}: bad need {need!r}")
         if need in task.inputs:
             raise RegistrationError(f"{where}: need {need!r} clashes with an input")
+        if need not in NEEDS:
+            raise RegistrationError(f"{where}: unknown need {need!r}")
+        param = NEEDS[need]
+        if param is not None and (param not in task.inputs
+                                  or task.inputs[param].type != "text"):
+            raise RegistrationError(
+                f"{where}: need {need!r} takes its parameter from a text input {param!r}")
+    if task.context is not None:
+        raise RegistrationError(f"{where}: context is set per attempt, never declared")
     if len(set(task.needs)) != len(task.needs):
         raise RegistrationError(f"{where}: repeated need")
 
@@ -520,6 +587,16 @@ def validate_task(task: Any) -> None:
         raise RegistrationError(f"{where}: daily_cap is required (an integer >= 1 or UNLIMITED)")
     if task.daily_cap is not UNLIMITED and not _is_count(task.daily_cap):
         raise RegistrationError(f"{where}: daily_cap must be an integer >= 1 or UNLIMITED")
+    shared = task.cap_shared_with
+    if not isinstance(shared, tuple):
+        raise RegistrationError(f"{where}: cap_shared_with must be a tuple")
+    for other in shared:
+        if not isinstance(other, str) or not _NAME_RE.match(other) or other == name:
+            raise RegistrationError(f"{where}: bad cap_shared_with entry {other!r}")
+    if len(set(shared)) != len(shared):
+        raise RegistrationError(f"{where}: repeated cap_shared_with entry")
+    if shared and task.daily_cap is UNLIMITED:
+        raise RegistrationError(f"{where}: a shared count needs a daily_cap")
     if type(task.interactive) is not bool:
         raise RegistrationError(f"{where}: interactive must be True or False")
 
@@ -545,6 +622,16 @@ class Registry:
         validate_task(frozen)
         if frozen.name in self._tasks:
             raise RegistrationError(f"task {frozen.name}: already registered")
+        # A shared daily count (Task.cap_shared_with) is one group: every
+        # registered task in it, or naming this one, must name the same
+        # tasks and have the same daily_cap.
+        group = set(frozen.cap_tasks)
+        for other in self._tasks.values():
+            if other.name in group or frozen.name in other.cap_shared_with:
+                if set(other.cap_tasks) != group or other.daily_cap != frozen.daily_cap:
+                    raise RegistrationError(
+                        f"task {frozen.name}: its shared daily count disagrees with "
+                        f"task {other.name} (same tasks and daily_cap required)")
         self._tasks[frozen.name] = frozen
         return frozen
 
@@ -601,6 +688,8 @@ def _freeze(task: Task) -> Task:
         changes["output_schema"] = _freeze_json(task.output_schema)
     if isinstance(task.needs, tuple):
         changes["needs"] = tuple(task.needs)
+    if isinstance(task.cap_shared_with, tuple):
+        changes["cap_shared_with"] = tuple(task.cap_shared_with)
     return dataclasses.replace(task, **changes)
 
 

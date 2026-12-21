@@ -374,6 +374,19 @@ king.aiTask = async (name) => {
   }
 };
 
+// "Generate with AI" runs the task the server names (generate_task, R3.6):
+// recipe_generate_local, a confirmed local AI only, while the owner keeps
+// typed requests on the local AI; recipe_generate otherwise. Its status
+// entry as king.aiTask gives it, or null.
+king.generateTask = async () => {
+  try {
+    const status = await king.fetchJSON("/api/ai/status");
+    return (status && status.tasks && status.tasks[status.generate_task]) || null;
+  } catch {
+    return null;
+  }
+};
+
 king.fetchMultipart = async (url, formData, opts = {}) => {
   const method = (opts.method || "POST").toUpperCase();
   const headers = {

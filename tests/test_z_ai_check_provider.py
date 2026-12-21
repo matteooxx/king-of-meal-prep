@@ -54,8 +54,16 @@ class FixtureTests(unittest.TestCase):
         return samples
 
     def test_every_task_has_samples(self):
+        # Except household_self_test (R3.4): it reads the household's own
+        # pantry (no invented sample can be its input) and its route checks
+        # the counted answer itself (Settings, "Test with household data").
+        # And recipe_generate_local (R3.6): recipe_generate's own prompt,
+        # schema and check (the same objects), so recipe_generate's samples
+        # are its samples; a default run of this script also stays at 2 of
+        # the 5 generations the two tasks share each day.
         have = {s["task"] for s in self.samples()}
-        self.assertEqual(have, {t.name for t in ai.registered_tasks()})
+        self.assertEqual(have, {t.name for t in ai.registered_tasks()}
+                         - {"household_self_test", "recipe_generate_local"})
 
     def test_samples_are_valid_inputs_of_registered_tasks(self):
         ids = set()

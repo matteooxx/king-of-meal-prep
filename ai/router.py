@@ -9,6 +9,8 @@ Release 2 steps 3 and 5).
     Router(...).test_provider(provider_id, key=None) the manual Test (§3.2)
     Router(...).provider_state(provider)            breaker view for Settings
     Router(...).rung(provider)                      its structured-output rung
+    Router(...).context_preview(needs, params)      the household blocks, unsent
+    Router(...).self_test(provider_id)              "Test with household data"
     default_router()                                what `ai.run` uses
     estimate_tokens(prompt_bytes, max_output_tokens) the size check's estimate
 
@@ -16,17 +18,34 @@ A run, in order:
 1. Refuse (RuntimeError, before anything else) inside a db transaction
    (§3.4): a model call must never hold cook or undo.
 2. Look up the task and check the inputs (InputError: a caller bug).
-3. Personal task: refused as `local_ai_required` with a `refused` row and
-   no provider consulted. Until Release 3 adds `boundary.verify_local()`
-   no endpoint can be verified local for an attempt (§3.3, point 2), so no
-   personal prompt is ever built or sent.
-4. Candidates, in the owner's priority order (§3.2): enabled, an adapter
+   A task with `needs` also gets its block parameters checked
+   (ai.personal.check_params, which reads nothing; InputError).
+3. Candidates, in the owner's priority order (§3.2): enabled, an adapter
    for the kind (`gemini`, `openai_compat`), a key when the kind needs one
    (Gemini; an OpenAI-compatible server gets its key when one is set and
-   none otherwise), a model for the task's role, no boundary violation.
-   None: the run ends `not_configured` without a row (AI is off; nothing
-   to show). Every candidate is tried in turn (automatic fallback): a
-   private server first and a hosted one second, or any other order.
+   none otherwise), a model for the task's role, no boundary violation;
+   for a personal task only a provider confirmed as local for the URL it
+   has (§3.3, point 1: no hosted or unconfirmed private provider is ever
+   in its chain). None: the run ends `not_configured` without a row (AI is
+   off; nothing to show), or for a personal task `local_ai_required` with
+   a `refused` row. Every candidate is tried in turn (automatic
+   fallback): a private server first and a hosted one second, or any
+   other order.
+4. Personal context (§3.3, Decision 3, pull-only): the household blocks
+   a personal task declares in `needs` are built by ai.personal.build
+   inside an attempt, only once THIS attempt's address check (below)
+   kept the stored class, its locality is 'local' (the provider's
+   confirmation holds for its URL) and boundary.verify_local() turned
+   this attempt's verdict into a LocalEndpoint (§3.3, point 2), and only
+   the declared needs. The builder gets them as `build(inputs, context)`
+   (Task.with_context, a copy of the task for that attempt); one call,
+   _blocks, builds them, here and for context_preview (below). With no
+   confirmed local provider, or an attempt that fails its check or
+   verify_local (boundary.NotLocal: the provider is skipped, nothing is
+   reserved), nothing is read. Such a task's size check runs then, with
+   the blocks. A personal attempt is sent to that LocalEndpoint, the only
+   endpoint the transport sends a personal prompt to; a generic attempt
+   to the plain Classification, as before.
 5. Take one of MAX_IN_FLIGHT process-wide slots (Decision 12). An
    interactive task waits at most BUSY_WAIT_S in all for slots and then
    ends `busy` (a `refused` row); a background task waits within its total
@@ -61,7 +80,9 @@ Rows (§3.6, §3.7). A failed attempt's row stays `started` (still counting)
 until the next attempt's reservation settles it in the same transaction
 (store.reserve(settle=...)), or until the run ends: a run admitted under a
 task's `daily_cap` keeps its counting row while it falls back, so a new run
-can never take its slot in between. Every reserved row is finished on every
+can never take its slot in between. The cap counts the runs of every task
+in Task.cap_tasks (a shared total, §3.5), in available() as in the
+reservation. Every reserved row is finished on every
 path (try/finally), an unexpected exception included (`error`,
 `internal_error`). Reservation errors: CapReached(task_cap) ends the run as
 `cap_reached`; CapReached(provider_cap) moves to the next provider;
@@ -107,16 +128,27 @@ before the reservation, with a name lookup of at most ATTEMPT_LOOKUP_S:
 - a Classification of the stored class: the attempt goes on with it. Its
   class gives the reservation's locality claim (hosted, or private / local
   with the owner's confirmation bound to the URL) and the connect timeout,
-  and the Classification itself is the endpoint the transport pins to and
-  checks a personal prompt against (never a value re-read from the row);
+  and the Classification itself is the endpoint the transport pins to
+  (for a personal task, the LocalEndpoint boundary.verify_local() makes
+  of it, step 4; never a value re-read from the row);
 - a Classification of another class, or boundary.Refused: drift. The
   provider gets `boundary_violation_at` (store.mark_boundary_violation,
   persisted, so it survives a restart), nothing is reserved or sent, and
   the run moves on. A private provider is never re-classified as hosted:
   only a passing manual Test that computes the stored class again, or an
-  edit of the URL (store.set_base_url), clears the mark. A Gemini host
+  edit of the URL (store.set_base_url), clears the mark. The mark ends a
+  local confirmation in the same write (store.mark_boundary_violation,
+  owner decision 2026-12-21) and clearing it does not restore it: the
+  provider comes back private and unconfirmed. A Gemini host
   answered with a private address (a DNS blocker in IP mode) is drift too:
   the key and prompt never go to the blocker's address;
+- a confirmed provider (locality 'local' for this attempt; in a Test,
+  store.Provider.confirmed) that answers with a 3xx (the transport's
+  `redirect`, never followed) is drift too (§3.3, R3.1): the attempt
+  fails as any `redirect` does and the provider gets the same mark, after
+  the answer, so the mark is a write made whatever the budget, like the
+  one above, and ends the confirmation as above. An unconfirmed
+  provider's 3xx stays a plain failure;
 - boundary.Unresolvable (NXDOMAIN, SERVFAIL, lookup timeout, 0.0.0.0 / ::
   only or next to real addresses): a failed lookup, never drift. The
   breaker records a connect failure (open CONNECT_OPEN_S); nothing is
@@ -234,8 +266,41 @@ as "no key" for that provider (so `not_configured` if no other provider
 qualifies); only the provider id is logged, never the exception or its
 text.
 
+Context preview (R3.4). `context_preview(needs, params)` returns the
+household blocks `needs` (names of ai.registry.NEEDS, in the order given)
+built with the block parameters `params` (the "text" inputs NEEDS names:
+days, week_start, receipt_id) by _blocks, the call an attempt makes for a
+task's context, so the preview is byte for byte what a task's builder
+gets. It is for the owner's own browser (GET /api/ai/context-preview): it
+reads the database and nothing else. No provider is needed or looked at,
+no name is resolved, nothing is sent and no row is written. InputError
+for an unknown, repeated or missing need ("needs") or a missing or
+malformed parameter (ai.personal.check_params); RuntimeError inside a db
+transaction.
+
+Household self-test (R3.4, "Test with household data").
+`self_test(provider_id)` runs the personal task SELF_TEST_TASK (needs
+pantry_snapshot) as a normal run restricted to that one provider: the
+candidate filter, the attempt's address check, verify_local, the
+LocalEndpoint and the pinned transport, the write-ahead row (privacy
+'personal', locality 'local'), caps and the breaker all apply. A provider
+that is missing is `not_found`; one not confirmed as local for its URL, or
+with a boundary violation, is `not_local` before anything is read,
+reserved or sent. Then the pantry block is read once as the preview reads
+it (_blocks: read only, nothing sent): with no row it is `empty_pantry`
+(nothing to count: not a pass) and nothing is reserved or sent. Else the
+run; the answer's count is compared with ai.personal.item_count of the
+pantry block the successful attempt built (kept on the run, never
+returned): `passed`, `wrong_count`, or `empty_pantry` again when the
+pantry emptied in between.
+A run that ends AIUnavailable maps to a fixed code (SELF_TEST_REASONS).
+The outcome is a SelfTestOutcome: a fixed code only, never the model's
+text or the count.
+
 Import fence (§3.3): this module imports no household module (`db`, `app`,
-`settings`, ...); the db is reached only through `ai.store`.
+`settings`, ...); the db is reached only through `ai.store`, and the
+household blocks only through `ai.personal` (which no other module may
+import).
 
 Manual Test (§3.2, R1.8). `test_provider(id, key=None)` classifies the
 endpoint as an attempt does (Address check; a lookup of at most
@@ -248,7 +313,7 @@ rules (pinned, `trust_env=False`, no redirects, bounded body, timeouts;
 TEST_TOTAL_S for the whole Test, the lookup included). A pass that
 computed the stored class clears the provider's `boundary_violation_at`
 (store.clear_boundary_violation, whatever key was tested: the mark is
-about the address). It is
+about the address); a local confirmation the mark ended stays cleared. It is
 not a task run: no `ai_calls` row, no slot, no cap, and the breaker is
 bypassed (the Test is how the owner checks a provider the breaker holds
 open). `key` None tests the saved key; another key can be given instead
@@ -279,6 +344,7 @@ from typing import Any, Callable, Mapping, Sequence
 from errors import UserMessage
 
 from ai import boundary as _boundary
+from ai import personal as _personal
 from ai import registry as _registry
 from ai import store
 from ai import transport as _transport
@@ -313,6 +379,10 @@ __all__ = [
     "KEY_WARNING_INTERVAL_S",
     "RETRIES_ON_INVALID_OUTPUT",
     "Router",
+    "SELF_TEST_CODES",
+    "SELF_TEST_REASONS",
+    "SELF_TEST_TASK",
+    "SelfTestOutcome",
     "TEST_CODES",
     "TEST_TOTAL_S",
     "TestOutcome",
@@ -419,11 +489,31 @@ REASONS: Mapping[str, str] = MappingProxyType({
                 "AI providers.",
 })
 
+# The household self-test (module docstring): its task, the block it
+# counts, its outcome codes, and the code of each AIUnavailable reason.
+SELF_TEST_TASK = "household_self_test"
+_SELF_TEST_NEED = "pantry_snapshot"
+SELF_TEST_REASONS: Mapping[str, str] = MappingProxyType({
+    "not_configured": "unavailable",    # disabled, no fast model, ...
+    "local_ai_required": "unavailable",
+    "local_ai_offline": "no_answer",
+    "all_failed": "no_answer",
+    "invalid_output": "no_count",
+    "cap_reached": "cap_reached",
+    "busy": "busy",
+    "too_long": "too_long",
+})
+SELF_TEST_CODES = frozenset({"passed", "wrong_count", "empty_pantry", "not_found",
+                             "not_local", *SELF_TEST_REASONS.values()})
+if set(SELF_TEST_REASONS) != set(REASONS):  # pragma: no cover
+    raise ImportError("every AIUnavailable reason needs a self-test code")
+
 _INTERNAL_ERROR = "internal_error"
 _NO_BUDGET = "no_budget"
 _INVALID_OUTPUT = "invalid_output"
 _CONTEXT_TRUNCATED = "context_truncated"
 _FORMAT_UNSUPPORTED = "format_unsupported"
+_REDIRECT = "redirect"  # ai.adapters.CODES: any 3xx, never followed (§3.3)
 # Not a stored code: how the run counts a reply cut (max_tokens) at an
 # output limit the size check had reduced. A length failure, like
 # context_truncated (the row keeps `max_tokens`).
@@ -484,6 +574,22 @@ class TestOutcome:
     @property
     def ok(self) -> bool:
         return self.code == "ok"
+
+
+@dataclass(frozen=True)
+class SelfTestOutcome:
+    """The household self-test's result: `code` is one of SELF_TEST_CODES.
+    A fixed value only: never the model's text, nor the count."""
+
+    code: str
+
+    def __post_init__(self) -> None:
+        if self.code not in SELF_TEST_CODES:  # programming error
+            raise ValueError(f"unknown self-test code {self.code!r}")
+
+    @property
+    def ok(self) -> bool:
+        return self.code == "passed"
 
 
 @dataclass(frozen=True)
@@ -804,6 +910,10 @@ class _Run:
         self.skipped_other = False
         self.skipped_too_long = False           # the size check refused a provider
         self.out_of_budget = False
+        # The household blocks the latest attempt built (a task with needs):
+        # those of the successful attempt when the run answers. In memory
+        # for the run only; self_test reads them (module docstring).
+        self.context: Mapping[str, str] | None = None
 
 
 class Router:
@@ -854,10 +964,18 @@ class Router:
     # -- public
 
     def run(self, task_name: str, inputs: Mapping[str, Any]) -> AIResult:
+        return self._run_task(task_name, inputs)[0]
+
+    def _run_task(self, task_name: str, inputs: Mapping[str, Any], *,
+                  only: int | None = None) -> tuple[AIResult, _Run]:
+        """run(), and the run's bookkeeping; `only`: the one provider id
+        the run may try (self_test), None for every candidate."""
         if store.in_transaction():
             raise RuntimeError("ai.run must not be called inside a db transaction")
         task = self._get_task(task_name)
         checked = task.check_inputs(inputs)
+        if task.needs:
+            _personal.check_params(task.needs, checked)  # reads nothing
         run = _Run(task, checked, self._clock(), self._busy_wait_s)
         # From here, caller bugs are behind us: an unexpected exception
         # (a bug in a task check, an adapter, the store) ends the run as
@@ -868,7 +986,7 @@ class Router:
         # it: no __context__ (nor __cause__) ties it to the exception, whose
         # text may come from the model and whose frames hold the key.
         try:
-            return self._run(run)
+            return self._run(run, only), run
         except AIUnavailable:
             raise
         except Exception as exc:
@@ -877,13 +995,14 @@ class Router:
                   run.run_id, task.name, failed)
         raise AIUnavailable("all_failed")
 
-    def _run(self, run: _Run) -> AIResult:
+    def _run(self, run: _Run, only: int | None = None) -> AIResult:
         task = run.task
-        if task.privacy == PERSONAL:
-            # Release 3 adds verify_local(); until then nothing is local.
-            self._refuse(run, "local_ai_required")
         candidates = self._candidates(task)
+        if only is not None:
+            candidates = [c for c in candidates if c.id == only]
         if not candidates:
+            if task.privacy == PERSONAL:
+                self._refuse(run, "local_ai_required")
             raise AIUnavailable("not_configured")
 
         if not self._acquire(self._global, run):
@@ -918,13 +1037,13 @@ class Router:
         reason. (A run's size check depends on its inputs and is not
         foreseen here.)"""
         task = self._get_task(task_name)
-        if task.privacy == PERSONAL:
-            return Availability("off", "local_ai_required")
         candidates = self._candidates(task)
         if not candidates:
-            return Availability("off", "not_configured")
+            return Availability("off", "local_ai_required" if task.privacy == PERSONAL
+                                else "not_configured")
+        # The count of every task sharing the cap (Task.cap_tasks, §3.5).
         if (task.daily_cap is not _registry.UNLIMITED
-                and store.task_runs_today((task.name,)) >= task.daily_cap):
+                and store.task_runs_today(task.cap_tasks) >= task.daily_cap):
             return Availability("offline", "cap_reached")
         capped = held = False
         for c in candidates:
@@ -969,6 +1088,8 @@ class Router:
             inputs = task.check_inputs({
                 name: (["x"] if spec.type == "text_list" else "x")
                 for name, spec in (task.inputs or {}).items()})
+            if task.needs:  # the shortest blocks are empty
+                task = task.with_context({n: "" for n in task.needs})
             floor = (task.output_floor(inputs) if adapter.reduces_output
                      else task.max_output_tokens)
             for rung in adapter.rungs or (None,):
@@ -979,6 +1100,56 @@ class Router:
                         else len(request.body))
                 need = max(need, estimate_tokens(size, floor))
         return need
+
+    def context_preview(self, needs: Sequence[str],
+                        params: Mapping[str, Any]) -> dict[str, str]:
+        """The household blocks `needs` with the parameters `params`, as an
+        attempt builds them (module docstring, Context preview): need ->
+        text, in the order given. Reads only; sends nothing."""
+        if store.in_transaction():
+            raise RuntimeError("the context preview must not run inside a db transaction")
+        needs = tuple(needs)
+        if (not needs or len(set(needs)) != len(needs)
+                or any(not isinstance(n, str) or n not in _registry.NEEDS for n in needs)):
+            raise _registry.InputError("needs", "invalid")
+        return self._blocks(needs, params)
+
+    @staticmethod
+    def _blocks(needs: Sequence[str], inputs: Mapping[str, Any]) -> dict[str, str]:
+        """The household blocks of `needs` (ai.personal.build): what an
+        attempt gives a task as its context and what context_preview shows.
+        One call for both, so the preview cannot differ from what is sent."""
+        return _personal.build(needs, inputs)
+
+    def self_test(self, provider_id: int) -> SelfTestOutcome:
+        """The household self-test of provider `provider_id` (module
+        docstring). A store error (sqlite3.Error) or a bug propagates; a
+        provider failure is a fixed code."""
+        p = store.provider(provider_id)
+        if p is None:
+            return SelfTestOutcome("not_found")
+        if not p.confirmed or p.boundary_violation_at is not None:
+            log.info("ai self-test %s: not confirmed as local; nothing sent", p.id)
+            return SelfTestOutcome("not_local")
+        pantry = self._blocks((_SELF_TEST_NEED,), {})[_SELF_TEST_NEED]
+        if _personal.item_count(pantry) == 0:  # read only, as the preview
+            log.info("ai self-test %s: empty_pantry; nothing sent", p.id)
+            return SelfTestOutcome("empty_pantry")
+        try:
+            result, run = self._run_task(SELF_TEST_TASK, {}, only=p.id)
+        except AIUnavailable as e:
+            code = SELF_TEST_REASONS[e.reason]
+        else:
+            if (result.privacy != PERSONAL or result.locality != "local"
+                    or run.context is None):  # never: a personal answer is local
+                code = "not_local"
+            else:
+                expected = _personal.item_count(run.context[_SELF_TEST_NEED])
+                count = result.data.get("count")
+                code = ("empty_pantry" if expected == 0  # emptied since the check
+                        else "passed" if count == expected else "wrong_count")
+        log.info("ai self-test %s: %s", p.id, code)
+        return SelfTestOutcome(code)
 
     def reset_breaker(self, provider_id: int) -> None:
         self.breaker.reset(provider_id)
@@ -1043,6 +1214,9 @@ class Router:
             self._mark_drift(p, "class changed", None)
             return TestOutcome("boundary_violation")
         outcome = self._probe(p, adapter, models, use, endpoint, deadline)
+        if outcome.code == _REDIRECT and p.confirmed:
+            # §3.3: a confirmed provider answering 3xx is drift, in a Test too.
+            self._mark_drift(p, "redirect from a confirmed provider", None)
         if outcome.ok:
             if p.boundary_violation_at is not None:
                 # §3.3: a passing Test that computed the stored class again.
@@ -1105,6 +1279,8 @@ class Router:
             adapter = self._adapters.get(p.kind)
             if adapter is None or p.boundary_violation_at is not None:
                 continue
+            if task.privacy == PERSONAL and not p.confirmed:
+                continue  # §3.3, point 1: confirmed local providers only
             model = p.model(task.role)
             if not model:
                 continue
@@ -1196,6 +1372,26 @@ class Router:
             return None, False
         return verdict, False
 
+    def _verify_local(self, run: _Run, c: _Candidate,
+                      verdict: _boundary.Classification
+                      ) -> _boundary.LocalEndpoint | None:
+        """This attempt's LocalEndpoint for a personal task (§3.3, point 2;
+        module docstring, step 4), from the verdict _verify just made (no
+        second lookup), or None when the provider is not local: skipped,
+        nothing read, reserved or sent."""
+        p = c.provider
+        try:
+            return _boundary.verify_local(
+                verdict, base_url=p.base_url, address_class=p.address_class,
+                local_confirmed_at=p.local_confirmed_at,
+                local_confirmed_url=p.local_confirmed_url,
+                boundary_violation_at=p.boundary_violation_at)
+        except _boundary.NotLocal as e:
+            run.skipped_other = True
+            log.warning("ai run %s: provider %s not verified local (%s); nothing "
+                        "read or sent", run.run_id, c.id, e.code)
+            return None
+
     # -- the structured-output ladder and the size check
 
     def _rung(self, provider_id: int, adapter: Adapter, fingerprint: bytes) -> str | None:
@@ -1225,24 +1421,28 @@ class Router:
                  run.run_id, c.id, rung, c.adapter.rungs[lower])
 
     def _spec(self, run: _Run, c: _Candidate, rung: str | None,
-              max_output_tokens: int | None = None) -> AttemptSpec:
-        return AttemptSpec(task=run.task, inputs=run.inputs, model=c.model,
+              max_output_tokens: int | None = None,
+              task: Task | None = None) -> AttemptSpec:
+        return AttemptSpec(task=run.task if task is None else task,
+                           inputs=run.inputs, model=c.model,
                            key=c.key, base_url=c.provider.base_url, rung=rung,
                            context_limit=c.provider.context_tokens,
                            max_output_tokens=max_output_tokens)
 
-    def _output_budget(self, run: _Run, c: _Candidate, rung: str | None) -> int | None:
+    def _output_budget(self, run: _Run, c: _Candidate, rung: str | None,
+                       task: Task | None = None) -> int | None:
         """The size check and output budget (module docstring): the output
         limit this attempt sends, or None when `c`'s context figure cannot
         hold the prompt and a useful answer (skip `c`). Pure: no I/O. A
         request the adapter cannot build is left to the attempt, which
-        reports it in its place (after the breaker and the address)."""
-        task = run.task
+        reports it in its place (after the breaker and the address).
+        `task`: the attempt's copy with its context (a task with needs)."""
+        task = run.task if task is None else task
         limit = c.provider.context_tokens
         if limit is None:
             return task.max_output_tokens
         try:
-            request, _ = c.adapter.prepare_attempt(self._spec(run, c, rung))
+            request, _ = c.adapter.prepare_attempt(self._spec(run, c, rung, task=task))
         except ProviderError:
             return task.max_output_tokens
         size = (c.adapter.prompt_size(request) if c.adapter.prompt_size is not None
@@ -1260,6 +1460,12 @@ class Router:
                     "at least %d of answer, its context holds %d; nothing sent",
                     run.run_id, c.id, limit - room, floor, limit)
         return None
+
+    def _too_long(self, run: _Run, c: _Candidate) -> tuple[None, None, str]:
+        """The size check refused `c`: its skip row; next provider."""
+        run.skipped_too_long = True
+        self._record_skip(run, c, _CONTEXT_TRUNCATED)
+        return None, None, _CONTEXT_TRUNCATED
 
     def _record_skip(self, run: _Run, c: _Candidate, code: str) -> None:
         """The row of a provider skipped before anything was sent (the size
@@ -1362,13 +1568,13 @@ class Router:
         if run.deadline - self._clock() < RESERVE_WAIT_S + MIN_ATTEMPT_S:
             run.out_of_budget = True
             return None, None, None
-        budget = self._output_budget(run, c, rung)
-        if budget is None:
+        # A task with needs is measured once its blocks exist (below).
+        early = not run.task.needs
+        budget = self._output_budget(run, c, rung) if early else None
+        if early and budget is None:
             # Before the breaker, the slot and the lookup: no count, no I/O
             # but the skip's row (which this budget check left room for).
-            run.skipped_too_long = True
-            self._record_skip(run, c, _CONTEXT_TRUNCATED)
-            return None, None, _CONTEXT_TRUNCATED
+            return self._too_long(run, c)
         gate = self.breaker.admit(c.id, c.fingerprint)
         if gate is None:
             run.skipped_other = True
@@ -1394,9 +1600,28 @@ class Router:
                     run.out_of_budget = True
                     return None, None, None
                 locality = _locality(endpoint, c.provider)
+                task = run.task
+                if task.privacy == PERSONAL:
+                    if locality != "local":
+                        # §3.3: never, as candidates are confirmed; if it
+                        # were, nothing household is read and nothing is sent.
+                        run.skipped_other = True
+                        return None, None, None
+                    endpoint = self._verify_local(run, c, endpoint)
+                    if endpoint is None:
+                        return None, None, None
+                if not early:
+                    # Pull-only context (module docstring, step 4): read
+                    # now, after this attempt's check and verify_local,
+                    # never before (needs imply PERSONAL: ai.registry).
+                    run.context = self._blocks(task.needs, run.inputs)
+                    task = task.with_context(run.context)
+                    budget = self._output_budget(run, c, rung, task)
+                    if budget is None:
+                        return self._too_long(run, c)
                 try:
                     request, parse = c.adapter.prepare_attempt(
-                        self._spec(run, c, rung, budget))
+                        self._spec(run, c, rung, budget, task))
                 except ProviderError as e:  # a key or model id that cannot be valid
                     self.breaker.record(c.id, c.fingerprint, e.breaker)
                     recorded = True
@@ -1449,6 +1674,7 @@ class Router:
                 locality=locality,
                 model=c.model,
                 task_cap=run.task.daily_cap,
+                cap_tasks=run.task.cap_tasks,  # a shared count (§3.5)
                 settle=run.pending,
             )
         except store.CapReached as e:
@@ -1517,6 +1743,10 @@ class Router:
                 in_t, out_t = reply.input_tokens, reply.output_tokens
             self._failed(run, c, call_id, began, e.status, e.code, in_t, out_t)
             self.breaker.record(c.id, c.fingerprint, e.breaker)
+            if e.code == _REDIRECT and locality == "local":
+                # §3.3: a confirmed provider answering 3xx is drift (module
+                # docstring, Address check).
+                self._mark_drift(c.provider, "redirect from a confirmed provider", run)
             code = e.code
             if code == "max_tokens" and reduced:
                 code = run.codes[-1] = _LENGTH_CUT  # a length failure (docstring)

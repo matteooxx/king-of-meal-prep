@@ -585,6 +585,11 @@ KV_DEFAULTS: dict[str, object] = {
         day: ["breakfast", "lunch", "dinner", "snack"]
         for day in ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
     },
+    # R3.6 [owner H3]: "Typed recipe requests stay on your local AI". On:
+    # /api/recipes/generate runs the personal recipe_generate_local (a
+    # confirmed local AI only); off: the generic recipe_generate. A plain
+    # preference, in the portable export like the other knobs.
+    "ai_generate_local_only": False,
 }
 
 

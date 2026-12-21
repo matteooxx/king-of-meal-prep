@@ -176,7 +176,7 @@ docker run --rm -v "$PWD":/src:ro -w /work --tmpfs /work:rw,exec,size=2g \
   '
 ```
 
-Expected: `Ran 1172 tests`, `OK`, then `API smoke test passed`, exit `0`.
+Expected: `Ran 1356 tests`, `OK`, then `API smoke test passed`, exit `0`.
 `compileall` is silent.
 
 The two `apt-get` lines are the whole reason this path works, and they belong
@@ -204,9 +204,10 @@ the rest, so batching would skip almost every file.
 
 ## AI Layer Boundary
 
-All AI calls live in `ai/`. Only `ai/store.py` (and the later `ai/personal.py`)
-imports `db`; modules in `ai/` import no other first-party module except as
-listed in `tests/test_z_ai_boundary.py`. Task builders (`ai/tasks/`) import
+All AI calls live in `ai/`. Only `ai/store.py` and `ai/personal.py`
+import `db`; only `ai/router.py` imports `ai.personal`. Modules in `ai/`
+import no other first-party module except as listed in
+`tests/test_z_ai_boundary.py`. Task builders (`ai/tasks/`) import
 only the standard library and `ai.registry`. Nothing outside `ai/` imports
 `ai.transport` or `ai.adapters`. `ai/boundary.py` decides a provider's address
 class (private or hosted) and uses no household import. Provider URLs stay under `ai/`, and AI key names (`GEMINI_API_KEY`,

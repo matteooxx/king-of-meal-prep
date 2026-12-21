@@ -341,6 +341,8 @@ class ContextFloorTests(CrudCase):
                                 context_tokens_set=figure)
         c = self.candidate(p)
         for task in ai.registered_tasks():
+            if task.needs:  # the shortest blocks are empty (Router.context_floor)
+                task = task.with_context({n: "" for n in task.needs})
             for rung in R.OPENAI_COMPAT.rungs:
                 run = R._Run(task, self.smallest(task), 0.0, 2.0)
                 if self.router._output_budget(run, c, rung) is None:
@@ -561,7 +563,7 @@ class PagesAndScriptsTests(unittest.TestCase):
 
     def test_entry_points_offer_the_path_without_ai(self):
         recipes = source("static/js/recipes.js")
-        self.assertIn('king.aiTask("recipe_generate")', recipes)
+        self.assertIn("king.generateTask()", recipes)  # R3.6: the task the route runs
         self.assertIn('king.aiTask("recipe_import_page")', recipes)
         self.assertIn("option.disabled = !ready", recipes)
         self.assertIn('$("genGoBtn").disabled = !ready', recipes)
@@ -575,7 +577,7 @@ class PagesAndScriptsTests(unittest.TestCase):
         self.assertNotRegex(app_js, r"new Error\([^)]*`HTTP \$\{")
 
     def test_the_service_worker_cache_is_bumped(self):
-        self.assertRegex(source("static/sw.js"), r'^const CACHE = "king-static-v15";')
+        self.assertRegex(source("static/sw.js"), r'^const CACHE = "king-static-v16";')
 
 
 if __name__ == "__main__":
