@@ -41,8 +41,11 @@
   `ai.run` and every DRIVEN_ROUTES route through the Flask test client,
   each sending route at least once; no sentinel reaches a hosted request.
   A registered fake personal task returns `local_ai_required` with zero
-  hosted requests while the hosted fake is up. R2.3 (local provider) adds
-  the other half: sentinels do appear in the local body.
+  hosted requests while the hosted fake is up. R2.5: the same run over a
+  hosted OpenAI-compatible provider (a live hosted path since R2.5): every
+  generic task and every sending route, no sentinel in its requests.
+  Release 3 (local provider) adds the other half: sentinels do appear in
+  the local body.
 
 No network. Generic example data only (docs/PUBLIC-GIT.md)."""
 from __future__ import annotations
@@ -63,6 +66,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _db_guard import data_dir  # noqa: E402  (tests/_db_guard.py)
+from _fake_dns import FakeDns  # noqa: E402  (tests/_fake_dns.py)
 
 _ROOT = data_dir()  # refuses a DB_PATH outside the temporary directory
 os.environ.setdefault("SECRET_KEY", "unit-test-secret-key-not-for-production")
@@ -129,18 +133,23 @@ AI_PRIVATE_ATTRS = frozenset({"_transport", "_gemini", "transport", "adapters"})
 # reason. Provider hosts have no allow-list: none is needed outside ai/.
 KEY_NAME_ALLOW = {
     "app.py": ({"GEMINI_API_KEY", r"AI_PROVIDER_\d+_API_KEY", "AI_PROVIDER_<n>_API_KEY",
-                "AI_PROVIDER_NOT_FOUND", "ai_provider_patch", "ai_provider_test"},
+                "AI_PROVIDER_NOT_FOUND", "ai_provider_patch", "ai_provider_test",
+                "ai_provider_create", "ai_provider_delete", "ai_provider_order"},
                "the AI key source (_ai_key), the log-redaction regex and its "
                "comment; the provider-route sentence and route function names"),
     "config.py": ({"GEMINI_API_KEY"}, "reads GEMINI_API_KEY from the environment"),
-    "settings.py": ({"GEMINI_API_KEY"}, "the app.env keys Settings may edit and mask"),
+    "settings.py": ({"GEMINI_API_KEY", "AI_PROVIDER_<n>_API_KEY", "AI_PROVIDER_"},
+                    "the app.env names of the provider keys it writes "
+                    "(provider_key_name, R2.4)"),
+    "data_portability.py": ({"ai_provider_"},
+                            "the settings_kv prefix of per-provider rows (the "
+                            "context figure) left out of the portable export"),
     "app.env.example": ({"GEMINI_API_KEY"}, "documents the GEMINI_API_KEY line of app.env"),
     "scripts/init-local-env.py": ({"GEMINI_API_KEY"}, "writes the empty GEMINI_API_KEY line"),
     "scripts/smoke-api.py": ({"GEMINI_API_KEY"}, "checks a saved key is never echoed"),
-    "static/js/settings.js": ({"GEMINI_API_KEY", "sec_GEMINI_API_KEY"},
-                              "the Settings key field (sent to /api/settings/env)"),
-    "static/js/wizard.js": ({"GEMINI_API_KEY"}, "the setup wizard's key field"),
-    "templates/setup.html": ({"GEMINI_API_KEY"}, "the setup wizard's key input"),
+    "static/js/settings.js": ({"GEMINI_API_KEY"},
+                              "names Gemini's app.env key line in the provider "
+                              "card's notes (keys go through /api/ai/providers)"),
 }
 
 KEY_NAME_RE = re.compile(
@@ -432,13 +441,14 @@ def fence(root: Path, *, key_name_allow=None, ai_outside=None) -> list[Violation
 # into the AI layer. A new one must be reviewed (and app.py routes using it
 # are AI routes). app is the root: importing app alone does not make a
 # module a gateway. scripts/smoke-api.py imports ai.router itself (REASONS,
-# to check the fixed sentences) and defines no routes.
+# to check the fixed sentences) and defines no routes. scripts/check-ai-provider.py
+# (manual, R2.7) calls ai.run, ai.available and ai.AIUnavailable only.
 # Because app is the root, a module that imports app to reach the AI layer
 # (e.g. a future jobs.py calling _translate_recipe_in_background) is not
 # listed here: such an entry point outside the app needs its own review,
 # since the canary covers registered tasks and app routes and hooks only.
 AI_GATEWAYS = frozenset({"app", "recipes.ai_import", "i18n.translate",
-                         "scripts.smoke-api"})
+                         "scripts.smoke-api", "scripts.check-ai-provider"})
 
 # Every app.py route that reaches the AI layer; the canary drives each.
 DRIVEN_ROUTES = frozenset({
@@ -451,7 +461,9 @@ DRIVEN_ROUTES = frozenset({
     ("GET", "/api/ai/providers"),
     ("PATCH", "/api/ai/providers/<int:provider_id>"),
     ("POST", "/api/ai/providers/<int:provider_id>/test"),
-    ("POST", "/api/settings/test/gemini"),
+    ("POST", "/api/ai/providers"),                  # R2.4 provider CRUD
+    ("DELETE", "/api/ai/providers/<int:provider_id>"),
+    ("POST", "/api/ai/providers/order"),
 })
 # Of those, the routes that send to a provider when it is configured.
 SENDING_ROUTES = frozenset({
@@ -460,7 +472,6 @@ SENDING_ROUTES = frozenset({
     ("POST", "/api/recipes"),
     ("PATCH", "/api/recipes/<int:rid>"),
     ("POST", "/api/ai/providers/<int:provider_id>/test"),
-    ("POST", "/api/settings/test/gemini"),
 })
 
 
@@ -1382,9 +1393,17 @@ class Sent:
                           self.body.decode("utf-8", errors="replace")))
 
 
+COMPAT_HOST = "llm-gw.example"  # tests/_fake_dns.py: *.example is global
+COMPAT_URL = f"https://{COMPAT_HOST}/v1"
+COMPAT_MODELS = ("m-fast", "m-quality")
+COMPAT_KEY = "sk-canary-compat-0123456789"  # fake fixture  gitleaks:allow
+
+
 class HostedGemini:
-    """A hosted Gemini stand-in: records every request (URL, headers, body)
-    and answers a valid reply for each task (countTokens: a pass)."""
+    """A hosted stand-in: records every request (URL, headers, body) and
+    answers a valid reply for each task, as Gemini (countTokens: a pass) or,
+    for an OpenAI-compatible path, as a chat/completions server (GET
+    /models: the canary's models)."""
 
     def __init__(self) -> None:
         self.sent: list[Sent] = []
@@ -1398,6 +1417,11 @@ class HostedGemini:
                                   body))
         if request.url.path.endswith(":countTokens"):
             return streamed(200, {"totalTokens": 1})
+        if request.url.path.endswith("/models"):
+            return streamed(200, {"object": "list",
+                                  "data": [{"id": m} for m in COMPAT_MODELS]})
+        if request.url.path.endswith("/chat/completions"):
+            return self.chat(json.loads(body))
         payload = json.loads(body)
         if payload["generationConfig"]["responseSchema"]["type"] == "ARRAY":
             user = payload["contents"][0]["parts"][0]["text"]
@@ -1409,6 +1433,22 @@ class HostedGemini:
             "candidates": [{"content": {"parts": [{"text": json.dumps(value)}]},
                             "finishReason": "STOP"}],
             "usageMetadata": {"promptTokenCount": 11, "candidatesTokenCount": 22},
+        })
+
+
+    @staticmethod
+    def chat(payload: dict) -> httpx.Response:
+        schema = payload["response_format"]["json_schema"]
+        if schema["name"] == "translate_terms":  # its root array is wrapped
+            user = payload["messages"][-1]["content"]
+            terms = json.loads(user.split("\n", 1)[1])
+            value = {"result": [f"voce {i}" for i in range(len(terms))]}
+        else:
+            value = GENERATED
+        return streamed(200, {
+            "choices": [{"index": 0, "finish_reason": "stop",
+                         "message": {"role": "assistant", "content": json.dumps(value)}}],
+            "usage": {"prompt_tokens": 11, "completion_tokens": 22},
         })
 
 
@@ -1450,7 +1490,7 @@ class Canary(unittest.TestCase):
             return real_client(*args, **{**kwargs, "transport": transport})
         for patcher in (mock.patch.object(httpx, "Client", any_client),
                         mock.patch.object(R, "_default",
-                                          R.Router(keys=R._configured_key,
+                                          R.Router(resolver=FakeDns(), keys=R._configured_key,
                                                    http_transport=transport))):
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -1606,13 +1646,19 @@ class Canary(unittest.TestCase):
             "accept_incomplete_nutrition": True,
         })
         # Status, activity, providers, a provider change, the manual tests.
-        for path in ("/api/ai/status", "/api/ai/usage", "/api/ai/providers",
-                     "/api/llm/budget"):
+        for path in ("/api/ai/status", "/api/ai/usage", "/api/ai/providers"):
             self.drive("GET", path)
         self.drive("PATCH", f"/api/ai/providers/{gemini.id}", {"enabled": True})
         self.assertTrue(self.drive("POST", f"/api/ai/providers/{gemini.id}/test", {})["ok"])
-        self.assertTrue(self.drive("POST", "/api/settings/test/gemini", {})["ok"])
-        self.assertTrue(self.drive("POST", "/api/settings/test/gemini", {"key": KEY})["ok"])
+        # Provider CRUD (R2.4): add, reorder, edit, delete; nothing is sent.
+        created = self.drive("POST", "/api/ai/providers", {
+            "kind": "openai_compat", "label": "Home server",
+            "base_url": "http://10.0.0.1:8080/v1", "models": {"fast": "assistant"},
+            "context_tokens": 8192, "key": "sk-canary-0123456789"}, expect=201)["provider"]  # fake fixture  gitleaks:allow
+        ids = [p["id"] for p in self.get("/api/ai/providers")["providers"]]
+        self.drive("POST", "/api/ai/providers/order", {"ids": list(reversed(ids))})
+        self.drive("PATCH", f"/api/ai/providers/{created['id']}", {"key": None})
+        self.drive("DELETE", f"/api/ai/providers/{created['id']}")
 
         self.assertLessEqual(DRIVEN_ROUTES, set(self.driven))
         for route in sorted(DRIVEN_ROUTES):
@@ -1627,6 +1673,58 @@ class Canary(unittest.TestCase):
         self.assertIn(f"{GENERIC_MARKER} squash soup", bodies)  # generic: allowed
         self.assertIn("roasted leek halves", bodies)
         self.assertNoLeak()
+
+    def test_a_hosted_openai_compat_provider_gets_no_household_data(self):
+        # R2.5: openai_compat is a live hosted path. Gemini off, a hosted
+        # OpenAI-compatible provider with a key: every generic task and
+        # every route that sends goes to it, and no sentinel does.
+        gemini = next(p for p in store.providers(enabled_only=False) if p.kind == "gemini")
+        store.update_provider(gemini.id, {"enabled": False})
+        compat = store.create_provider({
+            "kind": "openai_compat", "label": "Internet AI", "base_url": COMPAT_URL,
+            "models": {"fast": COMPAT_MODELS[0], "quality": COMPAT_MODELS[1]},
+            "daily_caps": {"fast": 1000, "quality": 1000}}, resolver=FakeDns())
+        self.assertEqual(compat.address_class, "hosted")
+        name = app_settings.provider_key_name("openai_compat", compat.id)
+        app_settings.set_env({name: COMPAT_KEY})
+        self.addCleanup(app_settings.set_env, {name: ""})
+
+        for task in sorted(self.generic_tasks()):
+            with self.subTest(task):
+                result = ai.run(task, **SAMPLE_INPUTS[task])
+                self.assertEqual((result.provider_kind, result.locality),
+                                 ("openai_compat", "hosted"))
+        self.url_adapter = flask_app.url_map.bind("localhost")
+        self.driven = {}
+        proposal = self.drive("POST", "/api/recipes/generate",
+                              {"prompt": SAMPLE_INPUTS["recipe_generate"]["request"]})["proposal"]
+        self.assertEqual(proposal["name"], GENERATED["name"])
+        with mock.patch("app.recipes_scrape.scrape", return_value=None), \
+                mock.patch.object(ai_import, "_fetch_main",
+                                  return_value=SAMPLE_INPUTS["recipe_import_page"]["page_text"]):
+            self.assertTrue(self.drive("POST", "/api/recipes/from-url",
+                                       {"url": "https://recipes.example/chickpea-stew"})["used_llm"])
+        self.drive("POST", "/api/recipes", {
+            "name": "Charred kabocha bowl", "ingredients": ["300 g charred kabocha wedges"],
+            "steps": ["Roast the squash."], "accept_incomplete_nutrition": True}, expect=201)
+        self.drive("PATCH", "/api/recipes/1", {
+            "ingredients": ["2 roasted leek halves"], "accept_incomplete_nutrition": True})
+        self.assertTrue(self.drive("POST", f"/api/ai/providers/{compat.id}/test", {})["ok"])
+        for route in SENDING_ROUTES:
+            with self.subTest(route=route):
+                self.assertGreater(self.driven.get(route, 0), 0)  # not vacuous
+
+        self.assertTrue(self.hosted.sent, "the canary sent nothing: vacuous")
+        self.assertEqual({httpx.URL(s.url).host for s in self.hosted.sent}, {COMPAT_HOST})
+        bodies = "\n".join(s.text() for s in self.hosted.sent)
+        for inputs in SAMPLE_INPUTS.values():  # the recorder sees the bodies
+            for value in inputs.values():
+                for item in value if isinstance(value, list) else [value]:
+                    self.assertIn(json.dumps(item)[1:-1], bodies)
+        self.assertIn("Charred kabocha bowl", bodies)
+        self.assertIn(f"{GENERIC_MARKER} squash soup", bodies)  # generic: allowed
+        self.assertIn(f"authorization: Bearer {COMPAT_KEY}", bodies)
+        self.assertEqual(self.leaks(), [])
 
     # -- the personal task
 

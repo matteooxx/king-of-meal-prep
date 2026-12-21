@@ -1,12 +1,16 @@
-"""The router: eligibility, order, breaker, deadlines, concurrency (final
-plan §3.1, §3.2, §3.4, §3.7; Release 1 step 6).
+"""The router: eligibility, order, breaker, deadlines, concurrency, the
+per-attempt address check, the structured-output ladder and the size check
+before sending (final plan §3.1, §3.2, §3.3, §3.4, §3.7; Release 1 step 6,
+Release 2 steps 3 and 5).
 
     Router(...).run(task, inputs) -> AIResult       blocking, deadline-bound
     Router(...).available(task) -> Availability     no network I/O
     Router(...).reset_breaker(provider_id)          a manual Test passed
     Router(...).test_provider(provider_id, key=None) the manual Test (§3.2)
     Router(...).provider_state(provider)            breaker view for Settings
+    Router(...).rung(provider)                      its structured-output rung
     default_router()                                what `ai.run` uses
+    estimate_tokens(prompt_bytes, max_output_tokens) the size check's estimate
 
 A run, in order:
 1. Refuse (RuntimeError, before anything else) inside a db transaction
@@ -17,25 +21,38 @@ A run, in order:
    no endpoint can be verified local for an attempt (§3.3, point 2), so no
    personal prompt is ever built or sent.
 4. Candidates, in the owner's priority order (§3.2): enabled, an adapter
-   for the kind (Release 1: `gemini` only), a key when the kind needs one,
-   a model for the task's role, no boundary violation. None: the run ends
-   `not_configured` without a row (AI is off; nothing to show).
+   for the kind (`gemini`, `openai_compat`), a key when the kind needs one
+   (Gemini; an OpenAI-compatible server gets its key when one is set and
+   none otherwise), a model for the task's role, no boundary violation.
+   None: the run ends `not_configured` without a row (AI is off; nothing
+   to show). Every candidate is tried in turn (automatic fallback): a
+   private server first and a hosted one second, or any other order.
 5. Take one of MAX_IN_FLIGHT process-wide slots (Decision 12). An
    interactive task waits at most BUSY_WAIT_S in all for slots and then
    ends `busy` (a `refused` row); a background task waits within its total
    budget. The total budget (task.total_timeout_s, at most 90 s) runs from
    the start of the run, so every wait counts inside it.
-6. For each candidate: the breaker must admit it; take the provider's slot
-   (1 for a private provider, 2 for a hosted one); then reserve the
-   attempt's write-ahead row (store.reserve, after the slots, so a row is
-   never `started` while its run waits in a queue); then send with the
-   attempt budget min(task.attempt_timeout_s, what is left of the total)
-   and the provider's connect timeout (2 s private, 5 s hosted); parse
-   with the adapter; validate, project and check with the task.
+6. For each candidate: the size check (below) must pass; the breaker must
+   admit it; take the provider's slot, keyed by (provider, class)
+   (1 for a private provider, 2 for a hosted one); classify the
+   provider's endpoint for THIS attempt (below, "Address check"); then
+   reserve the attempt's write-ahead row (store.reserve, after the slots,
+   so a row is never `started` while its run waits in a queue), claiming
+   the locality of this attempt's verdict; then send to the endpoint of
+   this verdict (the transport pins the connection to its addresses) with
+   the attempt budget min(task.attempt_timeout_s, what is left of the
+   total) and the connect timeout of the class (2 s private, 5 s hosted);
+   parse with the adapter; validate, project and check with the task.
 7. A reply that is invalid output (schema, check, or the adapter's
    max_tokens / empty_reply / unexpected_finish) gets one retry on the
-   same provider (Decision 16), then the next provider. Any other failure
-   (`blocked` included) moves to the next provider at once.
+   same provider (Decision 16), then the next provider. Not
+   `context_truncated` (the prompt did not fit: a retry would not fit
+   either), nor `max_tokens` on a request whose output limit was reduced
+   to fit the window (the same request would be cut again): those move on
+   at once. `format_unsupported` (the server
+   refused the structured-output rung) is retried on the same provider one
+   rung lower (Structured-output ladder). Any other failure (`blocked`
+   included) moves to the next provider at once.
 8. The first valid reply is returned as AIResult; its `data` is what the
    task's `accept` returned (validated, projected onto the declared keys,
    checked), never the raw reply.
@@ -60,11 +77,14 @@ db.py), so one starts only with at least RESERVE_WAIT_S + MIN_ATTEMPT_S
 left; what is left is computed again after it, and with less than
 MIN_ATTEMPT_S the reserved row is finished as `timeout` / `no_budget` and
 nothing is sent. A send is bounded by what is left (the transport's
-watchdog; a slow name lookup is the transport's documented exception).
+watchdog; the transport resolves no name: the attempt's lookup came
+before the reservation, bounded by ATTEMPT_LOOKUP_S, see Address check).
 So every reservation and send ends by the deadline, and the worst case of
 a run is the deadline plus ONE row write, which waits at most
-RESERVE_WAIT_S (5 s) and only while another writer holds the lock. The
-writes that can follow the deadline, of which a run makes exactly one:
+RESERVE_WAIT_S (5 s) and only while another writer holds the lock; a run
+that met drift can end up to ATTEMPT_LOOKUP_S - MIN_ATTEMPT_S (1 s) later
+still (Address check: the drift mark). The writes that start after the
+deadline, of which a run makes exactly one:
 - the `ok` finish of a reply that arrived (synchronous, before the result
   is returned; if it fails the answer stands and the row closes as stale);
 - otherwise the finish of the last failed row (store.finish_outcome);
@@ -72,23 +92,127 @@ writes that can follow the deadline, of which a run makes exactly one:
   settles the last failed row in the same transaction
   (store.record_refusal(settle=...)); if that write fails, the failed row
   is left to stale closing rather than written a second time.
+A size-check skip row (store.record_skip) is a write too, but it starts
+only with RESERVE_WAIT_S + MIN_ATTEMPT_S left (the attempt's first budget
+check) and waits at most RESERVE_WAIT_S, so it ends before the deadline.
 Refusals decided before the first attempt are likewise the run's one
 write: `local_ai_required` at once; a busy global slot when the wait for
 it ends (an interactive run's within BUSY_WAIT_S, a background run's by the
 deadline at the latest). `not_configured` writes nothing.
 
+Address check (§3.3, Release 2 step 3). Every attempt, Gemini's included,
+classifies the provider's endpoint URL (the stored base URL; Gemini's
+fixed API base) with ai.boundary.classify_url, after the provider slot and
+before the reservation, with a name lookup of at most ATTEMPT_LOOKUP_S:
+- a Classification of the stored class: the attempt goes on with it. Its
+  class gives the reservation's locality claim (hosted, or private / local
+  with the owner's confirmation bound to the URL) and the connect timeout,
+  and the Classification itself is the endpoint the transport pins to and
+  checks a personal prompt against (never a value re-read from the row);
+- a Classification of another class, or boundary.Refused: drift. The
+  provider gets `boundary_violation_at` (store.mark_boundary_violation,
+  persisted, so it survives a restart), nothing is reserved or sent, and
+  the run moves on. A private provider is never re-classified as hosted:
+  only a passing manual Test that computes the stored class again, or an
+  edit of the URL (store.set_base_url), clears the mark. A Gemini host
+  answered with a private address (a DNS blocker in IP mode) is drift too:
+  the key and prompt never go to the blocker's address;
+- boundary.Unresolvable (NXDOMAIN, SERVFAIL, lookup timeout, 0.0.0.0 / ::
+  only or next to real addresses): a failed lookup, never drift. The
+  breaker records a connect failure (open CONNECT_OPEN_S); nothing is
+  reserved or sent. Except 'busy' (MAX_PENDING_LOOKUPS lookups already
+  hang in this process): local contention, not the provider's fault, so
+  the provider is skipped for this run (`busy`) and the breaker is left
+  alone.
+The lookup counts in the total budget: it starts only with RESERVE_WAIT_S
++ MIN_ATTEMPT_S left, ATTEMPT_LOOKUP_S is below that sum (so it always ends
+before the deadline), and the reservation is decided on what is left
+after it. The drift mark is one row write, made whatever the budget (the
+mark must not be lost: without it a name that changes back would be used
+again silently). It starts after the lookup, so with at least
+RESERVE_WAIT_S + MIN_ATTEMPT_S - ATTEMPT_LOOKUP_S (4 s) left, and waits at
+most RESERVE_WAIT_S for SQLite's lock: it can end at most ATTEMPT_LOOKUP_S
+- MIN_ATTEMPT_S (1 s) past the deadline, and only under lock contention.
+Only the run's last attempt can do so (every later attempt starts only
+with RESERVE_WAIT_S + MIN_ATTEMPT_S left); the one write that may start
+after the deadline (Budget) then follows it. So a run that met drift
+ends by the deadline + (ATTEMPT_LOOKUP_S - MIN_ATTEMPT_S) + RESERVE_WAIT_S
+at worst.
+
+Structured-output ladder (§3.2; an adapter with `rungs`: openai_compat's
+json_schema -> json_object -> prompt). An attempt uses the rung this
+router remembers for the provider, the best one at first. A reply refused
+as `format_unsupported` on a rung that has a lower one steps down: the
+lower rung is remembered for the provider (and its fingerprint, so any
+settings change starts again at the top) for the life of the process (a
+run only ever goes down: it ends within the number of rungs whatever
+another run writes into that memory), and the same provider is tried
+again at once. The refusal is not a failure for the breaker: the server
+answered, so, like any proper answer, it closes the breaker and resets the
+consecutive-failure count. `format_unsupported` on the LAST rung
+(the prompt rung sends no response_format, so a server naming it is
+echoing the request) is recorded as `bad_request`: a `failure` for the
+breaker, so a server that echoes every request still trips it. A rung
+the server accepted is not re-checked; each step down is one attempt row.
+
+Size check and output budget (owner decisions 2026-12-15, "Controllo
+nell'app" and "Riduci la riserva"). A provider with a context figure
+(store.Provider.context_tokens: the owner's, else 4096 for a private
+provider; a hosted one has none and is not checked) gets a request only
+when the prompt and a useful answer can fit it. Ollama behind an
+OpenAI-compatible API cuts an over-long prompt silently and reports the
+cut length, so the reply could not show it (ai/adapters/openai_compat.py,
+"Context window"). The prompt is estimate_tokens(prompt_size, 0) of the
+built request (the adapter's prompt_size, else the whole body); the room
+is the figure minus that.
+- An adapter that can set the request's output limit (`reduces_output`:
+  openai_compat) is sent max_tokens = min(task.max_output_tokens, room),
+  when the room is at least the task's output_floor(inputs) (its
+  min_output_tokens: 768 for a page import, 1024 for generation, and for
+  translation a figure that grows with the terms); with less room the
+  provider is skipped. So an 8,000-character page fits a 4096 window with
+  about 940 output tokens.
+- Any other adapter (Gemini, which has no figure unless the owner sets
+  one) always sends task.max_output_tokens, so it needs room for all of it.
+The estimate counts about 35 % more prompt tokens than Step 0 measured, so
+the room computed is smaller than the real one: a request never asks for
+more than the window can take, at the price of a smaller budget than
+needed. A reply cut at a REDUCED limit (finish "length" -> max_tokens) is
+a length failure like context_truncated: no Decision-16 retry (the same
+request would be cut again), next provider. The adapter's context rule
+stays valid with a reduced limit: prompt + completion tokens above the
+figure still means the window overflowed. Not yet verified (R2.7 golden
+run): whether Ollama's /v1 keeps num_predict (max_tokens) inside num_ctx
+when it cuts a prompt, i.e. whether a reduced max_tokens also lets more of
+the prompt through. The check is pure computation, made before the
+breaker, the slot and the address lookup: a provider that is too small is skipped
+without a breaker count and without a lookup, and the skip is recorded as
+a `refused` row of that provider with error_code `context_truncated` and
+locality 'none' (never counted; AI activity shows the owner which
+provider could not take the text, and why). The run goes on with the next
+provider. When the length was the only obstacle (every provider too small,
+answered `context_truncated`, or cut at a reduced limit; none held by its
+breaker, busy, capped or out of budget), the run ends `too_long`, whose
+sentence says the text is too long for the AI that is set up (no "Try
+again.").
+
 Breaker (§3.2, C6 / Decision 6), lazy and in memory, per provider, one per
 process (each Gunicorn worker keeps its own): the classes of
-`ai.adapters.CODES`. `connect`: open CONNECT_OPEN_S. `failure`: open
-FAILURE_OPEN_S after FAILURE_THRESHOLD in a row. When the open time is over
+`ai.adapters.CODES`. A failed lookup of a private-only run opens it like a
+connect failure: the run ends `local_ai_offline` after one lookup, and
+the next run inside the open time makes no lookup and no connect.
+`connect`: open CONNECT_OPEN_S. `failure`: open FAILURE_OPEN_S after
+FAILURE_THRESHOLD in a row. When the open time is over
 the next call is the single probe (half-open); its success closes the
 breaker, its failure opens it again. `misconfigured`: open until the
 provider's settings change or a manual Test passes (reset_breaker).
 "Settings change" is a change of the provider's fingerprint: kind, base
-URL, address class, models, the row's `updated_at`, and a digest of its key
-(kept in memory only). An answer that is unusable but proper (invalid
-output, `blocked`) proves the provider alive: it closes the breaker and
-resets the count, like a success.
+URL, address class, models, the context figure in force, the row's
+`updated_at`, and a digest of its key (kept in memory only). An answer
+that is unusable but proper (invalid output, `blocked`, a rung refused as
+`format_unsupported`) proves the provider alive: it closes the breaker
+and resets the count of consecutive failures, like a success. A size-check
+skip sends nothing and is never recorded by the breaker.
 
 Errors (§3.4, Decision 14): only AIUnavailable with a fixed reason and one
 fixed sentence written here (after the caller-bug checks of steps 1-2, an
@@ -98,7 +222,10 @@ provider codes are logged and stored, never returned; no provider or
 exception text is ever logged, stored or raised.
 
 Keys (owner decision on R1.6: injection). A Router takes `keys`, a
-callable Provider -> key or None. The default router asks the source set
+callable Provider -> key or None, asked for every provider: a kind that
+needs a key (Gemini) is not eligible without one; any other kind sends its
+key when one is set (an OpenAI-compatible server: `Authorization: Bearer`)
+and no key otherwise. The default router asks the source set
 by `configure(key_source=...)`, which app.py calls at start-up with its
 settings reader (so `ai/` never imports `settings`); until then the source
 returns None and `ai.run` answers `not_configured`. The key is stripped; a
@@ -110,15 +237,24 @@ text.
 Import fence (§3.3): this module imports no household module (`db`, `app`,
 `settings`, ...); the db is reached only through `ai.store`.
 
-Manual Test (§3.2, R1.8). `test_provider(id, key=None)` sends the
-adapter's probe (Gemini: countTokens for each distinct model the provider
-has, a fixed text) through the same transport rules (`trust_env=False`, no
-redirects, bounded body, timeouts; TEST_TOTAL_S for the whole Test). It is
+Manual Test (§3.2, R1.8). `test_provider(id, key=None)` classifies the
+endpoint as an attempt does (Address check; a lookup of at most
+boundary.LOOKUP_TIMEOUT_S): Unresolvable -> `unresolvable`; drift ->
+`boundary_violation` (persisted as for an attempt) and no probe. Then it
+sends the adapter's probe (Gemini: countTokens for each distinct model the
+provider has, a fixed text; openai_compat: one GET {base}/models that must
+list every model the provider has) to that endpoint through the same transport
+rules (pinned, `trust_env=False`, no redirects, bounded body, timeouts;
+TEST_TOTAL_S for the whole Test, the lookup included). A pass that
+computed the stored class clears the provider's `boundary_violation_at`
+(store.clear_boundary_violation, whatever key was tested: the mark is
+about the address). It is
 not a task run: no `ai_calls` row, no slot, no cap, and the breaker is
 bypassed (the Test is how the owner checks a provider the breaker holds
-open). `key` None tests the saved key; a key typed in the wizard can be
-given instead (Release 1 keeps `/api/settings/test/gemini`, §3.8). A pass
-with the saved key resets the provider's breaker (clears `misconfigured`).
+open). `key` None tests the saved key; another key can be given instead
+(Release 1's `/api/settings/test/gemini` did, for a key typed in the
+wizard; removed in 4.0.0, the routes test saved keys only). A pass with
+the saved key resets the provider's breaker (clears `misconfigured`).
 The outcome is a TestOutcome with a fixed code (an `ai.adapters.CODES` key
 or one of TEST_CODES) and the HTTP status number; nothing from the reply
 or an exception is kept. A failing key source is logged at most once per
@@ -138,22 +274,26 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from types import MappingProxyType
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Mapping, Sequence
 
 from errors import UserMessage
 
+from ai import boundary as _boundary
 from ai import registry as _registry
 from ai import store
 from ai import transport as _transport
 from ai.adapters import HTTPRequest, ProviderError, Reply
 from ai.adapters import gemini as _gemini
+from ai.adapters import openai_compat as _openai_compat
 from ai.registry import PERSONAL, InvalidOutput, Task
 from ai.transport import Timeouts
 
 __all__ = [
     "AIResult",
     "AIUnavailable",
+    "ATTEMPT_LOOKUP_S",
     "Adapter",
+    "AttemptSpec",
     "Availability",
     "BUSY_WAIT_S",
     "Breaker",
@@ -164,7 +304,10 @@ __all__ = [
     "FAILURE_THRESHOLD",
     "MAX_IN_FLIGHT",
     "MIN_ATTEMPT_S",
+    "OPENAI_COMPAT",
     "PER_PROVIDER_IN_FLIGHT",
+    "PROMPT_BYTES_PER_TOKEN",
+    "PROMPT_OVERHEAD_TOKENS",
     "REASONS",
     "RESERVE_WAIT_S",
     "KEY_WARNING_INTERVAL_S",
@@ -176,6 +319,7 @@ __all__ = [
     "available",
     "configure",
     "default_router",
+    "estimate_tokens",
     "run",
 ]
 
@@ -198,9 +342,18 @@ KEY_WARNING_INTERVAL_S = 300.0
 TEST_TOTAL_S = 15.0
 # test_provider outcomes besides "ok" and the ai.adapters.CODES keys.
 TEST_CODES = frozenset({"not_found", "unsupported", "no_key", "no_model",
-                        "internal_error"})
+                        "internal_error", "unresolvable", "boundary_violation",
+                        # R2.5, a model-list probe (openai_compat): the list
+                        # answered without one of the provider's models; or
+                        # the server has no model list at the base URL (404)
+                        "model_not_found", "bad_base_url"})
 # Decision 16: one retry on the same provider after invalid output.
 RETRIES_ON_INVALID_OUTPUT = 1
+# §3.3, R2.3: the longest an attempt waits for its endpoint's name lookup
+# (the save-time lookup waits boundary.LOOKUP_TIMEOUT_S). Below RESERVE_WAIT_S
+# + MIN_ATTEMPT_S, the budget an attempt needs to start, so a lookup begun
+# then still ends before the deadline (module docstring, Address check).
+ATTEMPT_LOOKUP_S = 2.0
 # An attempt needs at least MIN_ATTEMPT_S of the total budget to start.
 # RESERVE_WAIT_S: the longest a reservation (or any single row write) can
 # wait for SQLite's write lock: the connection's busy timeout (PRAGMA
@@ -209,6 +362,43 @@ RETRIES_ON_INVALID_OUTPUT = 1
 # refuses a task whose total is below their sum.
 MIN_ATTEMPT_S = _registry.MIN_ATTEMPT_S
 RESERVE_WAIT_S = _registry.RESERVE_WAIT_S
+if not ATTEMPT_LOOKUP_S < RESERVE_WAIT_S + MIN_ATTEMPT_S:  # pragma: no cover
+    raise ImportError("ATTEMPT_LOOKUP_S must stay below an attempt's starting budget")
+
+# The size check before sending (module docstring; owner decision
+# 2026-12-15). A prompt is estimated at one token per PROMPT_BYTES_PER_TOKEN
+# bytes of its UTF-8 text, rounded up, plus PROMPT_OVERHEAD_TOKENS for the
+# chat template (role markers, turn separators); the output limit then gets
+# what is left of the window (module docstring, Size check). Evidence: Step 0 measured the page-import prompt
+# (9,368 characters, almost all ASCII) at 2,316 tokens on the reference
+# model's tokenizer, 4.04 characters per token; 3 bytes per token reads
+# that prompt as 3,123 tokens, a 35 % margin for text that tokenizes worse
+# (other languages, numbers, smaller vocabularies). Counting bytes instead
+# of characters keeps a margin for non-Latin scripts too: a CJK character
+# is 3 bytes, so 1 token, where a large-vocabulary tokenizer spends about
+# one token per character. Never an under-count for ordinary text; it
+# cannot be exact for every tokenizer.
+PROMPT_BYTES_PER_TOKEN = 3
+PROMPT_OVERHEAD_TOKENS = 32
+
+
+def estimate_tokens(prompt_bytes: int, max_output_tokens: int) -> int:
+    """The tokens a request needs in the provider's context window, by the
+    size check's conservative estimate: ceil(prompt_bytes /
+    PROMPT_BYTES_PER_TOKEN) + PROMPT_OVERHEAD_TOKENS + max_output_tokens."""
+    if type(prompt_bytes) is not int or prompt_bytes < 0:
+        raise ValueError("prompt_bytes must be an int >= 0")
+    if type(max_output_tokens) is not int or max_output_tokens < 0:
+        raise ValueError("max_output_tokens must be an int >= 0")
+    return (-(-prompt_bytes // PROMPT_BYTES_PER_TOKEN) + PROMPT_OVERHEAD_TOKENS
+            + max_output_tokens)
+
+# Placeholders for Router.context_floor's requests, which are built and
+# measured, never sent: a model id and key every adapter accepts, and a
+# documentation address (RFC 5737). Neither counts in the prompt size.
+_FLOOR_MODEL = "model"
+_FLOOR_KEY = "key"
+_FLOOR_BASE_URL = "http://192.0.2.1/v1"
 
 # §3.1: each reason with one fixed sentence written in this codebase.
 REASONS: Mapping[str, str] = MappingProxyType({
@@ -222,11 +412,23 @@ REASONS: Mapping[str, str] = MappingProxyType({
     "cap_reached": "Today's AI limit for this feature has been reached. "
                    "Try again tomorrow.",
     "busy": "AI is busy with other requests. Try again in a moment.",
+    # The size check (or the provider) found the text too long for every
+    # provider that could take the task: trying again would not help.
+    "too_long": "This is too long for the AI that is set up. Use a shorter "
+                "text, or a provider with a larger context in Settings → "
+                "AI providers.",
 })
 
 _INTERNAL_ERROR = "internal_error"
 _NO_BUDGET = "no_budget"
 _INVALID_OUTPUT = "invalid_output"
+_CONTEXT_TRUNCATED = "context_truncated"
+_FORMAT_UNSUPPORTED = "format_unsupported"
+# Not a stored code: how the run counts a reply cut (max_tokens) at an
+# output limit the size check had reduced. A length failure, like
+# context_truncated (the row keeps `max_tokens`).
+_LENGTH_CUT = "max_tokens_reduced"
+_LENGTH_CODES = frozenset({_CONTEXT_TRUNCATED, _LENGTH_CUT})
 
 
 # ------------------------------------------------------------ public types
@@ -285,20 +487,92 @@ class TestOutcome:
 
 
 @dataclass(frozen=True)
+class AttemptSpec:
+    """What an adapter's `prepare` gets for one attempt: the task and its
+    checked inputs, the provider's model for the role, its key (None: no
+    key), its stored base URL, the structured-output rung of this attempt
+    (None for an adapter without a ladder) and the provider's context
+    figure (None: no check), and the output limit of this attempt."""
+
+    task: Task
+    inputs: Mapping[str, Any] = field(repr=False)
+    model: str
+    key: str | None = field(repr=False)
+    base_url: str | None
+    rung: str | None = None
+    context_limit: int | None = None
+    # The output limit to send (None: the task's max_output_tokens); below
+    # it only for an adapter that `reduces_output` (the output budget).
+    max_output_tokens: int | None = None
+
+
+@dataclass(frozen=True)
 class Adapter:
     """How the router drives one provider kind: the adapter's pure request
     builder and reply parser (ai/adapters), its error refiner for the
-    transport, and its manual-Test probe (builder and parser)."""
+    transport, its manual-Test probe (builder and parser), and the fixed
+    base URL of a kind whose row stores none (Gemini): the URL classified
+    for each attempt instead of the row's base URL.
+
+    A simple kind (Gemini) gives `build` and `parse`. A kind whose request
+    and parser depend on the attempt (openai_compat: the ladder rung, the
+    unwrapping of a wrapped root, the context figure) gives `prepare`
+    instead: AttemptSpec -> (request, parse), and `rungs`, its
+    structured-output ladder best first (module docstring). `probes`
+    replaces the per-model `probe` / `parse_probe` with the whole Test at
+    once: (models, key, base_url) -> [(request, parser)] (openai_compat:
+    one GET /models checked against every model). `prompt_size` (request ->
+    UTF-8 bytes of the prompt text) feeds the size check; without it the
+    whole body is counted. `reduces_output`: `prepare` honours
+    AttemptSpec.max_output_tokens, so the router may send a smaller output
+    limit to fit a provider's window (module docstring, Size check)."""
 
     kind: str
     needs_key: bool
     # (task, checked inputs, model, key, base_url) -> HTTPRequest
-    build: Callable[[Task, Mapping[str, Any], str, str | None, str | None], HTTPRequest]
-    parse: Callable[[Any], Reply]
+    build: Callable[[Task, Mapping[str, Any], str, str | None, str | None],
+                    HTTPRequest] | None = None
+    parse: Callable[[Any], Reply] | None = None
     refine: Callable[[int, Any], str | None] | None = None
     # (model, key, base_url) -> HTTPRequest; None: the kind has no Test
     probe: Callable[[str, str | None, str | None], HTTPRequest] | None = None
     parse_probe: Callable[[Any], None] | None = None
+    fixed_base_url: str | None = None
+    rungs: tuple[str, ...] = ()
+    prepare: Callable[[AttemptSpec], Any] | None = None
+    probes: Callable[[Sequence[str], str | None, str | None], Any] | None = None
+    prompt_size: Callable[[HTTPRequest], int] | None = None
+    reduces_output: bool = False
+
+    def __post_init__(self) -> None:
+        if self.prepare is None and (self.build is None or self.parse is None):
+            raise ValueError("an Adapter needs prepare, or build and parse")
+        if not isinstance(self.rungs, tuple) or any(
+                not isinstance(r, str) or not r for r in self.rungs):
+            raise ValueError("rungs must be a tuple of rung names")
+        if self.rungs and self.prepare is None:
+            raise ValueError("an Adapter with rungs needs prepare")
+        if self.reduces_output and self.prepare is None:
+            raise ValueError("an Adapter that reduces its output needs prepare")
+
+    def prepare_attempt(self, spec: AttemptSpec) -> tuple[HTTPRequest, Callable[[Any], Reply]]:
+        """The request of one attempt and the parser of its reply."""
+        if self.prepare is not None:
+            return self.prepare(spec)
+        return (self.build(spec.task, spec.inputs, spec.model, spec.key, spec.base_url),
+                self.parse)
+
+    def test_probes(self, models: Sequence[str], key: str | None,
+                    base_url: str | None) -> list[tuple[HTTPRequest, Callable[[Any], None]]]:
+        """The manual Test's requests and parsers, in order."""
+        if self.probes is not None:
+            return list(self.probes(tuple(models), key, base_url))
+        return [(self.probe(m, key, base_url), self.parse_probe) for m in models]
+
+    @property
+    def testable(self) -> bool:
+        return self.probes is not None or (
+            self.probe is not None and self.parse_probe is not None)
 
 
 def _gemini_build(task: Task, inputs: Mapping[str, Any], model: str,
@@ -313,9 +587,47 @@ def _gemini_probe(model: str, key: str | None, base_url: str | None) -> HTTPRequ
 
 GEMINI = Adapter(kind="gemini", needs_key=True, build=_gemini_build,
                  parse=_gemini.parse_response, refine=_gemini.error_code,
-                 probe=_gemini_probe, parse_probe=_gemini.parse_probe)
-# Release 1: Gemini only; openai_compat arrives in Release 2 (step 2).
-DEFAULT_ADAPTERS: Mapping[str, Adapter] = MappingProxyType({"gemini": GEMINI})
+                 probe=_gemini_probe, parse_probe=_gemini.parse_probe,
+                 fixed_base_url=_gemini.API_BASE)
+
+
+def _compat_prepare(spec: AttemptSpec) -> tuple[HTTPRequest, Callable[[Any], Reply]]:
+    """openai_compat for one attempt: the request on the attempt's rung,
+    and a parser that unwraps what that rung wrapped and applies the
+    provider's context figure (ai/adapters/openai_compat.py)."""
+    request = _openai_compat.build_task_request(
+        spec.task, spec.inputs, base_url=spec.base_url, model=spec.model,
+        key=spec.key, rung=spec.rung, max_output_tokens=spec.max_output_tokens)
+    unwrap = _openai_compat.wraps(spec.task.schema_for(spec.inputs), spec.rung)
+    limit = spec.context_limit
+
+    def parse(body: Any) -> Reply:
+        return _openai_compat.parse_response(body, unwrap=unwrap, context_limit=limit)
+    return request, parse
+
+
+def _compat_probes(models: Sequence[str], key: str | None,
+                   base_url: str | None) -> list[tuple[HTTPRequest, Callable[[Any], None]]]:
+    """openai_compat's Test: ONE GET {base}/models (free: it generates
+    nothing), whose list must name every model of the provider."""
+    wanted = tuple(models)
+    request = _openai_compat.build_probe_request(base_url=base_url, key=key)
+
+    def parse(body: Any) -> None:
+        _openai_compat.parse_probe(body, wanted)
+    return [(request, parse)]
+
+
+# Decision 17: no native Ollama adapter; a local server is reached through
+# its OpenAI-compatible API. The key is optional (a local server has none).
+OPENAI_COMPAT = Adapter(kind="openai_compat", needs_key=False,
+                        refine=_openai_compat.error_code,
+                        rungs=_openai_compat.RUNGS, prepare=_compat_prepare,
+                        probes=_compat_probes,
+                        prompt_size=_openai_compat.prompt_bytes,
+                        reduces_output=True)
+DEFAULT_ADAPTERS: Mapping[str, Adapter] = MappingProxyType({
+    "gemini": GEMINI, "openai_compat": OPENAI_COMPAT})
 
 
 KeySource = Callable[[store.Provider], "str | None"]
@@ -455,7 +767,7 @@ def _fingerprint(p: store.Provider, key: str | None) -> bytes:
     as part of a digest kept in memory."""
     material = json.dumps(
         [p.kind, p.base_url, p.address_class, dict(p.models), p.updated_at,
-         key or ""],
+         p.context_tokens, key or ""],
         sort_keys=True, ensure_ascii=True,
     ).encode("utf-8")
     return hashlib.sha256(material).digest()
@@ -483,12 +795,14 @@ class _Run:
         # Decision 12: interactive tasks wait BUSY_WAIT_S in all for slots;
         # background tasks wait within their total budget.
         self.busy_until = (started + busy_wait_s) if task.interactive else self.deadline
-        self.attempts = 0                       # rows reserved
+        self.attempts = 0                       # rows written for attempts
         self.sent: list[str] = []               # ai_calls status of each sent attempt
+        self.codes: list[str] = []              # error_code of each sent failed attempt
         self.pending: store.Outcome | None = None  # failed row not yet finished
         self.skipped_busy = False
         self.skipped_cap = False
         self.skipped_other = False
+        self.skipped_too_long = False           # the size check refused a provider
         self.out_of_budget = False
 
 
@@ -496,7 +810,9 @@ class Router:
     """See the module docstring. Every collaborator can be replaced for
     tests: `clock` (monotonic seconds), `send` (ai.transport.send's
     signature), `http_transport` (passed to send), `adapters` (kind ->
-    Adapter), `keys` (Provider -> key), `registry` (task lookup)."""
+    Adapter), `keys` (Provider -> key), `registry` (task lookup),
+    `resolver` (getaddrinfo's signature, for boundary.classify_url; None:
+    socket.getaddrinfo)."""
 
     def __init__(
         self,
@@ -510,19 +826,27 @@ class Router:
         max_in_flight: int = MAX_IN_FLIGHT,
         per_provider: Mapping[str, int] = PER_PROVIDER_IN_FLIGHT,
         busy_wait_s: float = BUSY_WAIT_S,
+        resolver: Callable[..., Any] | None = None,
     ) -> None:
         self._keys = keys
+        self._resolver = resolver
         self._clock = clock
         self._send = send
         self._http_transport = http_transport
         self._adapters = MappingProxyType(dict(adapters))
         self._get_task = _registry.get if registry is None else registry.get
+        self._tasks = _registry.tasks if registry is None else registry.tasks
         self._global = threading.BoundedSemaphore(max_in_flight)
         self._per_provider = MappingProxyType(dict(per_provider))
         self._provider_slots: dict[tuple[int, str], threading.BoundedSemaphore] = {}
         self._slots_lock = threading.Lock()
         self._busy_wait_s = float(busy_wait_s)
         self.breaker = Breaker(clock)
+        # The structured-output ladder: provider id -> (fingerprint, index
+        # into its adapter's rungs) for the process lifetime (module
+        # docstring); a different fingerprint starts at the top again.
+        self._rungs: dict[int, tuple[bytes, int]] = {}
+        self._rungs_lock = threading.Lock()
         # provider id -> clock of the last "key source failed" warning
         self._key_warned: dict[int, float] = {}
         self._key_warned_lock = threading.Lock()
@@ -584,20 +908,87 @@ class Router:
         raise AIUnavailable(reason)
 
     def available(self, task_name: str) -> Availability:
-        """From configuration, stored class and breaker only (§3.4)."""
+        """From configuration, stored class, breaker and today's counts
+        only: no network I/O (§3.4). `provider_label` (the "Sent to:"
+        line, Decision 1) names the provider a run would really try first:
+        the first candidate whose breaker admits a call and that is under
+        its daily cap for the task's role. The task's own daily_cap reached
+        is `offline` / `cap_reached`, as is every admitted candidate being
+        over its cap; otherwise, with none to try, the run's offline
+        reason. (A run's size check depends on its inputs and is not
+        foreseen here.)"""
         task = self._get_task(task_name)
         if task.privacy == PERSONAL:
             return Availability("off", "local_ai_required")
         candidates = self._candidates(task)
         if not candidates:
             return Availability("off", "not_configured")
+        if (task.daily_cap is not _registry.UNLIMITED
+                and store.task_runs_today((task.name,)) >= task.daily_cap):
+            return Availability("offline", "cap_reached")
+        capped = held = False
         for c in candidates:
-            if self.breaker.peek(c.id, c.fingerprint) in ("closed", "half_open"):
-                return Availability("ready", None, c.provider.label)
+            if self.breaker.peek(c.id, c.fingerprint) not in ("closed", "half_open"):
+                held = True
+                continue
+            cap = c.provider.daily_cap(task.role)
+            if cap is not None and store.provider_attempts_today(c.id, task.role) >= cap:
+                capped = True
+                continue
+            return Availability("ready", None, c.provider.label)
+        if capped and not held:
+            return Availability("offline", "cap_reached")
         return Availability("offline", self._offline_reason(candidates))
+
+    def rung(self, p: store.Provider) -> str | None:
+        """The structured-output rung the next attempt at provider `p`
+        would use in this process (None: its kind has no ladder, or no
+        adapter)."""
+        adapter = self._adapters.get(p.kind)
+        if adapter is None or not adapter.rungs:
+            return None
+        return self._rung(p.id, adapter, _fingerprint(p, self._key_for(p)))
+
+    def context_floor(self, kind: str) -> int | None:
+        """The smallest context figure (tokens) a provider of `kind` may be
+        given (R2.6, review #37b): what the size check needs for the
+        shortest request of every registered task, whatever its role (a
+        model can be added for another role later) and on the rung that
+        needs most: the fixed prompt for one-character inputs plus the
+        least output the task may ask for (output_floor when the adapter
+        reduces its output, else max_output_tokens). Below it, Settings
+        would show a task `ready` with "Sent to:" a provider that no
+        request could ever be sent to. Longer inputs may still not fit:
+        that is `too_long`, decided per run. None: no adapter for `kind`.
+        Pure: no I/O; nothing is sent."""
+        adapter = self._adapters.get(kind)
+        if adapter is None:
+            return None
+        need = 0
+        for task in self._tasks():
+            inputs = task.check_inputs({
+                name: (["x"] if spec.type == "text_list" else "x")
+                for name, spec in (task.inputs or {}).items()})
+            floor = (task.output_floor(inputs) if adapter.reduces_output
+                     else task.max_output_tokens)
+            for rung in adapter.rungs or (None,):
+                request, _ = adapter.prepare_attempt(AttemptSpec(
+                    task=task, inputs=inputs, model=_FLOOR_MODEL, key=_FLOOR_KEY,
+                    base_url=_FLOOR_BASE_URL, rung=rung))
+                size = (adapter.prompt_size(request) if adapter.prompt_size is not None
+                        else len(request.body))
+                need = max(need, estimate_tokens(size, floor))
+        return need
 
     def reset_breaker(self, provider_id: int) -> None:
         self.breaker.reset(provider_id)
+
+    @property
+    def resolver(self) -> Callable[..., Any] | None:
+        """The name resolver this router classifies endpoints with (None:
+        socket.getaddrinfo). The provider routes classify a saved base URL
+        with the same one (store.create_provider / update_provider)."""
+        return self._resolver
 
     def provider_state(self, p: store.Provider) -> str:
         """What Settings shows for provider `p` in this worker, without
@@ -611,7 +1002,7 @@ class Router:
             return "unsupported"
         if p.boundary_violation_at is not None:
             return "boundary_violation"
-        key = self._key_for(p) if adapter.needs_key else None
+        key = self._key_for(p)
         if adapter.needs_key and not key:
             return "no_key"
         return self.breaker.peek(p.id, _fingerprint(p, key))
@@ -624,9 +1015,9 @@ class Router:
         if p is None:
             return TestOutcome("not_found")
         adapter = self._adapters.get(p.kind)
-        if adapter is None or adapter.probe is None:
+        if adapter is None or not adapter.testable:
             return TestOutcome("unsupported")
-        saved = self._key_for(p) if adapter.needs_key else None
+        saved = self._key_for(p)
         typed = key.strip() if isinstance(key, str) else None
         use = typed or saved
         if adapter.needs_key and not use:
@@ -638,29 +1029,64 @@ class Router:
                 models.append(m)
         if not models:
             return TestOutcome("no_model")
-        outcome = self._probe(p, adapter, models, use)
-        if outcome.ok and (not adapter.needs_key or use == saved):
-            # Only a pass of what the router will use clears the breaker.
-            self.reset_breaker(p.id)
+        deadline = self._clock() + TEST_TOTAL_S
+        url = self._endpoint_url(p, adapter)
+        try:
+            endpoint = _boundary.classify_url(url, resolver=self._resolver)
+        except _boundary.Unresolvable as e:
+            log.info("ai provider test %s: address not resolved (%s)", p.id, e.code)
+            return TestOutcome("unresolvable")
+        except _boundary.Refused as e:
+            self._mark_drift(p, f"refused {e.code}", None)
+            return TestOutcome("boundary_violation")
+        if endpoint.address_class != p.address_class:
+            self._mark_drift(p, "class changed", None)
+            return TestOutcome("boundary_violation")
+        outcome = self._probe(p, adapter, models, use, endpoint, deadline)
+        if outcome.ok:
+            if p.boundary_violation_at is not None:
+                # §3.3: a passing Test that computed the stored class again.
+                if store.clear_boundary_violation(p.id, base_url=p.base_url,
+                                                  address_class=endpoint.address_class):
+                    log.warning("ai provider %s: boundary violation cleared by a "
+                                "passing Test", p.id)
+            if use == saved:
+                # Only a pass of what the router will use clears the breaker.
+                self.reset_breaker(p.id)
         log.info("ai provider test %s: %s", p.id, outcome.code)
         return outcome
 
     def _probe(self, p: store.Provider, adapter: Adapter, models: list[str],
-               key: str | None) -> TestOutcome:
-        deadline = self._clock() + TEST_TOTAL_S
-        connect = CONNECT_TIMEOUT_S[p.address_class]
+               key: str | None, endpoint: _boundary.Classification,
+               deadline: float) -> TestOutcome:
+        connect = CONNECT_TIMEOUT_S[endpoint.address_class]
         try:
-            for model in models:
+            for request, parse in adapter.test_probes(models, key, p.base_url):
                 left = deadline - self._clock()
                 if left < MIN_ATTEMPT_S:
                     return TestOutcome("timeout")
-                request = adapter.probe(model, key, p.base_url)
-                body = self._send(request, privacy=_registry.GENERIC,
-                                  timeouts=Timeouts(connect=min(connect, left),
-                                                    read=left, total=left),
-                                  refine=adapter.refine,
-                                  transport=self._http_transport)
-                adapter.parse_probe(body)
+                try:
+                    body = self._send(request, privacy=_registry.GENERIC,
+                                      timeouts=Timeouts(connect=min(connect, left),
+                                                        read=left, total=left),
+                                      endpoint=endpoint,
+                                      refine=adapter.refine,
+                                      transport=self._http_transport)
+                except ProviderError as e:
+                    if (adapter.probes is not None and e.code == "misconfigured"
+                            and e.http_status == 404):
+                        # GET {base}/models not found: the base URL is not
+                        # the API's (e.g. without its /v1).
+                        return TestOutcome("bad_base_url", 404)
+                    raise
+                try:
+                    parse(body)
+                except ProviderError as e:
+                    if e.code == "misconfigured":
+                        # A reply that came (HTTP 200) without a model of
+                        # the provider: the model list does not name it.
+                        return TestOutcome("model_not_found", 200)
+                    raise
         except ProviderError as e:
             return TestOutcome(e.code, e.http_status)
         except Exception as exc:  # a bug, or a key the client cannot send
@@ -682,11 +1108,11 @@ class Router:
             model = p.model(task.role)
             if not model:
                 continue
-            key = None
-            if adapter.needs_key:
-                key = self._key_for(p)
-                if not key:
-                    continue
+            # Every kind gets its key when one is set; a kind that needs one
+            # is not eligible without it.
+            key = self._key_for(p)
+            if adapter.needs_key and not key:
+                continue
             out.append(_Candidate(p, adapter, model, key, _fingerprint(p, key)))
         return out
 
@@ -721,6 +1147,137 @@ class Router:
     def _offline_reason(candidates: list[_Candidate]) -> str:
         return "local_ai_offline" if all(c.private for c in candidates) else "all_failed"
 
+    @staticmethod
+    def _endpoint_url(p: store.Provider, adapter: Adapter) -> str | None:
+        """The URL classified for an attempt: the kind's fixed base (Gemini)
+        or the row's base URL."""
+        return adapter.fixed_base_url if adapter.fixed_base_url else p.base_url
+
+    def _mark_drift(self, p: store.Provider, what: str, run: _Run | None) -> None:
+        """Persist drift for provider `p` (module docstring, Address
+        check). A failed write is logged (class name only); nothing is sent
+        either way, and the next attempt classifies again."""
+        where = f"ai run {run.run_id}: provider" if run is not None else "ai provider"
+        log.warning("%s %s: boundary violation (%s); nothing sent", where, p.id, what)
+        try:
+            store.mark_boundary_violation(p.id, base_url=p.base_url,
+                                          address_class=p.address_class)
+        except Exception as exc:
+            log.error("%s %s: boundary violation not recorded (%s)", where, p.id,
+                      type(exc).__name__)
+
+    def _verify(self, run: _Run, c: _Candidate
+                ) -> tuple[_boundary.Classification | None, bool]:
+        """This attempt's verdict on `c`'s endpoint (module docstring,
+        Address check): (the Classification, False) to go on, or (None,
+        whether the breaker was recorded) when nothing may be sent."""
+        url = self._endpoint_url(c.provider, c.adapter)
+        try:
+            verdict = _boundary.classify_url(url, resolver=self._resolver,
+                                             lookup_timeout=ATTEMPT_LOOKUP_S)
+        except _boundary.Unresolvable as e:
+            if e.code == "busy":
+                run.skipped_busy = True
+                log.warning("ai run %s: provider %s skipped, name lookups busy",
+                            run.run_id, c.id)
+                return None, False
+            self.breaker.record(c.id, c.fingerprint, "connect")
+            run.skipped_other = True
+            log.warning("ai run %s: provider %s address not resolved (%s); "
+                        "nothing sent", run.run_id, c.id, e.code)
+            return None, True
+        except _boundary.Refused as e:
+            run.skipped_other = True
+            self._mark_drift(c.provider, f"refused {e.code}", run)
+            return None, False
+        if verdict.address_class != c.provider.address_class:
+            run.skipped_other = True
+            self._mark_drift(c.provider, "class changed", run)
+            return None, False
+        return verdict, False
+
+    # -- the structured-output ladder and the size check
+
+    def _rung(self, provider_id: int, adapter: Adapter, fingerprint: bytes) -> str | None:
+        """The rung the next attempt at this provider uses: the one
+        remembered for its fingerprint, else the best (module docstring)."""
+        if not adapter.rungs:
+            return None
+        with self._rungs_lock:
+            remembered = self._rungs.get(provider_id)
+        index = remembered[1] if remembered and remembered[0] == fingerprint else 0
+        return adapter.rungs[min(index, len(adapter.rungs) - 1)]
+
+    @staticmethod
+    def _has_lower_rung(adapter: Adapter, rung: str | None) -> bool:
+        return rung is not None and rung in adapter.rungs \
+            and adapter.rungs.index(rung) + 1 < len(adapter.rungs)
+
+    def _step_down(self, run: _Run, c: _Candidate, rung: str) -> None:
+        """`rung` was refused by `c`: remember the next one down for the
+        process (never back up: a concurrent run may be further down)."""
+        lower = c.adapter.rungs.index(rung) + 1
+        with self._rungs_lock:
+            remembered = self._rungs.get(c.id)
+            current = remembered[1] if remembered and remembered[0] == c.fingerprint else 0
+            self._rungs[c.id] = (c.fingerprint, max(current, lower))
+        log.info("ai run %s: provider %s refused structured output %s; using %s",
+                 run.run_id, c.id, rung, c.adapter.rungs[lower])
+
+    def _spec(self, run: _Run, c: _Candidate, rung: str | None,
+              max_output_tokens: int | None = None) -> AttemptSpec:
+        return AttemptSpec(task=run.task, inputs=run.inputs, model=c.model,
+                           key=c.key, base_url=c.provider.base_url, rung=rung,
+                           context_limit=c.provider.context_tokens,
+                           max_output_tokens=max_output_tokens)
+
+    def _output_budget(self, run: _Run, c: _Candidate, rung: str | None) -> int | None:
+        """The size check and output budget (module docstring): the output
+        limit this attempt sends, or None when `c`'s context figure cannot
+        hold the prompt and a useful answer (skip `c`). Pure: no I/O. A
+        request the adapter cannot build is left to the attempt, which
+        reports it in its place (after the breaker and the address)."""
+        task = run.task
+        limit = c.provider.context_tokens
+        if limit is None:
+            return task.max_output_tokens
+        try:
+            request, _ = c.adapter.prepare_attempt(self._spec(run, c, rung))
+        except ProviderError:
+            return task.max_output_tokens
+        size = (c.adapter.prompt_size(request) if c.adapter.prompt_size is not None
+                else len(request.body))
+        room = limit - estimate_tokens(size, 0)
+        if c.adapter.reduces_output:
+            floor = task.output_floor(run.inputs)
+            if room >= floor:
+                return min(task.max_output_tokens, room)
+        else:
+            floor = task.max_output_tokens
+            if room >= floor:
+                return floor
+        log.warning("ai run %s: provider %s skipped: about %d tokens of prompt and "
+                    "at least %d of answer, its context holds %d; nothing sent",
+                    run.run_id, c.id, limit - room, floor, limit)
+        return None
+
+    def _record_skip(self, run: _Run, c: _Candidate, code: str) -> None:
+        """The row of a provider skipped before anything was sent (the size
+        check): `refused`, locality 'none', never counted. It does not
+        settle the run's pending failed row (that stays counting until the
+        next reservation, §3.7). A failed write is logged, never fatal."""
+        try:
+            store.record_skip(run_id=run.run_id, attempt=run.attempts + 1,
+                              task=run.task.name, role=run.task.role,
+                              privacy=run.task.privacy, provider_id=c.id,
+                              provider_kind=c.provider.kind, model=c.model,
+                              error_code=code)
+        except Exception as exc:
+            log.warning("ai run %s: skip of provider %s not recorded (%s)",
+                        run.run_id, c.id, type(exc).__name__)
+            return
+        run.attempts += 1
+
     def _provider_slot(self, c: _Candidate) -> threading.BoundedSemaphore:
         cls = c.provider.address_class
         with self._slots_lock:
@@ -744,17 +1301,47 @@ class Router:
 
     def _try_candidates(self, run: _Run, candidates: list[_Candidate]) -> AIResult:
         for c in candidates:
-            for _ in range(1 + RETRIES_ON_INVALID_OUTPUT):
-                result, status = self._attempt(run, c)
+            retries = RETRIES_ON_INVALID_OUTPUT
+            # The lowest rung this run may use at `c`: it only goes down, so
+            # the ladder ends within len(rungs) steps whatever the shared
+            # memory says (another run may have replaced it meanwhile, e.g.
+            # with a newer fingerprint).
+            floor = 0
+            while True:
+                rung = self._rung(c.id, c.adapter, c.fingerprint)
+                if rung is not None and c.adapter.rungs.index(rung) < floor:
+                    rung = c.adapter.rungs[floor]
+                result, status, code = self._attempt(run, c, rung)
                 if result is not None:
                     return result
-                if status != _INVALID_OUTPUT:
-                    break  # anything but invalid output: next provider
+                if code == _FORMAT_UNSUPPORTED and self._has_lower_rung(c.adapter, rung):
+                    # The ladder (module docstring): the same provider, one
+                    # rung lower; bounded by the number of rungs.
+                    self._step_down(run, c, rung)
+                    floor = c.adapter.rungs.index(rung) + 1
+                    continue
+                if status == _INVALID_OUTPUT and code not in _LENGTH_CODES and retries > 0:
+                    retries -= 1  # Decision 16: once more on the same provider
+                    continue
+                break  # anything else: next provider
             if run.out_of_budget:
                 break
         raise _Stop(self._final_reason(run, candidates))
 
     def _final_reason(self, run: _Run, candidates: list[_Candidate]) -> str:
+        # `too_long` when the length was the only obstacle: every provider
+        # was too small for the size check, answered context_truncated or
+        # was cut at a reduced output limit
+        # (a step down the ladder on the way does not count against it: that
+        # provider answered, and its lower rung did not fit).
+        too_long_only = (
+            (run.skipped_too_long or any(c in _LENGTH_CODES for c in run.codes))
+            and all(code in _LENGTH_CODES or code == _FORMAT_UNSUPPORTED
+                    for code in run.codes)
+            and not (run.skipped_busy or run.skipped_cap or run.skipped_other
+                     or run.out_of_budget))
+        if too_long_only:
+            return "too_long"
         if not run.sent:
             if run.skipped_busy:
                 return "busy"
@@ -765,44 +1352,62 @@ class Router:
             return "invalid_output"
         return self._offline_reason(candidates)
 
-    def _attempt(self, run: _Run, c: _Candidate) -> tuple[AIResult | None, str | None]:
-        """One attempt at `c`. Returns (result, None) on success, (None,
-        status) after a sent attempt failed, (None, None) when nothing was
-        sent. Raises _Stop to end the run."""
+    def _attempt(self, run: _Run, c: _Candidate, rung: str | None
+                 ) -> tuple[AIResult | None, str | None, str | None]:
+        """One attempt at `c` on structured-output `rung`. Returns (result,
+        None, None) on success, (None, status, error_code) after a sent
+        attempt failed or the size check refused `c` (status None), (None,
+        None, None) when nothing was sent for another reason. Raises _Stop
+        to end the run."""
         if run.deadline - self._clock() < RESERVE_WAIT_S + MIN_ATTEMPT_S:
             run.out_of_budget = True
-            return None, None
+            return None, None, None
+        budget = self._output_budget(run, c, rung)
+        if budget is None:
+            # Before the breaker, the slot and the lookup: no count, no I/O
+            # but the skip's row (which this budget check left room for).
+            run.skipped_too_long = True
+            self._record_skip(run, c, _CONTEXT_TRUNCATED)
+            return None, None, _CONTEXT_TRUNCATED
         gate = self.breaker.admit(c.id, c.fingerprint)
         if gate is None:
             run.skipped_other = True
-            return None, None
+            return None, None, None
         recorded = False
         try:
             slot = self._provider_slot(c)
             if not self._acquire(slot, run):
                 run.skipped_busy = True
-                return None, None
+                return None, None, None
             try:
                 remaining = run.deadline - self._clock()
                 if remaining < RESERVE_WAIT_S + MIN_ATTEMPT_S:
                     # Not enough for the reservation's worst wait plus an
                     # attempt: reserve nothing.
                     run.out_of_budget = True
-                    return None, None
+                    return None, None, None
+                endpoint, recorded = self._verify(run, c)
+                if endpoint is None:
+                    return None, None, None
+                if run.deadline - self._clock() < RESERVE_WAIT_S + MIN_ATTEMPT_S:
+                    # The lookup took what the reservation needed.
+                    run.out_of_budget = True
+                    return None, None, None
+                locality = _locality(endpoint, c.provider)
                 try:
-                    request = c.adapter.build(run.task, run.inputs, c.model, c.key,
-                                              c.provider.base_url)
+                    request, parse = c.adapter.prepare_attempt(
+                        self._spec(run, c, rung, budget))
                 except ProviderError as e:  # a key or model id that cannot be valid
                     self.breaker.record(c.id, c.fingerprint, e.breaker)
                     recorded = True
                     run.skipped_other = True
                     log.warning("ai run %s: provider %s not usable (%s)",
                                 run.run_id, c.id, e.code)
-                    return None, None
+                    return None, None, None
                 reserving = self._clock()
-                call_id = self._reserve(run, c)
+                call_id = self._reserve(run, c, locality)
                 if call_id is None:
-                    return None, None
+                    return None, None, None
                 # The reservation may have waited for SQLite's write lock (up
                 # to its busy timeout): the attempt gets only what is left.
                 remaining = run.deadline - self._clock()
@@ -813,20 +1418,23 @@ class Router:
                     run.out_of_budget = True
                     log.warning("ai run %s: no budget left after reserving at "
                                 "provider %s; nothing sent", run.run_id, c.id)
-                    return None, None
-                status, recorded_now, result = self._exchange(run, c, call_id, request,
-                                                              remaining)
+                    return None, None, None
+                status, code, recorded_now, result = self._exchange(
+                    run, c, call_id, request, parse, rung, remaining, endpoint,
+                    locality, reduced=budget < run.task.max_output_tokens)
                 recorded = recorded_now
-                return result, status
+                return result, status, code
             finally:
                 slot.release()
         finally:
             if gate == Breaker.PROBE and not recorded:
                 self.breaker.release(c.id, c.fingerprint)
 
-    def _reserve(self, run: _Run, c: _Candidate) -> int | None:
+    def _reserve(self, run: _Run, c: _Candidate, locality: str) -> int | None:
         """The attempt's write-ahead row, settling the run's previous failed
-        attempt in the same transaction. None: skip this provider."""
+        attempt in the same transaction. `locality` is this attempt's
+        verdict (_locality), which store.reserve checks against the stored
+        row. None: skip this provider."""
         p = c.provider
         try:
             call_id = store.reserve(
@@ -838,7 +1446,7 @@ class Router:
                 provider_id=p.id,
                 provider_kind=p.kind,
                 base_url=p.base_url,
-                locality=p.locality,
+                locality=locality,
                 model=c.model,
                 task_cap=run.task.daily_cap,
                 settle=run.pending,
@@ -872,31 +1480,47 @@ class Router:
         return call_id
 
     def _exchange(self, run: _Run, c: _Candidate, call_id: int,
-                  request: HTTPRequest, remaining: float
-                  ) -> tuple[str | None, bool, AIResult | None]:
-        """Send, parse, accept. Returns (status, breaker recorded, result).
-        The row `call_id` is finished here when ok, else left to the run
-        as `pending` (finished by the next reservation or the run's end)."""
+                  request: HTTPRequest, parse: Callable[[Any], Reply],
+                  rung: str | None, remaining: float,
+                  endpoint: _boundary.Classification, locality: str,
+                  reduced: bool = False
+                  ) -> tuple[str | None, str | None, bool, AIResult | None]:
+        """Send, parse, accept. Returns (status, error_code, breaker
+        recorded, result); the error_code of a reply cut at a `reduced`
+        output limit is _LENGTH_CUT (the row keeps `max_tokens`). The row
+        `call_id` is finished here when ok, else left to the run as
+        `pending` (finished by the next reservation or the run's end)."""
         task = run.task
         began = self._clock()
         attempt_s = min(float(task.attempt_timeout_s), remaining)
         timeouts = Timeouts.for_attempt(
-            attempt_s, connect_s=CONNECT_TIMEOUT_S[c.provider.address_class])
+            attempt_s, connect_s=CONNECT_TIMEOUT_S[endpoint.address_class])
         reply: Reply | None = None
         try:
             body = self._send(request, privacy=task.privacy, timeouts=timeouts,
-                              refine=c.adapter.refine,
+                              endpoint=endpoint, refine=c.adapter.refine,
                               transport=self._http_transport)
-            reply = c.adapter.parse(body)
+            reply = parse(body)
             data = task.parse(reply.text, run.inputs)
         except ProviderError as e:
+            if e.code == _FORMAT_UNSUPPORTED and not self._has_lower_rung(c.adapter, rung):
+                # No rung below (the prompt rung names no response_format):
+                # an echoing server, or a rejection the ladder cannot fix.
+                # A plain bad request, counted by the breaker (module
+                # docstring, Structured-output ladder).
+                e = ProviderError("bad_request", http_status=e.http_status,
+                                  input_tokens=e.input_tokens,
+                                  output_tokens=e.output_tokens)
             if reply is None:  # the adapter refused a reply that arrived
                 in_t, out_t = e.input_tokens, e.output_tokens
             else:
                 in_t, out_t = reply.input_tokens, reply.output_tokens
             self._failed(run, c, call_id, began, e.status, e.code, in_t, out_t)
             self.breaker.record(c.id, c.fingerprint, e.breaker)
-            return e.status, True, None
+            code = e.code
+            if code == "max_tokens" and reduced:
+                code = run.codes[-1] = _LENGTH_CUT  # a length failure (docstring)
+            return e.status, code, True, None
         except InvalidOutput as e:
             code = ("check_" if isinstance(e, _registry.CheckFailed) else "schema_") + e.reason
             # An adapter's parse may raise it too (no Reply yet: no tokens).
@@ -904,7 +1528,7 @@ class Router:
                          None if reply is None else reply.input_tokens,
                          None if reply is None else reply.output_tokens)
             self.breaker.record(c.id, c.fingerprint, None)  # it answered
-            return _INVALID_OUTPUT, True, None
+            return _INVALID_OUTPUT, code, True, None
         except BaseException:
             # A bug or an interrupt: the row is still finished (by _settle).
             self._failed(run, c, call_id, began, "error", _INTERNAL_ERROR,
@@ -920,13 +1544,13 @@ class Router:
                          duration_ms=_ms(now - began))
         except Exception:  # the answer stands; the row closes as stale
             log.warning("ai run %s: row %s could not be finished", run.run_id, call_id)
-        return "ok", True, AIResult(
+        return "ok", None, True, AIResult(
             data=data,
             task=task.name,
             privacy=task.privacy,
             provider_label=c.provider.label,
             provider_kind=c.provider.kind,
-            locality=c.provider.locality,
+            locality=locality,
             model=c.model,
             run_id=run.run_id,
             duration_ms=_ms(now - run.started),
@@ -936,6 +1560,7 @@ class Router:
                 status: str, code: str, input_tokens: int | None,
                 output_tokens: int | None) -> None:
         run.sent.append(status)
+        run.codes.append(code)
         run.pending = store.Outcome(
             call_id, status, error_code=code,
             input_tokens=input_tokens, output_tokens=output_tokens,
@@ -976,6 +1601,16 @@ class Router:
         self._record_refusal(run, reason)
         log.info("ai run %s task %s refused: %s", run.run_id, run.task.name, reason)
         raise AIUnavailable(reason)
+
+
+def _locality(endpoint: _boundary.Classification, p: store.Provider) -> str:
+    """The `ai_calls.locality` of an attempt, from this attempt's verdict:
+    'hosted', or for a private endpoint 'local' when the owner confirmed
+    the provider for the URL it has (store.Provider.confirmed), else
+    'private'. store.reserve compares it with the stored row."""
+    if endpoint.address_class != _boundary.PRIVATE:
+        return "hosted"
+    return "local" if p.confirmed else "private"
 
 
 def _is_lock_error(e: sqlite3.OperationalError) -> bool:

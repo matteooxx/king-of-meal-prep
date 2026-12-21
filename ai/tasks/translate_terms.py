@@ -70,6 +70,18 @@ ENTRY_MAX = 200  # display_name_it and name_it are capped at 200 as well
 # over ENTRY_MAX (decision B).
 ENTRY_CEILING = 1000
 
+
+def min_output_tokens(inputs: Mapping[str, Any]) -> int:
+    """The output this call needs (R2.5, "Riduci la riserva"): the reply is
+    one translation per term, so it grows with the input. Estimated as the
+    terms' UTF-8 bytes plus 4 per term (quotes, comma, space), times 1.5
+    (Italian runs longer than English; margin), at 3 bytes per token, plus
+    16 for the array and its wrapper. A provider whose window cannot hold
+    that is skipped for this chunk (too long), never sent a cut-short
+    budget; the router clamps it to max_output_tokens."""
+    size = sum(len(t.encode("utf-8")) + 4 for t in inputs["terms"])
+    return -(-size // 2) + 16  # ceil(size * 1.5 / 3) + 16
+
 SYSTEM = (
     "Translate these cooking ingredient names from English to Italian. "
     "Reply with ONLY a JSON array of strings, same length and order as "
@@ -157,6 +169,7 @@ TASK = register(Task(
     build=build,
     check=check,
     max_output_tokens=2048,  # the 3.1 Gemini client's generationConfig
+    min_output_tokens=min_output_tokens,  # grows with the terms
     attempt_timeout_s=30,    # the 3.1 Gemini client's timeout
     total_timeout_s=90,
     # Bounded by the provider's fast cap (today 1,200 a day), §3.5.

@@ -14,10 +14,12 @@ Public surface:
     get(key) -> any            — reads overlay → app.env → kv → ""
     set_env(values: dict)      — in-process only, app.env-shaped keys
     persist_env(values: dict)  — writes app.env + marker (returns bool)
+    provider_key_name(kind, id) / is_provider_key_name(name) / valid_key(v)
+    set_provider_key(name, value|None) — an AI provider key (or its removal)
+                                 through persist_env, then set_env
     kv_get(key)                — direct DB read (no overlay)
     kv_set(key, value)         — DB write, is_default=False
     kv_reset(key)              — DB write back to KV_DEFAULTS, is_default=True
-    public_view()              — full settings as the UI sees them
 """
 from __future__ import annotations
 
@@ -37,17 +39,64 @@ ENV_PATH = config.APP_ENV_PATH
 MARKER_PATH = config.ENV_MARKER_PATH
 _LOCK_PATH = ENV_PATH + ".lock"
 
-# Keys exposed via /api/settings (env section). Anything not in this list
-# is not user-editable from the UI even if present in app.env.
-MANAGED_ENV_KEYS: tuple[str, ...] = (
-    "GEMINI_API_KEY",
-)
-SECRET_ENV_KEYS: frozenset[str] = frozenset({
-    "GEMINI_API_KEY",
-})
+# AI provider keys (plan §3.2, C2): the Gemini provider's key is
+# GEMINI_API_KEY; every other provider's is AI_PROVIDER_<n>_API_KEY, where
+# <id> is its ai_providers id (AUTOINCREMENT: never reused, Decision 8).
+GEMINI_KEY_NAME = "GEMINI_API_KEY"
+_PROVIDER_KEY_NAME_RE = re.compile(r"AI_PROVIDER_[1-9][0-9]{0,18}_API_KEY\Z")
+# A key as written to app.env: printable ASCII without whitespace, quotes
+# (' " `), '#', '$' or a backslash, which Compose's env_file parsing could
+# read differently (comments, interpolation, escapes; plan §5).
+MAX_KEY_LENGTH = 4096
+_KEY_FORBIDDEN = frozenset("'\"`#$\\")
+KEY_INVALID = ("The key may contain only printable characters without spaces, "
+               "quotes, #, $ or backslashes.")
 
 _overlay: dict[str, str] = {}
 _lock = threading.Lock()
+
+
+def provider_key_name(kind: str, provider_id: int) -> str:
+    """The app.env name of an AI provider's key: GEMINI_API_KEY for the
+    Gemini provider, AI_PROVIDER_<n>_API_KEY for any other."""
+    if kind == "gemini":
+        return GEMINI_KEY_NAME
+    if type(provider_id) is not int or provider_id < 1:
+        raise ValueError("provider_id must be a positive int")
+    return f"AI_PROVIDER_{provider_id}_API_KEY"
+
+
+def is_provider_key_name(name: object) -> bool:
+    """True for GEMINI_API_KEY and AI_PROVIDER_<n>_API_KEY."""
+    return isinstance(name, str) and (
+        name == GEMINI_KEY_NAME or bool(_PROVIDER_KEY_NAME_RE.match(name)))
+
+
+def valid_key(value: object) -> bool:
+    """A key that may be written to app.env: 1..MAX_KEY_LENGTH printable
+    ASCII characters (0x21-0x7E) other than quotes, '#', '$' and '\\'.
+    Callers strip surrounding whitespace first."""
+    return (isinstance(value, str) and 1 <= len(value) <= MAX_KEY_LENGTH
+            and all("!" <= ch <= "~" and ch not in _KEY_FORBIDDEN for ch in value))
+
+
+def set_provider_key(name: str, value: str | None) -> bool:
+    """Write an AI provider key to app.env (persist_env: flock, mode 0600,
+    every other line kept) and, once written, to the in-process overlay
+    (set_env). `value` None or "" writes the empty line `NAME=`: the key is
+    removed (Decision 8: a deleted provider's line stays, empty). Raises
+    ValueError(KEY_INVALID) for a value valid_key refuses, ValueError for a
+    name that is not a provider key name; nothing is written then. Returns
+    False, and changes nothing in memory, when the file write failed."""
+    if not is_provider_key_name(name):
+        raise ValueError("not an AI provider key name")
+    value = value or ""
+    if value and not valid_key(value):
+        raise ValueError(KEY_INVALID)
+    if not persist_env({name: value}):
+        return False
+    set_env({name: value})
+    return True
 
 
 def get(key: str) -> str:
@@ -64,23 +113,6 @@ def set_env(values: dict[str, str]) -> None:
     with _lock:
         for k, v in values.items():
             _overlay[k] = v or ""
-
-
-def public_view() -> dict[str, dict]:
-    """Render every managed env key for the Settings UI.
-
-    Secrets become {"set": bool, "length": int} so the actual value never
-    round-trips through the browser. Plain values come back as
-    {"value": "..."} for prefilling form inputs.
-    """
-    out: dict[str, dict] = {}
-    for k in MANAGED_ENV_KEYS:
-        v = get(k)
-        if k in SECRET_ENV_KEYS:
-            out[k] = {"set": bool(v), "length": len(v)}
-        else:
-            out[k] = {"value": v}
-    return out
 
 
 def persist_env(values: dict[str, str]) -> bool:

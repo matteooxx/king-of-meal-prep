@@ -10,14 +10,16 @@ The Check of R1 step 7, one test each (names start with test_check_):
   the requests fail with not_configured and never use up the daily cap);
 - the 6th successful generation in a day answers the cap_reached sentence;
 - grep finds no import of the deleted llm module (test_check_grep_...);
-- the key-test route never echoes upstream text.
+- the key Test (POST /api/ai/providers/<id>/test since 4.0.0) never
+  echoes upstream text.
 
 Also: the key wiring of app.py (ai.configure), the fence hardening of
 recipe_import_page (look-alikes included), the projection of results and
 the URL import's field mapping and normalisation (owner decision A), the
 limiters (hourly windows, the JSON 429 body), the key-test route's logging,
-the start-up housekeeping, and the /api/llm/budget alias (moved here from
-the deleted tests/test_z_ai_shim.py).
+and the start-up housekeeping. (The /api/llm/budget alias and the
+/api/settings/test/gemini route went in 4.0.0, R2.6: their removal is in
+tests/test_z_ai_settings_cards.py.)
 
 A fake Gemini behind httpx.MockTransport under the real router and
 transport; no network. Generic example data only (docs/PUBLIC-GIT.md)."""
@@ -36,6 +38,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _db_guard import data_dir  # noqa: E402  (tests/_db_guard.py)
+from _fake_dns import FakeDns  # noqa: E402  (tests/_fake_dns.py)
 
 _ROOT = data_dir()  # refuses a DB_PATH outside the temporary directory
 os.environ.setdefault("SECRET_KEY", "unit-test-secret-key-not-for-production")
@@ -209,7 +212,7 @@ class CallSiteTestCase(unittest.TestCase):
         limiter.reset()
         self.addCleanup(limiter.reset)
         self.gemini = FakeGemini()
-        self.router = R.Router(keys=R._configured_key,
+        self.router = R.Router(resolver=FakeDns(), keys=R._configured_key,
                                http_transport=httpx.MockTransport(self.gemini))
         patcher = mock.patch.object(R, "_default", self.router)
         patcher.start()
@@ -739,19 +742,27 @@ class KeyWiringTests(CallSiteTestCase):
                     self.assertEqual(ai.available(task).state, "ready")
 
     def test_a_key_saved_in_settings_works_at_once(self):
+        gemini = next(p for p in app_module.ai_store.providers(enabled_only=False)
+                      if p.kind == "gemini")
         with mock.patch.object(R, "_default", None):
             response = self.client.patch(
-                "/api/settings/secrets", json={"GEMINI_API_KEY": KEY},
+                f"/api/ai/providers/{gemini.id}", json={"key": KEY},
                 headers=self.headers)
             self.assertEqual(response.status_code, 200, response.get_data(as_text=True))
             self.assertEqual(ai.available("recipe_generate").state, "ready")
 
     def test_only_the_gemini_provider_gets_the_gemini_key(self):
         self.set_key()
-        gemini = mock.Mock(kind="gemini")
-        other = mock.Mock(kind="openai_compat")
+        gemini = mock.Mock(kind="gemini", id=1)
+        other = mock.Mock(kind="openai_compat", id=7)
         self.assertEqual(app_module._ai_key(gemini), KEY)
-        self.assertIsNone(app_module._ai_key(other))
+        # R2.4: any other provider reads its own AI_PROVIDER_<n>_API_KEY.
+        self.assertFalse(app_module._ai_key(other))
+        own = "sk-call-sites-own-key-0123"  # fake fixture  gitleaks:allow
+        app_settings.set_env({"AI_PROVIDER_7_API_KEY": own})
+        self.addCleanup(app_settings.set_env, {"AI_PROVIDER_7_API_KEY": ""})
+        self.assertEqual(app_module._ai_key(other), own)
+        self.assertEqual(app_module._ai_key(gemini), KEY)
 
     def test_generation_uses_the_saved_key(self):
         self.set_key()
@@ -769,8 +780,9 @@ class KeyWiringTests(CallSiteTestCase):
 
 
 class KeyTestRouteTests(CallSiteTestCase):
-    """The deprecated /api/settings/test/gemini (plan §3.8; the wizard is
-    unchanged in Release 1). Since R1.8 it runs the AI layer's manual Test
+    """The Gemini key Test: POST /api/ai/providers/<id>/test with the saved
+    key (the deprecated /api/settings/test/gemini, which also took a typed
+    key, went in 4.0.0). It runs the AI layer's manual Test
     (ai.router.Router.test_provider: Gemini countTokens through
     ai/transport.py) and answers app.py's fixed sentences."""
 
@@ -785,9 +797,15 @@ class KeyTestRouteTests(CallSiteTestCase):
     }
     OK_REPLY = {"totalTokens": 1}
 
-    def probe(self, handler, body=None, *, reset_limit=True):
+    def gemini_id(self) -> int:
+        return next(p.id for p in app_module.ai_store.providers(enabled_only=False)
+                    if p.kind == "gemini")
+
+    def probe(self, handler, key=KEY, *, reset_limit=True):
+        """Test the Gemini provider with `key` saved (None: no key)."""
         if reset_limit:  # the route allows 10 tests an hour
             limiter.reset()
+        self.set_key(key or "")
         real = httpx.Client
         self.client_kwargs = []
 
@@ -795,8 +813,7 @@ class KeyTestRouteTests(CallSiteTestCase):
             self.client_kwargs.append(dict(kwargs))
             return real(*args, **{**kwargs, "transport": httpx.MockTransport(handler)})
         with mock.patch.object(httpx, "Client", factory):
-            return self.post("/api/settings/test/gemini",
-                             {"key": KEY} if body is None else body)
+            return self.post(f"/api/ai/providers/{self.gemini_id()}/test", {})
 
     def test_the_probe_ignores_proxy_settings_from_the_environment(self):
         self.probe(lambda request: streamed(200, self.OK_REPLY))
@@ -852,7 +869,7 @@ class KeyTestRouteTests(CallSiteTestCase):
         with self.assertLogs(level="DEBUG") as logs:
             response = self.probe(lambda request: sent.append(request) or
                                   streamed(200, self.OK_REPLY),
-                                  body={"key": "AIzaTEST-cl\u00e9-key"})
+                                  key="AIzaTEST-cl\u00e9-key")
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.get_json(),
                          {"ok": False, "message": "Key invalid. Check the key and try again."})
@@ -864,9 +881,10 @@ class KeyTestRouteTests(CallSiteTestCase):
         def boom(*args, **kwargs):
             raise RuntimeError(f"unexpected failure for key {KEY}")
         limiter.reset()
+        self.set_key()
         with mock.patch.object(self.router, "_send", boom), \
                 self.assertLogs(level="DEBUG") as logs:
-            response = self.post("/api/settings/test/gemini", {"key": KEY})
+            response = self.post(f"/api/ai/providers/{self.gemini_id()}/test", {})
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.get_json(),
                          {"ok": False, "message": "Key test failed. Check the key and try again."})
@@ -936,32 +954,23 @@ class KeyTestRouteTests(CallSiteTestCase):
                 response = self.probe(lambda request: streamed(status, upstream))
                 self.assertEqual(response.get_json(), {"ok": False, "message": message})
 
-    def test_no_key_typed_or_saved(self):
+    def test_no_key_saved(self):
         sent = []
-        response = self.probe(lambda request: sent.append(request), body={})
+        response = self.probe(lambda request: sent.append(request), key=None)
         self.assertEqual(response.get_json(), {"ok": False, "message": "No key set."})
         self.assertEqual(sent, [])
 
     def test_a_passing_test_of_the_saved_key_resets_the_breaker(self):
-        self.set_key()
-        gemini_id = next(p.id for p in app_module.ai_store.providers(enabled_only=False)
-                         if p.kind == "gemini")
+        gemini_id = self.gemini_id()
         ok = lambda request: streamed(200, self.OK_REPLY)  # noqa: E731
         with mock.patch.object(self.router, "reset_breaker") as reset:
-            response = self.probe(ok, body={})
+            response = self.probe(ok)
             self.assertEqual(response.get_json(),
                              {"ok": True, "message": "Test passed. The key is valid and the models exist."})
             reset.assert_called_once_with(gemini_id)
             reset.reset_mock()
-            # The saved key typed again is the saved key.
-            self.probe(ok, body={"key": KEY})
-            reset.assert_called_once_with(gemini_id)
-            reset.reset_mock()
-            # A typed key that is not the saved one proves nothing about it.
-            self.probe(ok, body={"key": KEY + "-other"})
-            reset.assert_not_called()
             # A failing test of the saved key resets nothing.
-            self.probe(lambda request: httpx.Response(403, json={}), body={})
+            self.probe(lambda request: httpx.Response(403, json={}))
             reset.assert_not_called()
 
     def test_the_google_url_is_gone_from_app_py(self):
@@ -996,39 +1005,6 @@ class LlmGoneTests(unittest.TestCase):
         source = (REPO / "app.py").read_text(encoding="utf-8")
         self.assertNotIn("Interim until R1.7", source)
         self.assertNotIn("schema_prompt", source)
-
-
-# --------------------------------------------------------------- budget alias
-
-
-def add_call(task, model, status, provider_kind="gemini", locality="hosted"):
-    db._conn().execute(
-        "INSERT INTO ai_calls (ts, run_id, attempt, task, role, privacy, "
-        "provider_kind, locality, model, status) VALUES "
-        "(?, ?, 1, ?, 'quality', 'generic', ?, ?, ?, ?)",
-        (datetime.utcnow().isoformat(), f"{task}-{status}", task,
-         provider_kind, locality, model, status),
-    )
-
-
-class BudgetAliasTests(CallSiteTestCase):
-    """Moved unchanged from tests/test_z_ai_shim.py: R1.8 owns the route."""
-
-    def test_budget_alias_keeps_the_llm_calls_shape(self):
-        for status in ("ok", "error", "rate_limited", "timeout",
-                       "invalid_output", "started", "refused"):
-            add_call("recipe_generate", "gemini-2.5-pro", status)
-        add_call("translate_terms", "assistant", "ok",
-                 provider_kind="openai_compat", locality="private")
-        body = self.client.get("/api/llm/budget").get_json()
-        self.assertEqual(set(body), {"today", "week", "month"})
-        for item in body["today"]:
-            self.assertEqual(set(item), {"model", "status", "n", "in_t", "out_t"})
-        self.assertEqual(
-            sorted((item["model"], item["status"], item["n"]) for item in body["today"]),
-            [("gemini-2.5-pro", "error", 3), ("gemini-2.5-pro", "ok", 1),
-             ("gemini-2.5-pro", "rate_limited", 1)],
-        )
 
 
 # ---------------------------------------------------------------- housekeeping

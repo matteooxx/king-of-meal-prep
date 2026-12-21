@@ -13,13 +13,50 @@ sent and is the reservation against the daily caps.
     finish(call_id, status, ...) -> bool
     record_refusal(...) -> int   a final `refused` row (locality 'none'),
                                  never counted
+    record_skip(...) -> int      a `refused` row of one provider skipped
+                                 before anything was sent (the router's
+                                 size check), never counted
     in_transaction() -> bool     the calling thread is inside a db transaction
     close_stale(now=None) -> int  open rows older than STALE_AFTER_S -> error
     prune(now=None) -> int        rows older than RETENTION_DAYS deleted
     housekeeping(now=None)        close_stale, then prune (at start-up)
-    update_provider(id, changes, now=None) -> Provider | None
-                                 the Release 1 Settings edit (enabled,
-                                 priority, models, caps); bumps updated_at
+    update_provider(id, changes, resolver=None, now=None) -> Provider | None
+                                 the Settings edit (label, base URL,
+                                 enabled, priority, models, caps, context
+                                 figure); bumps updated_at
+    create_provider(spec, resolver=None, now=None, before_commit=None)
+                                 -> Provider   a new gemini /
+                                 openai_compat provider; `before_commit`
+                                 writes its key line inside the
+                                 transaction
+    delete_provider(id) -> Provider | None   the row and its context figure
+    reorder_providers(ids, now=None) -> list[Provider]   priorities 1..n
+    classify_base_url(url, resolver=None) -> boundary.Classification
+                                 the save-time verdict on a base URL, or
+                                 InvalidChange('base_url', fixed sentence)
+    set_base_url(id, url, resolver=None, now=None) -> Provider | None
+                                 an edit of the base URL: re-classified,
+                                 confirmation and boundary violation cleared
+    context_kv_key(id) -> str    where a provider's context figure is kept
+
+Provider writes (R2.4). Every write checks the row as it would be stored
+against the hosted-caps rule (§3.4: an enabled hosted provider other than
+Gemini needs a daily cap for every role it has a model for;
+HOSTED_NEEDS_CAPS suggests SUGGESTED_DAILY_CAP). A base URL is classified
+before the transaction (a lookup may wait up to boundary.LOOKUP_TIMEOUT_S)
+and nothing is written when it is refused or does not resolve. Keys are
+never here: they stay in app.env and the caller writes them.
+
+Context figure (R2.4, for R2.5's pre-send size check): schema 9 has no
+column for it, so it is a settings_kv row per provider
+(context_kv_key(id)), written and deleted with the provider in one
+transaction and left out of the portable export. Provider.context_tokens
+is the owner's figure, else DEFAULT_PRIVATE_CONTEXT_TOKENS (4096) for a
+private provider and None (no check) for a hosted one.
+    mark_boundary_violation(id, base_url=, address_class=, now=None) -> bool
+    clear_boundary_violation(id, base_url=, address_class=) -> bool
+                                 drift (§3.3), set by the router at attempt
+                                 time, cleared by a passing manual Test
     activity(now=None) -> dict   AI activity: today / week / month groups
     task_runs_today(tasks, now=None) -> int   runs counted against a cap
     provider_attempts_today(id, role, now=None) -> int   the same, per
@@ -67,16 +104,19 @@ legacy format (naive `datetime.utcnow().isoformat()`) and this module's
 """
 from __future__ import annotations
 
+import json
 import logging
 import re
 import sqlite3
+import unicodedata
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from types import MappingProxyType
-from typing import Mapping, Sequence
+from typing import Callable, Mapping, Sequence
 
 import db  # §3.3 import fence: only ai/personal.py and ai/store.py import db
 
+from ai import boundary as _boundary
 from ai.adapters import STATUSES as _FAILED_STATUSES
 from ai.adapters import gemini as _gemini
 from ai.registry import MAX_TOTAL_TIMEOUT_S, ROLES, UNLIMITED
@@ -93,6 +133,7 @@ __all__ = [
     "Outcome",
     "Provider",
     "REFUSAL_CODES",
+    "SKIP_CODES",
     "RETENTION_DAYS",
     "STALE_AFTER_S",
     "STALE_ERROR_CODE",
@@ -107,7 +148,21 @@ __all__ = [
     "record_refusal",
     "reserve",
     "activity",
+    "BASE_URL_FIXED",
+    "DEFAULT_PRIVATE_CONTEXT_TOKENS",
+    "EDITABLE",
+    "HOSTED_NEEDS_CAPS",
+    "SUGGESTED_DAILY_CAP",
+    "classify_base_url",
+    "clear_boundary_violation",
+    "context_kv_key",
+    "create_provider",
+    "default_context_tokens",
+    "delete_provider",
+    "mark_boundary_violation",
     "provider_attempts_today",
+    "reorder_providers",
+    "set_base_url",
     "task_runs_today",
     "update_provider",
 ]
@@ -129,6 +184,9 @@ FINAL_STATUSES = frozenset({"ok"}) | _FAILED_STATUSES
 # Why a run was refused before any provider was reached (record_refusal):
 # the AIUnavailable reasons that leave a `refused` row (§3.6, §5).
 REFUSAL_CODES = frozenset({"busy", "cap_reached", "local_ai_required"})
+# Why one provider was skipped before anything was sent to it (record_skip):
+# the router's size check found the prompt too long for its context figure.
+SKIP_CODES = frozenset({"context_truncated"})
 # ai_calls.provider_kind and .model of a refusal row (NOT NULL columns; no
 # provider was reached, so there is none).
 NO_PROVIDER_KIND = "none"
@@ -141,11 +199,20 @@ _RUN_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,64}\Z")
 
 _MODEL_COLUMNS = MappingProxyType({r: f"model_{r}" for r in ROLES})
 _CAP_COLUMNS = MappingProxyType({r: f"daily_cap_{r}" for r in ROLES})
+# The context figure of a provider (R2.4) lives in settings_kv, one row per
+# provider under this key (schema 9 is final: no column for it). It is
+# provider-specific, so the portable export leaves these rows out
+# (data_portability.PRIVATE_SETTING_PREFIXES).
+CONTEXT_KV_PREFIX = "ai_provider_"
+CONTEXT_KV_SUFFIX = "_context_tokens"
 _PROVIDER_COLUMNS = (
     "id, kind, label, base_url, address_class, "
     "model_fast, model_quality, model_vision, enabled, priority, "
     "local_confirmed_at, local_confirmed_url, boundary_violation_at, "
-    "daily_cap_fast, daily_cap_quality, daily_cap_vision, updated_at"
+    "daily_cap_fast, daily_cap_quality, daily_cap_vision, updated_at, "
+    "(SELECT value_json FROM settings_kv WHERE key = "
+    f"'{CONTEXT_KV_PREFIX}' || ai_providers.id || '{CONTEXT_KV_SUFFIX}') "
+    "AS context_json"
 )
 
 
@@ -172,6 +239,19 @@ class Provider:
     # Bumped by every settings change to the row; part of what the router's
     # breaker treats as "settings changed" (§3.2, `misconfigured`).
     updated_at: str | None = None
+    # The owner's context figure for this provider (tokens), None when not
+    # set: then context_tokens is the default for its class.
+    context_tokens_set: int | None = None
+
+    @property
+    def context_tokens(self) -> int | None:
+        """The context window the router assumes for this provider (owner
+        decision 2026-12-15: R2.5 refuses to send a prompt that cannot fit):
+        the owner's figure, else DEFAULT_PRIVATE_CONTEXT_TOKENS for a
+        private provider and None (no check) for a hosted one."""
+        if self.context_tokens_set is not None:
+            return self.context_tokens_set
+        return default_context_tokens(self.address_class)
 
     def model(self, role: str) -> str | None:
         return self.models[_role(role)]
@@ -224,7 +304,34 @@ def _provider_from_row(row: sqlite3.Row) -> Provider:
         local_confirmed_url=row["local_confirmed_url"],
         boundary_violation_at=row["boundary_violation_at"],
         updated_at=row["updated_at"],
+        context_tokens_set=_context_from_json(row["context_json"]),
     )
+
+
+def _context_from_json(value: str | None) -> int | None:
+    """A stored context figure, or None when absent or not a valid one (a
+    hand-edited row is ignored, never trusted)."""
+    if value is None:
+        return None
+    try:
+        number = json.loads(value)
+    except (TypeError, ValueError):
+        return None
+    if type(number) is not int or not MIN_CONTEXT_TOKENS <= number <= MAX_CONTEXT_TOKENS:
+        return None
+    return number
+
+
+def default_context_tokens(address_class: str) -> int | None:
+    """The context figure of a provider whose owner set none: 4096 tokens
+    for a private provider (Step 0: Ollama's default window), None for a
+    hosted one (its window is large and the router does not check)."""
+    return DEFAULT_PRIVATE_CONTEXT_TOKENS if address_class == "private" else None
+
+
+def context_kv_key(provider_id: int) -> str:
+    """The settings_kv key holding provider `provider_id`'s context figure."""
+    return f"{CONTEXT_KV_PREFIX}{int(provider_id)}{CONTEXT_KV_SUFFIX}"
 
 
 def providers(*, enabled_only: bool = True) -> list[Provider]:
@@ -619,6 +726,58 @@ def record_refusal(
     return row_id
 
 
+def record_skip(
+    *,
+    run_id: str,
+    attempt: int,
+    task: str,
+    role: str,
+    privacy: str,
+    provider_id: int,
+    provider_kind: str,
+    model: str,
+    error_code: str,
+    now: datetime | None = None,
+) -> int:
+    """Write the row of a provider the router skipped before sending
+    anything to it (R2.5: the size check found the prompt too long for the
+    provider's context figure). Status `refused`, locality 'none' (nothing
+    reached the provider, so the privacy CHECK holds for any task),
+    `error_code` one of SKIP_CODES, with the provider's id, kind and the
+    model it would have used, so AI activity shows which provider could not
+    take the text and why. Never `started`, so never counted against a cap
+    (§3.7). It settles nothing: the run's previous failed row keeps
+    counting until its next reservation. Returns the row's id."""
+    if not isinstance(run_id, str) or not _RUN_ID_RE.match(run_id):
+        raise ValueError("run_id must be 1-64 characters of [A-Za-z0-9_-]")
+    if type(attempt) is not int or attempt < 1:
+        raise ValueError("attempt must be an integer >= 1")
+    role = _role(role)
+    if privacy not in ("generic", "personal"):
+        raise ValueError("privacy must be 'generic' or 'personal'")
+    if error_code not in SKIP_CODES:
+        raise ValueError(f"error_code must be one of {sorted(SKIP_CODES)}")
+    if not isinstance(task, str) or not task:
+        raise ValueError("task must be a non-empty str")
+    if type(provider_id) is not int:
+        raise ValueError("provider_id must be an int")
+    if not isinstance(provider_kind, str) or not provider_kind:
+        raise ValueError("provider_kind must be a non-empty str")
+    if not isinstance(model, str):
+        raise ValueError("model must be a str")
+    at = _utc(now)
+    _require_no_tx()
+    with db.tx() as c:
+        cursor = c.execute(
+            "INSERT INTO ai_calls (ts, run_id, attempt, task, role, privacy, "
+            "provider_id, provider_kind, locality, model, status, error_code) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'none', ?, 'refused', ?)",
+            (_stamp(at), run_id, attempt, task, role, privacy, provider_id,
+             provider_kind, model, error_code),
+        )
+        return int(cursor.lastrowid)
+
+
 # ------------------------------------------------------------- housekeeping
 
 
@@ -656,20 +815,59 @@ def housekeeping(now: datetime | None = None) -> tuple[int, int]:
 
 # ------------------------------------------------------------ settings edit
 
-# Release 1 Settings (R1.8): what PATCH /api/ai/providers/<id> may change.
-EDITABLE = ("enabled", "priority", "models", "daily_caps")
+# What PATCH /api/ai/providers/<id> may change in the row (R1.8: enabled,
+# priority, models, daily_caps; R2.4: label, base_url, context_tokens).
+# The key is not here: it stays in app.env (§3.2, C2).
+EDITABLE = ("label", "base_url", "enabled", "priority", "models", "daily_caps",
+            "context_tokens")
+# What create_provider takes (POST /api/ai/providers, R2.4).
+CREATABLE = ("kind", "label", "base_url", "enabled", "priority", "models",
+             "daily_caps", "context_tokens")
+# Decision 17: no native Ollama adapter; 'ollama' stays in the schema only.
+CREATABLE_KINDS = ("gemini", "openai_compat")
 MAX_PRIORITY = 1000
 MAX_DAILY_CAP = 1_000_000
+# §3.4, owner H8: the daily cap the form suggests for a paid provider.
+SUGGESTED_DAILY_CAP = 50
+MAX_LABEL_LENGTH = 60
+MAX_BASE_URL_LENGTH = 2048
+# The context figure (tokens): Step 0 measured 4096 as Ollama's default
+# window on the reference deployment; the owner sets another figure per
+# provider (e.g. a server with a larger num_ctx).
+DEFAULT_PRIVATE_CONTEXT_TOKENS = 4096
+MIN_CONTEXT_TOKENS = 512
+MAX_CONTEXT_TOKENS = 10_000_000
+GEMINI_LABEL = "Gemini"
 # A model id as stored for any kind: visible ASCII without spaces, quotes,
 # '#', '$', '?', '&' or a backslash; '/' and ':' allowed (an
 # OpenAI-compatible server's "org/model:tag"). Each adapter may be stricter
 # (Gemini: _gemini.valid_model), checked here at save time.
 _MODEL_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,127}\Z")
 
+# Fixed sentences of a refused change (the submitted value is never echoed).
+NOTHING_TO_CHANGE = "Nothing to change."
+EDIT_FIELDS_SENTENCE = ("Only label, base_url, enabled, priority, models, "
+                        "daily_caps and context_tokens can be changed here.")
+CREATE_FIELDS_SENTENCE = ("Only kind, label, base_url, enabled, priority, models, "
+                          "daily_caps and context_tokens can be set here.")
+KIND_SENTENCE = "The kind must be gemini or openai_compat."
+GEMINI_EXISTS = "There is already a Gemini provider."
+LABEL_SENTENCE = (f"The name must be 1 to {MAX_LABEL_LENGTH} characters on one line, "
+                  "without invisible formatting characters.")
+BASE_URL_REQUIRED = "This provider needs an address (base URL)."
+BASE_URL_FIXED = "This provider's address is fixed and cannot be changed."
+HOSTED_NEEDS_CAPS = ("An internet provider needs a daily limit for every role "
+                     f"it has a model for ({SUGGESTED_DAILY_CAP} a day is a good "
+                     "start). Set the limits first.")
+CONTEXT_SENTENCE = (f"Must be a whole number from {MIN_CONTEXT_TOKENS} to "
+                    f"{MAX_CONTEXT_TOKENS}, or empty for the default.")
+ORDER_SENTENCE = "Send the id of every provider exactly once, in the new order."
+
 
 class InvalidChange(ValueError):
-    """update_provider refused a change: `field` names it and `message` is
-    a fixed sentence (the submitted value is never echoed)."""
+    """A provider change or creation was refused: `field` names it and
+    `message` is a fixed sentence (the submitted value is never echoed).
+    Nothing was written."""
 
     def __init__(self, field: str, message: str) -> None:
         self.field = field
@@ -713,6 +911,97 @@ def _role_map(kind: str, name: str, value: object) -> dict[str, object]:
     return out
 
 
+def _label(value: object) -> str:
+    """A display name: stripped, 1..MAX_LABEL_LENGTH characters, no control
+    or format characters (line breaks, bidi overrides, zero-width joiners:
+    two names that look the same must not differ invisibly)."""
+    if not isinstance(value, str):
+        raise InvalidChange("label", LABEL_SENTENCE)
+    label = value.strip()
+    if not 1 <= len(label) <= MAX_LABEL_LENGTH or any(
+            unicodedata.category(ch).startswith("C") for ch in label):
+        raise InvalidChange("label", LABEL_SENTENCE)
+    return label
+
+
+def _enabled(value: object) -> int:
+    if type(value) is not bool:
+        raise InvalidChange("enabled", "Must be true or false.")
+    return 1 if value else 0
+
+
+def _priority(value: object) -> int:
+    if type(value) is not int or not 1 <= value <= MAX_PRIORITY:
+        raise InvalidChange(
+            "priority", f"Must be a whole number from 1 to {MAX_PRIORITY}.")
+    return value
+
+
+def _context(value: object) -> int | None:
+    """A context figure: None (the class default) or an integer in
+    MIN_CONTEXT_TOKENS..MAX_CONTEXT_TOKENS."""
+    if value is None:
+        return None
+    if type(value) is not int or not MIN_CONTEXT_TOKENS <= value <= MAX_CONTEXT_TOKENS:
+        raise InvalidChange("context_tokens", CONTEXT_SENTENCE)
+    return value
+
+
+def _base_url_input(value: object) -> str:
+    """Form input for a base URL: stripped (R2.3 note); missing or blank is
+    BASE_URL_REQUIRED; not a string or too long is the bad_url sentence.
+    Everything else is for classify_base_url."""
+    if value is None:
+        raise InvalidChange("base_url", BASE_URL_REQUIRED)
+    if not isinstance(value, str):
+        raise InvalidChange("base_url", _boundary.REFUSED_SENTENCES["bad_url"])
+    url = value.strip()
+    if not url:
+        raise InvalidChange("base_url", BASE_URL_REQUIRED)
+    if len(url) > MAX_BASE_URL_LENGTH:
+        raise InvalidChange("base_url", _boundary.REFUSED_SENTENCES["bad_url"])
+    return url
+
+
+def _check_hosted_caps(state: Mapping[str, object]) -> None:
+    """§3.4: a hosted provider other than Gemini, when enabled, needs a
+    daily cap for every role it serves (has a model for). Checked on the
+    row as it would be stored, so every path is covered: creating it
+    enabled, enabling it, adding a model, removing a cap, moving its URL to
+    a hosted address. Disabling is always accepted."""
+    if (state["kind"] == "gemini" or state["address_class"] != _boundary.HOSTED
+            or not state["enabled"]):
+        return
+    for role in sorted(ROLES):
+        if state[_MODEL_COLUMNS[role]] and state[_CAP_COLUMNS[role]] is None:
+            raise InvalidChange("daily_caps", HOSTED_NEEDS_CAPS)
+
+
+def _base_url_columns(base_url: str,
+                      verdict: _boundary.Classification) -> dict[str, object]:
+    """The columns a changed base URL sets (§3.3): its class, and the local
+    confirmation and boundary violation cleared."""
+    return {"base_url": base_url, "address_class": verdict.address_class,
+            "local_confirmed_at": None, "local_confirmed_url": None,
+            "boundary_violation_at": None}
+
+
+def _set_context(c: sqlite3.Connection, provider_id: int, value: int | None,
+                 at: datetime) -> None:
+    """Store (or, for None, remove) provider `provider_id`'s context figure
+    in settings_kv, in the caller's transaction."""
+    key = context_kv_key(provider_id)
+    if value is None:
+        c.execute("DELETE FROM settings_kv WHERE key = ?", (key,))
+        return
+    c.execute(
+        "INSERT INTO settings_kv (key, value_json, updated_at, is_default) "
+        "VALUES (?, ?, ?, 0) ON CONFLICT(key) DO UPDATE SET "
+        "value_json = excluded.value_json, updated_at = excluded.updated_at, "
+        "is_default = 0",
+        (key, json.dumps(value), _stamp(at)))
+
+
 def _after(at: datetime, previous: str | None) -> datetime:
     """`at`, or one microsecond after `previous` when `at` is not later
     (same microsecond, or a clock step back): every saved change gets a new
@@ -728,60 +1017,344 @@ def _after(at: datetime, previous: str | None) -> datetime:
     return at if at > before else before + timedelta(microseconds=1)
 
 
+def _row(c: sqlite3.Connection, provider_id: int) -> sqlite3.Row | None:
+    return c.execute("SELECT * FROM ai_providers WHERE id = ?",
+                     (provider_id,)).fetchone()
+
+
 def update_provider(provider_id: int, changes: Mapping[str, object], *,
-                    now: datetime | None = None) -> Provider | None:
-    """Apply the Release 1 Settings edit to provider `provider_id` and
-    return it, or None when there is no such provider. `changes` may hold
-    only EDITABLE keys: `enabled` (a bool), `priority` (an int
-    1..MAX_PRIORITY), `models` and `daily_caps` (role -> value, see
-    _role_map; roles not given keep their value). Every accepted change
-    sets `updated_at`, which is part of the router breaker's fingerprint:
-    a saved change clears `misconfigured` (§3.2). Raises InvalidChange
-    (nothing written) for anything else; the key is not here (app.env)."""
+                    resolver=None, now: datetime | None = None) -> Provider | None:
+    """Apply a Settings edit to provider `provider_id` and return it, or
+    None when there is no such provider. `changes` may hold only EDITABLE
+    keys: `label` (a str, stripped), `base_url` (a str, stripped; not for
+    Gemini), `enabled` (a bool), `priority` (an int 1..MAX_PRIORITY),
+    `models` and `daily_caps` (role -> value, see _role_map; roles not
+    given keep their value), `context_tokens` (an int, or None for the
+    class default). Raises InvalidChange (nothing written) for anything
+    else, and when the row as it would be stored breaks the hosted-caps
+    rule (_check_hosted_caps, HOSTED_NEEDS_CAPS).
+
+    A base URL different from the stored one is classified first
+    (classify_base_url, outside any transaction: the lookup may wait up to
+    boundary.LOOKUP_TIMEOUT_S); then stored with its class, the local
+    confirmation and boundary_violation_at cleared (§3.3). A base URL equal
+    to the stored one is not an edit of the address: no lookup, the class,
+    confirmation and any boundary violation stay (clearing that needs a
+    passing Test). Every accepted change sets `updated_at`, part of the
+    router breaker's fingerprint: a saved change clears `misconfigured`
+    (§3.2). The key is not here (app.env)."""
     if type(provider_id) is not int:
         raise ValueError("provider_id must be an int")
     if not isinstance(changes, Mapping) or not changes:
-        raise InvalidChange("", "Nothing to change.")
+        raise InvalidChange("", NOTHING_TO_CHANGE)
     for name in changes:
         if name not in EDITABLE:
-            raise InvalidChange(
-                "", "Only enabled, priority, models and daily_caps can be changed here.")
+            raise InvalidChange("", EDIT_FIELDS_SENTENCE)
+    _require_no_tx()
+    stored = provider(provider_id)
+    if stored is None:
+        return None
+    kind = stored.kind
+    columns: dict[str, object] = {}
+    if "label" in changes:
+        columns["label"] = _label(changes["label"])
+    if "enabled" in changes:
+        columns["enabled"] = _enabled(changes["enabled"])
+    if "priority" in changes:
+        columns["priority"] = _priority(changes["priority"])
+    if "models" in changes:
+        for role, value in _role_map(kind, "models", changes["models"]).items():
+            columns[_MODEL_COLUMNS[role]] = value
+    if "daily_caps" in changes:
+        for role, value in _role_map(kind, "daily_caps",
+                                     changes["daily_caps"]).items():
+            columns[_CAP_COLUMNS[role]] = value
+    set_context = "context_tokens" in changes
+    context = _context(changes.get("context_tokens"))
+    new_url = verdict = None
+    if "base_url" in changes:
+        if kind == "gemini":
+            raise InvalidChange("base_url", BASE_URL_FIXED)
+        url = _base_url_input(changes["base_url"])
+        if url != stored.base_url:
+            verdict = classify_base_url(url, resolver=resolver)
+            new_url = url
     at = _utc(now)
+    with db.tx() as c:
+        row = _row(c, provider_id)
+        if row is None:
+            return None
+        if new_url is not None and new_url != row["base_url"]:
+            columns.update(_base_url_columns(new_url, verdict))
+        _check_hosted_caps({**dict(row), **columns})
+        columns["updated_at"] = _stamp(_after(at, row["updated_at"]))
+        assignments = ", ".join(f"{name} = ?" for name in columns)
+        c.execute(f"UPDATE ai_providers SET {assignments} WHERE id = ?",
+                  (*columns.values(), provider_id))
+        if set_context:
+            _set_context(c, provider_id, context, at)
+        updated = _stored_provider(c, provider_id)
+    log.info("ai provider %s settings changed (%s)", provider_id,
+             ", ".join(sorted(changes)))
+    if "address_class" in columns:
+        log.info("ai provider %s base URL changed (class %s)", provider_id,
+                 columns["address_class"])
+    return updated
+
+
+def create_provider(spec: Mapping[str, object], *, resolver=None,
+                    now: datetime | None = None,
+                    before_commit: Callable[[Provider], None] | None = None
+                    ) -> Provider:
+    """Add a provider (POST /api/ai/providers) and return it. `spec` may
+    hold only CREATABLE keys:
+
+    - `kind`: 'gemini' or 'openai_compat' (required; Decision 17: no
+      'ollama'). At most one Gemini provider exists (the partial unique
+      index): a second one is GEMINI_EXISTS.
+    - `label`: required for openai_compat; Gemini defaults to "Gemini".
+    - `base_url`: required for openai_compat (stripped, then classified as
+      update_provider does, outside any transaction: Unresolvable and
+      Refused are InvalidChange with their sentence and nothing is stored);
+      none for Gemini (BASE_URL_FIXED), which is always hosted.
+    - `enabled` (default true), `priority` (default: after the last one),
+      `models`, `daily_caps` (as update_provider; Gemini defaults to the
+      fresh-install models and caps when not given), `context_tokens`.
+
+    The hosted-caps rule (_check_hosted_caps) applies: a hosted
+    openai_compat provider created enabled needs a cap for every role it
+    has a model for. Raises InvalidChange, nothing written.
+
+    The key is not here (app.env). `before_commit(provider)` is where the
+    caller writes the new id's key line: it is called inside the
+    transaction, after the row is inserted and before the commit, so a
+    committed row has always had its key line written (R2.5, review #35:
+    no window in which an enabled provider exists while line N may still
+    hold a stale key from before a database restore or reset). If it
+    raises, the transaction is rolled back, nothing is stored and the
+    exception propagates. It must not use the database itself (the write
+    lock is held)."""
+    if not isinstance(spec, Mapping):
+        raise InvalidChange("", CREATE_FIELDS_SENTENCE)
+    for name in spec:
+        if name not in CREATABLE:
+            raise InvalidChange("", CREATE_FIELDS_SENTENCE)
+    kind = spec.get("kind")
+    if kind not in CREATABLE_KINDS:
+        raise InvalidChange("kind", KIND_SENTENCE)
+    gemini = kind == "gemini"
+    if gemini and spec.get("label") is None:
+        label = GEMINI_LABEL
+    else:
+        label = _label(spec.get("label"))
+    columns: dict[str, object] = {
+        "kind": kind, "label": label,
+        "enabled": _enabled(spec.get("enabled", True)),
+        "local_confirmed_at": None,
+    }
+    priority = None if spec.get("priority") is None else _priority(spec["priority"])
+    models: dict[str, object] = {r: None for r in ROLES}
+    caps: dict[str, object] = {r: None for r in ROLES}
+    if gemini:
+        models.update(fast=db.GEMINI_MODEL_FAST, quality=db.GEMINI_MODEL_QUALITY)
+        caps.update(fast=db.GEMINI_DEFAULT_DAILY_CAPS["flash"],
+                    quality=db.GEMINI_DEFAULT_DAILY_CAPS["pro"])
+    if "models" in spec:
+        models.update(_role_map(kind, "models", spec["models"]))
+    if "daily_caps" in spec:
+        caps.update(_role_map(kind, "daily_caps", spec["daily_caps"]))
+    for role in ROLES:
+        columns[_MODEL_COLUMNS[role]] = models[role]
+        columns[_CAP_COLUMNS[role]] = caps[role]
+    context = _context(spec.get("context_tokens"))
+    _require_no_tx()
+    if gemini:
+        if spec.get("base_url") is not None:
+            raise InvalidChange("base_url", BASE_URL_FIXED)
+        columns.update(base_url=None, address_class=_boundary.HOSTED)
+    else:
+        url = _base_url_input(spec.get("base_url"))
+        verdict = classify_base_url(url, resolver=resolver)
+        columns.update(base_url=url, address_class=verdict.address_class)
+    _check_hosted_caps(columns)
+    at = _utc(now)
+    with db.tx() as c:
+        if gemini and c.execute("SELECT 1 FROM ai_providers WHERE kind = 'gemini'"
+                                ).fetchone() is not None:
+            raise InvalidChange("kind", GEMINI_EXISTS)
+        if priority is None:
+            last = c.execute("SELECT COALESCE(MAX(priority), 0) FROM ai_providers"
+                             ).fetchone()[0]
+            priority = min(MAX_PRIORITY, int(last) + 1)
+        stamp = _stamp(at)
+        columns.update(priority=priority, created_at=stamp, updated_at=stamp)
+        names = ", ".join(columns)
+        marks = ", ".join("?" for _ in columns)
+        cursor = c.execute(f"INSERT INTO ai_providers ({names}) VALUES ({marks})",
+                           tuple(columns.values()))
+        provider_id = int(cursor.lastrowid)
+        _set_context(c, provider_id, context, at)
+        created = _stored_provider(c, provider_id)
+        if before_commit is not None:
+            before_commit(created)  # raises: rolled back, nothing stored
+    log.info("ai provider %s created (kind %s, class %s)", provider_id, kind,
+             created.address_class)
+    return created
+
+
+def delete_provider(provider_id: int) -> Provider | None:
+    """Delete provider `provider_id` and its context figure; return the
+    deleted row, or None when there is none. Its `ai_calls` rows stay (AI
+    activity shows them without a label); AUTOINCREMENT never gives the id
+    to another provider (Decision 8). The caller empties the key line."""
+    if type(provider_id) is not int:
+        raise ValueError("provider_id must be an int")
     _require_no_tx()
     with db.tx() as c:
-        row = c.execute("SELECT kind FROM ai_providers WHERE id = ?",
+        row = c.execute(f"SELECT {_PROVIDER_COLUMNS} FROM ai_providers WHERE id = ?",
                         (provider_id,)).fetchone()
         if row is None:
             return None
-        kind = row["kind"]
-        columns: dict[str, object] = {}
-        if "enabled" in changes:
-            if type(changes["enabled"]) is not bool:
-                raise InvalidChange("enabled", "Must be true or false.")
-            columns["enabled"] = 1 if changes["enabled"] else 0
-        if "priority" in changes:
-            value = changes["priority"]
-            if type(value) is not int or not 1 <= value <= MAX_PRIORITY:
-                raise InvalidChange(
-                    "priority", f"Must be a whole number from 1 to {MAX_PRIORITY}.")
-            columns["priority"] = value
-        if "models" in changes:
-            for role, value in _role_map(kind, "models", changes["models"]).items():
-                columns[_MODEL_COLUMNS[role]] = value
-        if "daily_caps" in changes:
-            for role, value in _role_map(kind, "daily_caps",
-                                         changes["daily_caps"]).items():
-                columns[_CAP_COLUMNS[role]] = value
-        columns["updated_at"] = _stamp(_after(
-            at, c.execute("SELECT updated_at FROM ai_providers WHERE id = ?",
-                          (provider_id,)).fetchone()["updated_at"]))
+        c.execute("DELETE FROM ai_providers WHERE id = ?", (provider_id,))
+        c.execute("DELETE FROM settings_kv WHERE key = ?",
+                  (context_kv_key(provider_id),))
+    log.info("ai provider %s deleted", provider_id)
+    return _provider_from_row(row)
+
+
+def reorder_providers(ids: object, *, now: datetime | None = None) -> list[Provider]:
+    """Set the priority order (POST /api/ai/providers/order): `ids` lists
+    every provider's id exactly once, first tried first; priorities become
+    1..n. An unknown, missing or repeated id, or anything but a list of
+    integers, is InvalidChange('ids', ORDER_SENTENCE) and nothing changes.
+    A provider whose priority changes gets a new `updated_at` (as a PATCH
+    of its priority). Returns the providers in the new order."""
+    if (not isinstance(ids, list) or len(ids) > MAX_PRIORITY
+            or any(type(i) is not int for i in ids) or len(set(ids)) != len(ids)):
+        raise InvalidChange("ids", ORDER_SENTENCE)
+    at = _utc(now)
+    _require_no_tx()
+    with db.tx() as c:
+        current = {int(r["id"]): r for r in c.execute(
+            "SELECT id, priority, updated_at FROM ai_providers").fetchall()}
+        if set(current) != set(ids):
+            raise InvalidChange("ids", ORDER_SENTENCE)
+        for position, pid in enumerate(ids, start=1):
+            if current[pid]["priority"] != position:
+                c.execute("UPDATE ai_providers SET priority = ?, updated_at = ? "
+                          "WHERE id = ?",
+                          (position, _stamp(_after(at, current[pid]["updated_at"])),
+                           pid))
+        ordered = [_stored_provider(c, pid) for pid in ids]
+    log.info("ai providers reordered (%d)", len(ordered))
+    return ordered
+
+
+# ------------------------------------------------- address class and drift
+
+
+def classify_base_url(base_url: object, *,
+                      resolver=None) -> _boundary.Classification:
+    """The save-time verdict on a base URL (§3.3): its
+    boundary.Classification (address_class to store), or InvalidChange
+    ('base_url', sentence) and nothing may be stored: Refused -> its fixed
+    sentence (exc.sentence); Unresolvable (NXDOMAIN, SERVFAIL, lookup
+    timeout, 0.0.0.0 / :: answers) -> boundary.UNRESOLVABLE_SENTENCE. The
+    name lookup waits up to boundary.LOOKUP_TIMEOUT_S: never call this
+    inside a transaction. `resolver`: getaddrinfo's signature (tests)."""
+    if not isinstance(base_url, str):
+        raise InvalidChange("base_url", _boundary.REFUSED_SENTENCES["bad_url"])
+    try:
+        return _boundary.classify_url(base_url, resolver=resolver)
+    except _boundary.Unresolvable as exc:
+        log.info("base URL not saved: lookup failed (%s)", exc.code)
+        raise InvalidChange("base_url", _boundary.UNRESOLVABLE_SENTENCE) from None
+    except _boundary.Refused as exc:
+        log.info("base URL not saved: refused (%s)", exc.code)
+        raise InvalidChange("base_url", exc.sentence) from None
+
+
+def set_base_url(provider_id: int, base_url: object, *, resolver=None,
+                 now: datetime | None = None) -> Provider | None:
+    """Change provider `provider_id`'s base URL alone (§3.3) and return the
+    provider, or None when there is no such provider.
+
+    The URL is classified first (classify_base_url, outside any
+    transaction: the lookup may wait); InvalidChange and nothing written
+    when it is refused or does not resolve. Then, in one transaction: a
+    kind with a fixed base (Gemini) is refused (BASE_URL_FIXED); a URL
+    equal to the stored one is not an edit (nothing changes: a boundary
+    violation then still needs a passing Test); the hosted-caps rule
+    (_check_hosted_caps) is checked on the row as it would be stored;
+    otherwise base_url and the new address_class are stored, the local
+    confirmation and boundary_violation_at are cleared, and updated_at is
+    bumped (the breaker sees a settings change). update_provider applies
+    the same rules to a base URL edited together with other fields (the
+    PATCH route)."""
+    if type(provider_id) is not int:
+        raise ValueError("provider_id must be an int")
+    verdict = classify_base_url(base_url, resolver=resolver)
+    at = _utc(now)
+    _require_no_tx()
+    with db.tx() as c:
+        row = _row(c, provider_id)
+        if row is None:
+            return None
+        if row["kind"] == "gemini":
+            raise InvalidChange("base_url", BASE_URL_FIXED)
+        if row["base_url"] == base_url:
+            return _stored_provider(c, provider_id)
+        columns = _base_url_columns(base_url, verdict)
+        _check_hosted_caps({**dict(row), **columns})
+        columns["updated_at"] = _stamp(_after(at, row["updated_at"]))
         assignments = ", ".join(f"{name} = ?" for name in columns)
         c.execute(f"UPDATE ai_providers SET {assignments} WHERE id = ?",
                   (*columns.values(), provider_id))
         updated = _stored_provider(c, provider_id)
-    log.info("ai provider %s settings changed (%s)", provider_id,
-             ", ".join(sorted(changes)))
+    log.info("ai provider %s base URL changed (class %s)", provider_id,
+             verdict.address_class)
     return updated
+
+
+def mark_boundary_violation(provider_id: int, *, base_url: str | None,
+                            address_class: str,
+                            now: datetime | None = None) -> bool:
+    """Record drift (§3.3): set boundary_violation_at on provider
+    `provider_id` if it still has the `base_url` (None for Gemini) and the
+    stored `address_class` the attempt compared against, and no violation
+    yet. Persisted, so it survives a restart; the provider then serves
+    nothing (router eligibility, reserve) until a passing manual Test that
+    computes the stored class again (clear_boundary_violation) or an edit
+    of the URL (set_base_url). updated_at is not touched (not a settings
+    change). Returns True when the mark was written."""
+    if type(provider_id) is not int:
+        raise ValueError("provider_id must be an int")
+    at = _utc(now)
+    _require_no_tx()
+    cursor = db._conn().execute(
+        "UPDATE ai_providers SET boundary_violation_at = ? WHERE id = ? "
+        "AND base_url IS ? AND address_class = ? AND boundary_violation_at IS NULL",
+        (_stamp(at), provider_id, base_url, address_class))
+    if cursor.rowcount:
+        log.warning("ai provider %s: boundary violation recorded", provider_id)
+    return cursor.rowcount == 1
+
+
+def clear_boundary_violation(provider_id: int, *, base_url: str | None,
+                             address_class: str) -> bool:
+    """Clear boundary_violation_at after a passing manual Test that
+    computed `address_class`, the stored class, for `base_url` (§3.3);
+    nothing changes when the row has another URL or class by now. Returns
+    True when a mark was cleared."""
+    if type(provider_id) is not int:
+        raise ValueError("provider_id must be an int")
+    _require_no_tx()
+    cursor = db._conn().execute(
+        "UPDATE ai_providers SET boundary_violation_at = NULL WHERE id = ? "
+        "AND base_url IS ? AND address_class = ? "
+        "AND boundary_violation_at IS NOT NULL",
+        (provider_id, base_url, address_class))
+    return cursor.rowcount == 1
 
 
 # ----------------------------------------------------------------- activity
@@ -805,11 +1378,15 @@ def provider_attempts_today(provider_id: int, role: str, *,
 def activity(*, now: datetime | None = None) -> dict[str, list[dict]]:
     """AI activity for Settings (§3.8, R1.8): `today` (the UTC day), `week`
     (the last 7 days) and `month` (the last 30 days), each a list of groups
-    {task, provider, provider_kind, locality, privacy, status, reason, n,
-    in_t, out_t}. `provider` is the provider's label (None when no provider
-    was reached, e.g. a refusal, or the provider was deleted); `reason` is
-    the refusal code (busy, cap_reached, local_ai_required) of a `refused`
-    row, else None. `privacy` and `locality` are kept so the Release 3
+    {task, provider_id, provider, provider_deleted, provider_kind, locality,
+    privacy, status, reason, n, in_t, out_t}, grouped by provider id (R2.6:
+    two providers with the same label stay apart). `provider` is the
+    provider's current label (None when no provider was reached, e.g. a
+    refusal, or the provider was deleted); `provider_deleted` is true when
+    the row names a provider that no longer exists; `reason` is
+    the refusal code of a `refused` row (REFUSAL_CODES: busy, cap_reached,
+    local_ai_required; or SKIP_CODES: context_truncated, a provider skipped
+    by the size check, with its label), else None. `privacy` and `locality` are kept so the Release 3
     ledger can group by them. Rows `started` (in flight) are left out."""
     at = _utc(now)
     start, end = _day_bounds(at)
@@ -821,7 +1398,9 @@ def activity(*, now: datetime | None = None) -> dict[str, list[dict]]:
     out: dict[str, list[dict]] = {}
     for name, (low, high) in windows.items():
         rows = db._conn().execute(
-            "SELECT a.task AS task, p.label AS provider, "
+            "SELECT a.task AS task, a.provider_id AS provider_id, "
+            "p.label AS provider, "
+            "(a.provider_id IS NOT NULL AND p.id IS NULL) AS provider_deleted, "
             "a.provider_kind AS provider_kind, a.locality AS locality, "
             "a.privacy AS privacy, a.status AS status, "
             "CASE WHEN a.status = 'refused' THEN a.error_code END AS reason, "
@@ -830,10 +1409,11 @@ def activity(*, now: datetime | None = None) -> dict[str, list[dict]]:
             "FROM ai_calls a LEFT JOIN ai_providers p ON p.id = a.provider_id "
             "WHERE a.status <> 'started' AND substr(a.ts, 1, 19) >= ? "
             "AND a.ts < ? "
-            "GROUP BY a.task, p.label, a.provider_kind, a.locality, a.privacy, "
-            "a.status, reason "
-            "ORDER BY a.task, p.label, a.status, reason",
+            "GROUP BY a.task, a.provider_id, p.label, a.provider_kind, "
+            "a.locality, a.privacy, a.status, reason "
+            "ORDER BY a.task, p.label, a.provider_id, a.status, reason",
             (low, high),
         ).fetchall()
-        out[name] = [dict(r) for r in rows]
+        out[name] = [{**dict(r), "provider_deleted": bool(r["provider_deleted"])}
+                     for r in rows]
     return out

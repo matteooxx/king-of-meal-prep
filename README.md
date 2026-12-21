@@ -44,7 +44,8 @@ in place, and the private vulnerability reporting process.
 - Maintains reversible pantry and prepared-portion ledgers when a cooked meal
   is undone.
 - Imports recipes from a URL or pasted text, or generates one with an optional
-  AI provider (Gemini).
+  AI provider (Gemini or an OpenAI-compatible server). AI is optional; the app
+  works without it.
 - Reviews every recipe ingredient's amount, unit, food match, nutrient source,
   and counted/not-counted state before saving.
 - Creates a future-only shopping list, subtracts pantry and prepared stock,
@@ -69,8 +70,8 @@ in place, and the private vulnerability reporting process.
 - Server-rendered HTML with plain JavaScript and CSS
 - Docker or Docker Compose for deployment
 - Local USDA/Open Food Facts nutrition index
-- Optional AI integration (Gemini) for recipe generation, page import, and
-  translation
+- Optional AI integration (Gemini or an OpenAI-compatible server) for recipe
+  generation, page import, and translation; nothing requires it
 
 The full architecture, data model, operations, and recovery procedures are in
 [`docs/HANDBOOK.md`](docs/HANDBOOK.md).
@@ -112,8 +113,10 @@ for 24 hours. Disable this behavior under Settings > Scanning for a fully local
 lookup path.
 
 Use Settings > Data & Backup for source-independent JSON/CSV exports or a full
-encrypted `.kingbackup`. Full backups include the application database,
-stored review/receipt photos, and `app.env`; keep the passphrase separately.
+encrypted `.kingbackup`. Full backups include the application database and
+stored review/receipt photos, but not `app.env`: after a restore, create a
+fresh one with `python scripts/init-local-env.py` and enter the AI provider
+keys again. Keep the passphrase separately.
 Validate or stage a backup without replacing live files:
 
 ```bash

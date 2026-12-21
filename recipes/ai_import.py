@@ -23,8 +23,9 @@ log = logging.getLogger("king-of-meal-prep.recipes.ai_import")
 # The task's input limit (ai/tasks/recipe_import_page.py PAGE_MAX): less
 # surface for prompt injection from a malicious page.
 PAGE_MAX = 8_000
-# AIUnavailable reasons parse_url passes on: "try later", not "not a recipe".
-PASS_THROUGH = frozenset({"busy", "cap_reached"})
+# AIUnavailable reasons parse_url passes on: "try later" or "too long for
+# the AI that is set up", not "not a recipe".
+PASS_THROUGH = frozenset({"busy", "cap_reached", "too_long"})
 
 
 def _fetch_main(url: str) -> Optional[str]:
@@ -57,9 +58,10 @@ def parse_url(url: str) -> Optional[ScrapedRecipe]:
         - AI unavailable (ai.AIUnavailable: not configured, provider
           failure, unusable reply); the caller answers its usual "could
           not parse this URL"
-    Raises ai.AIUnavailable when the reason is `busy` or `cap_reached`
-    (PASS_THROUGH): the page may well be a recipe, so the caller answers
-    that reason's fixed sentence instead (429 / 503, as generation does).
+    Raises ai.AIUnavailable when the reason is `busy`, `cap_reached` or
+    `too_long` (PASS_THROUGH): the page may well be a recipe, so the caller
+    answers that reason's fixed sentence instead (503 / 429 / 422, as
+    generation does).
     """
     page = _fetch_main(url)
     if not page or not page.strip():

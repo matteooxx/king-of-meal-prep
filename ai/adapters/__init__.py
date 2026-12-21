@@ -68,8 +68,21 @@ CODES: Mapping[str, tuple[str, str | None]] = MappingProxyType({
     "max_tokens":         ("invalid_output", None),     # cut at maxOutputTokens
     "unexpected_finish":  ("invalid_output", None),     # another non-STOP finish reason
     "empty_reply":        ("invalid_output", None),     # no candidate or no text
-    # transport: the boundary (§3.3, enforcement point 2)
-    "refused":            ("refused", None),            # personal prompt without a verified local endpoint
+    # adapter: the reply or a recognised 4xx body (openai_compat)
+    # the prompt did not fit the provider's context window: the reply's
+    # token counts show it was cut (context_limit), or the server refused
+    # the prompt as too long
+    "context_truncated":  ("invalid_output", None),
+    # a 4xx recognised as a rejection of the structured-output rung
+    # (`response_format`): the router steps down the ladder (§3.2)
+    "format_unsupported": ("error", None),
+    # transport: the boundary (§3.3, enforcement point 2), nothing sent: a
+    # personal prompt without a verified local endpoint, an http hosted
+    # endpoint, or a connection asked for an origin that is not the endpoint
+    "refused":            ("refused", None),
+    # transport: the pinned connection's peer is not the pinned address
+    # (§3.3); the socket is closed before TLS and before the request
+    "peer_mismatch":      ("refused", "failure"),
 })
 
 
@@ -80,8 +93,8 @@ class ProviderError(Exception):
     `http_status` is the HTTP status when there was one (an int, else
     None). `input_tokens` / `output_tokens` are the token counts a reply
     reported when the adapter refused a reply that did arrive (blocked,
-    max_tokens, unexpected_finish, empty_reply), else None. The message is
-    built from the code and status alone."""
+    max_tokens, unexpected_finish, empty_reply, context_truncated), else
+    None. The message is built from the code and status alone."""
 
     def __init__(self, code: str, *, http_status: int | None = None,
                  input_tokens: int | None = None,

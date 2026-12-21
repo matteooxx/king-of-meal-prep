@@ -651,10 +651,22 @@ class ErrorCodeTests(unittest.TestCase):
 
 class AdapterPurityTests(unittest.TestCase):
     """Adapters are pure: no network or file modules (§3.1); within ai/ only
-    ai/transport.py imports httpx or a socket module."""
+    ai/transport.py imports httpx or a socket module, except that
+    ai/boundary.py (§3.3, R2.1) resolves names and parses URLs: it may
+    import `socket` and `urllib.parse`, and uses only the name-resolution
+    part of `socket` (it never opens a connection)."""
 
     NET = {"httpx", "socket", "ssl", "urllib", "http", "requests", "httpcore",
            "aiohttp", "asyncio", "subprocess"}
+    NET_ALLOWED = {"ai/boundary.py": {"socket", "urllib"}}
+    BOUNDARY_SOCKET = {"getaddrinfo", "gaierror", "AF_INET", "AF_INET6", "AF_UNSPEC",
+                       "SOCK_STREAM", "IPPROTO_TCP", "EAI_NONAME", "EAI_NODATA"}
+    # Every module ai/boundary.py may import (full dotted names; no
+    # relative imports). Anything else (smtplib, ftplib, xmlrpc, os,
+    # importlib, ...) fails, as do the builtins that import or run code.
+    BOUNDARY_IMPORTS = {"__future__", "ipaddress", "re", "socket", "threading",
+                        "dataclasses", "typing", "urllib.parse"}
+    BOUNDARY_BANNED_NAMES = {"__import__", "eval", "exec", "compile"}
 
     def imports(self, path):
         tree = ast.parse(path.read_text(encoding="utf-8"))
@@ -671,8 +683,34 @@ class AdapterPurityTests(unittest.TestCase):
         for path in files:
             if path == ROOT / "ai" / "transport.py":
                 continue
-            with self.subTest(str(path.relative_to(ROOT))):
-                self.assertFalse(set(self.imports(path)) & self.NET)
+            rel = path.relative_to(ROOT).as_posix()
+            with self.subTest(rel):
+                net = self.NET - self.NET_ALLOWED.get(rel, set())
+                self.assertFalse(set(self.imports(path)) & net)
+
+    def test_boundary_only_resolves_names(self):
+        tree = ast.parse((ROOT / "ai" / "boundary.py").read_text(encoding="utf-8"))
+        used = set()  # the `socket` names that are the base of an allowed attribute
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for a in node.names:
+                    self.assertIn(a.name, self.BOUNDARY_IMPORTS, f"line {node.lineno}")
+                    if a.name == "socket":
+                        self.assertIsNone(a.asname, f"line {node.lineno}")
+            elif isinstance(node, ast.ImportFrom):
+                self.assertEqual(node.level, 0, f"line {node.lineno}")
+                self.assertIn(node.module, self.BOUNDARY_IMPORTS, f"line {node.lineno}")
+                if node.module == "socket":  # names only through `socket.`
+                    self.fail(f"line {node.lineno}: from socket import ...")
+            elif isinstance(node, ast.Name) and node.id in self.BOUNDARY_BANNED_NAMES:
+                self.fail(f"line {node.lineno}: {node.id}")
+            elif (isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name)
+                  and node.value.id == "socket"):
+                self.assertIn(node.attr, self.BOUNDARY_SOCKET)
+                used.add(id(node.value))
+        bare = [n.lineno for n in ast.walk(tree)
+                if isinstance(n, ast.Name) and n.id == "socket" and id(n) not in used]
+        self.assertEqual(bare, [])  # no getattr(socket, ...), no aliasing
 
     def test_no_household_imports(self):
         household = {"db", "app", "settings", "config", "recipes", "pantry",

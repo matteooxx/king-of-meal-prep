@@ -98,9 +98,69 @@ def _schema_eight_database(path: Path) -> None:
         connection.close()
 
 
+PROVIDER_KEY = "sk-SMOKE-provider-key-0123456789"  # fake fixture  gitleaks:allow
+# An IP-literal private address: classified without a lookup; the smoke
+# test never sends anything to it.
+LAN_URL = "http://10.0.0.1:8080/v1"
+
+
+def _setup_mode_checks(client, headers) -> int:
+    """R2.6: while setup is unfinished, the wizard's AI card lists the
+    providers, adds a local server, sets its key and runs a Test without a
+    409; nothing else of the AI routes opens (no widening). Returns the id
+    of the provider added (deleted once setup is done)."""
+    import db
+    assert not db.setup_completed()
+    assert client.get("/today").status_code == 302  # pages go to /setup
+    settings = client.get("/api/settings")
+    assert settings.status_code == 200, settings.get_data(as_text=True)
+    assert "env" not in settings.get_json(), sorted(settings.get_json())
+    listed = client.get("/api/ai/providers")
+    assert listed.status_code == 200, listed.get_data(as_text=True)
+    gemini = next(p for p in listed.get_json()["providers"] if p["kind"] == "gemini")
+    # Gemini has no key: its Test answers without any network.
+    tested = client.post(f"/api/ai/providers/{gemini['id']}/test", json={}, headers=headers)
+    assert tested.status_code == 200, tested.get_data(as_text=True)
+    assert tested.get_json() == {"ok": False, "message": "No key set."}
+    created = client.post("/api/ai/providers", json={
+        "kind": "openai_compat", "label": "Local AI server", "base_url": LAN_URL,
+        "models": {"fast": "assistant", "quality": "assistant"}, "enabled": True},
+        headers=headers)
+    assert created.status_code == 201, created.get_data(as_text=True)
+    pid = created.get_json()["provider"]["id"]
+    keyed = client.patch(f"/api/ai/providers/{pid}", json={"key": PROVIDER_KEY},
+                         headers=headers)
+    assert keyed.status_code == 200, keyed.get_data(as_text=True)
+    assert keyed.get_json()["provider"]["key"] == {"set": True, "length": len(PROVIDER_KEY)}
+    assert PROVIDER_KEY not in keyed.get_data(as_text=True)
+    # Not widened: the rest stays behind the setup gate.
+    for method, path, body in (
+            ("DELETE", f"/api/ai/providers/{pid}", None),
+            ("POST", "/api/ai/providers/order", {"ids": [gemini["id"], pid]}),
+            ("GET", "/api/ai/status", None),
+            ("GET", "/api/ai/usage", None),
+            ("POST", "/api/recipes/generate", {"prompt": "leek soup"}),
+            ("PUT", f"/api/ai/providers/{pid}", {}),
+            ("GET", f"/api/ai/providers/{pid}/test", None)):
+        response = client.open(path, method=method, json=body, headers=headers)
+        assert response.status_code == 409, (method, path, response.status_code)
+        assert response.get_json() == {"error": "setup_required"}, (method, path)
+    return pid
+
+
+def _removed_routes(client, headers) -> None:
+    """R2.6 (plan H7): the deprecated routes and field are gone in 4.0.0."""
+    assert client.get("/api/llm/budget").status_code == 404
+    assert client.patch("/api/settings/secrets", json={"GEMINI_API_KEY": SENTINEL_KEY},
+                        headers=headers).status_code == 404
+    assert client.post("/api/settings/test/gemini", json={},
+                       headers=headers).status_code == 404
+    assert "env" not in client.get("/api/settings").get_json()
+
+
 def _ai_checks(client, headers) -> None:
-    """R1.8: AI routes with no key, the generate refusal, the budget alias
-    with the migrated legacy row. No network: no key is set."""
+    """R1.8: AI routes with no key, the generate refusal, the migrated
+    legacy row in AI activity. No network: no key is set."""
     from ai.router import REASONS
     status = client.get("/api/ai/status")
     assert status.status_code == 200, status.get_data(as_text=True)
@@ -117,19 +177,10 @@ def _ai_checks(client, headers) -> None:
     assert generated.status_code == 503, generated.get_data(as_text=True)
     assert generated.get_json() == {"error": REASONS["not_configured"]}
 
-    budget = client.get("/api/llm/budget")
-    assert budget.status_code == 200
-    payload = budget.get_json()
-    assert set(payload) == {"today", "week", "month"}, payload
-    for window, items in payload.items():
-        for item in items:
-            assert set(item) == {"model", "status", "n", "in_t", "out_t"}, item
-    assert {"model": LEGACY_MODEL, "status": "ok", "n": 1, "in_t": 12,
-            "out_t": 34} in payload["today"], payload["today"]
-
     usage = client.get("/api/ai/usage")
     assert usage.status_code == 200
     assert any(group["task"] == "translate" and group["provider"] == "Gemini"
+               and (group["n"], group["in_t"], group["out_t"]) == (1, 12, 34)
                for group in usage.get_json()["today"]), usage.get_json()
 
     providers = client.get("/api/ai/providers").get_json()["providers"]
@@ -144,12 +195,14 @@ def _ai_checks(client, headers) -> None:
 def _key_never_returned(client, headers) -> None:
     """With a key saved, no response carries it (checked last: nothing
     after this may reach a provider)."""
-    saved = client.patch("/api/settings/secrets",
-                         json={"GEMINI_API_KEY": SENTINEL_KEY}, headers=headers)
+    gemini = next(p for p in client.get("/api/ai/providers").get_json()["providers"]
+                  if p["kind"] == "gemini")
+    saved = client.patch(f"/api/ai/providers/{gemini['id']}",
+                         json={"key": SENTINEL_KEY}, headers=headers)
     assert saved.status_code == 200, saved.get_data(as_text=True)
     responses = [saved]
     for path in ("/api/settings", "/api/ai/status", "/api/ai/providers",
-                 "/api/ai/usage", "/api/llm/budget", "/api/data/export.json",
+                 "/api/ai/usage", "/api/data/export.json",
                  "/health", "/settings", "/recipes"):
         response = client.get(path)
         assert response.status_code == 200, (path, response.status_code)
@@ -163,6 +216,109 @@ def _key_never_returned(client, headers) -> None:
     assert status["recipe_generate"]["provider"] == "Gemini", status
     providers = client.get("/api/ai/providers").get_json()["providers"]
     assert next(p for p in providers if p["kind"] == "gemini")["key_set"] is True
+
+
+# The no-AI pass (owner rule 2026-12-10: no AI is mandatory; nothing may
+# fail without it): every page, and the APIs they read.
+NO_AI_PAGES = ("/today", "/week", "/recipes", "/recipes/{rid}", "/recipes/{rid}/cook",
+               "/pantry", "/log", "/shopping", "/scan", "/settings", "/health")
+NO_AI_APIS = ("/api/recipes", "/api/recipes/{rid}", "/api/pantry", "/api/prepared",
+              "/api/settings", "/api/plan/week", "/api/shopping", "/api/receipts",
+              "/api/recognition-inbox", "/api/preferences/term-matches",
+              "/api/ai/status", "/api/ai/usage", "/api/ai/providers",
+              "/api/data/export.json")
+
+
+def _provider_crud_then_no_ai(client, headers, env_file: Path) -> None:
+    """R2.4: a provider and its key through the CRUD routes (an IP-literal
+    private address: no lookup, nothing sent), then every provider deleted:
+    every AI task is off and the app still works (owner rule: no AI is
+    mandatory; nothing may fail without it)."""
+    import stat
+    import settings
+    from ai.router import REASONS
+    created = client.post("/api/ai/providers", json={
+        "kind": "openai_compat", "label": "Smoke LAN server",
+        "base_url": f" {LAN_URL} ", "models": {"fast": "assistant"},
+        "key": PROVIDER_KEY}, headers=headers)
+    assert created.status_code == 201, created.get_data(as_text=True)
+    provider = created.get_json()["provider"]
+    assert provider["key"] == {"set": True, "length": len(PROVIDER_KEY)}, provider
+    assert provider["base_url"] == "http://10.0.0.1:8080/v1", provider
+    # R2.5: an openai_compat provider is routed (its breaker starts closed).
+    assert provider["state"] == "closed", provider
+    name = settings.provider_key_name("openai_compat", provider["id"])
+    assert f"{name}={PROVIDER_KEY}" in env_file.read_text(encoding="utf-8").splitlines()
+    assert stat.S_IMODE(env_file.stat().st_mode) == 0o600
+    for path in ("/api/ai/providers", "/api/settings", "/api/data/export.json"):
+        assert PROVIDER_KEY not in client.get(path).get_data(as_text=True), path
+
+    for p in client.get("/api/ai/providers").get_json()["providers"]:
+        deleted = client.delete(f"/api/ai/providers/{p['id']}", headers=headers)
+        assert deleted.status_code == 200, deleted.get_data(as_text=True)
+    assert client.get("/api/ai/providers").get_json()["providers"] == []
+    env = env_file.read_text(encoding="utf-8")
+    # No message: a failure must not print app.env (keys).
+    assert f"{name}=" in env.splitlines() and "GEMINI_API_KEY=" in env.splitlines()
+    assert PROVIDER_KEY not in env and SENTINEL_KEY not in env
+
+    _no_ai_pass(client, headers)
+
+
+def _no_ai_pass(client, headers) -> None:
+    """With zero providers: every AI task is off with the not_configured
+    sentence, every AI entry point's API answers a fixed sentence (or works
+    without AI), and every page and the APIs they read answer 200."""
+    import threading
+    from unittest import mock
+    from ai.router import REASONS
+    from i18n import translate
+    from recipes import ai_import
+    tasks = client.get("/api/ai/status").get_json()["tasks"]
+    assert set(tasks) == {"recipe_generate", "recipe_import_page", "translate_terms"}
+    for task_name, task in tasks.items():
+        assert (task["state"], task["reason"]) == ("off", "not_configured"), (task_name, task)
+        assert task["message"] == REASONS["not_configured"], (task_name, task)
+    # "Generate with AI" (Recipes) and "Or generate one with AI." (Today).
+    generated = client.post("/api/recipes/generate", json={"prompt": "leek soup"},
+                            headers=headers)
+    assert generated.status_code == 503, generated.get_data(as_text=True)
+    assert generated.get_json() == {"error": REASONS["not_configured"]}
+    # The URL import's AI fallback: recipe-scrapers finds nothing, the AI
+    # task is reached and refuses (no network: both readers are stubbed).
+    with mock.patch("app.recipes_scrape.scrape", return_value=None), \
+            mock.patch.object(ai_import, "_fetch_main", return_value="Leek soup page"):
+        imported = client.post("/api/recipes/from-url",
+                               json={"url": "https://example.com/leek-soup"},
+                               headers=headers)
+    assert imported.status_code == 422, imported.get_data(as_text=True)
+    assert imported.get_json()["error"] == "could not parse this URL", imported.get_json()
+    # Translations: a recipe with ingredient lines is saved; its
+    # background translation finds no AI and leaves the names as they are.
+    started = []
+    real_thread = threading.Thread
+
+    def joined_thread(*args, **kwargs):
+        thread = real_thread(*args, **kwargs)
+        started.append(thread)
+        return thread
+    with mock.patch.object(threading, "Thread", joined_thread):
+        recipe = client.post("/api/recipes", json={
+            "name": "Smoke charred leeks", "source": "manual", "servings": 1,
+            "steps": ["Char the leeks."], "ingredients": ["2 charred leek halves"],
+            "accept_incomplete_nutrition": True}, headers=headers)
+    assert recipe.status_code == 201, recipe.get_data(as_text=True)
+    for thread in started:
+        thread.join(timeout=30)
+        assert not thread.is_alive()
+    rid = recipe.get_json()["id"]
+    assert translate.translate_many(["charred leek halves"]) is not None
+    # The provider routes with nothing to show or order.
+    assert client.post("/api/ai/providers/order", json={"ids": []},
+                       headers=headers).get_json() == {"ok": True, "providers": []}
+    for path in NO_AI_PAGES + NO_AI_APIS:
+        response = client.get(path.format(rid=rid))
+        assert response.status_code == 200, (path, response.status_code)
 
 
 def main() -> int:
@@ -185,9 +341,18 @@ def main() -> int:
         _schema_eight_database(root / "data.db")
         from app import app
 
-        db.mark_setup_completed()
         app.config.update(TESTING=True)
         client = app.test_client()
+        setup_csrf = client.get("/api/csrf-token").get_json()["csrf_token"]
+        setup_headers = {"X-Requested-With": "XMLHttpRequest",
+                         "X-CSRF-Token": setup_csrf}
+        wizard_provider = _setup_mode_checks(client, setup_headers)
+        db.mark_setup_completed()
+        # The wizard's provider goes: the checks below start from Gemini
+        # alone, without a key.
+        removed = client.delete(f"/api/ai/providers/{wizard_provider}",
+                                headers=setup_headers)
+        assert removed.status_code == 200, removed.get_data(as_text=True)
 
         health = client.get("/health")
         assert health.status_code == 200, health.get_data(as_text=True)
@@ -531,8 +696,10 @@ def main() -> int:
         assert accepted.get_json()["value"] == 5
 
         ai_headers = {"X-Requested-With": "XMLHttpRequest", "X-CSRF-Token": csrf}
+        _removed_routes(client, ai_headers)
         _ai_checks(client, ai_headers)
         _key_never_returned(client, ai_headers)
+        _provider_crud_then_no_ai(client, ai_headers, root / "app.env")
         db.close_thread_conn()
 
     print("API smoke test passed")

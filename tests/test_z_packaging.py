@@ -7,7 +7,12 @@ own path through the runtime stage's COPY lines (`--from=` and URL ADDs
 skipped, `--exclude` counted conservatively) and be excluded by no
 .dockerignore line. What may bring repository files in a way this cannot
 model (a local ADD, a variable, --parents, a heredoc, a computed import, a
-`!` or multi-level glob ignore line) raises.
+multi-level glob ignore line, or a `!` line other than the one accepted:
+`!tests/fixtures/ai/`, the AI golden samples) raises.
+
+R2.9: compose.ai-network.example.yaml stays a template: app keeps `default`,
+the one other network is external and named by the placeholder, and the
+comment states the accepted exposure (owner H10).
 """
 from __future__ import annotations
 
@@ -158,6 +163,8 @@ def packaging_problems(root: Path) -> list[tuple[str, str]]:
     ignore = root / ".dockerignore"
     rules = [s for s in map(str.strip, ignore.read_text(encoding="utf-8").splitlines())
              if s and not s.startswith("#")] if ignore.exists() else []
+    # The one re-inclusion modelled: the AI golden samples (data, never imported).
+    rules = [r for r in rules if r != AI_FIXTURES_KEEP]
     for rel in sorted(reached):
         top = rel.split("/")[0]
         key = top if (root / top / "__init__.py").is_file() else rel  # a package is copied whole
@@ -168,6 +175,7 @@ def packaging_problems(root: Path) -> list[tuple[str, str]]:
 
 
 AI_COPY = "COPY --chown=king:king ai/ ai/\n"
+AI_FIXTURES_KEEP = "!tests/fixtures/ai/"
 NEWPKG = [("newpkg/__init__.py", None, "X = 1\n"),
           ("ai/store.py", "import db  #", "try:\n    import newpkg\nexcept ImportError:\n    pass\nimport db  #")]
 # (what, [(file, old text or None to write the file, new text or None to delete it)], problems)
@@ -218,6 +226,14 @@ UNMODELLED = [("Dockerfile", "ADD ai/ ai/\n"), ("Dockerfile", "COPY $SRC ai/\n")
               ("Dockerfile", "COPY --parents ai/ ./\n"), ("Dockerfile", "COPY <<EOF x.py\nEOF\n"),
               (".dockerignore", "!ai/\n"), ("app.py", "import importlib\nimportlib.import_module(__name__)\n")]
 
+AI_NET_OVERLAY = "compose.ai-network.example.yaml"
+# Its whole YAML body (comments and blank lines dropped): any other network
+# name, a `name:` key, or a missing `default` is a change to review here.
+AI_NET_BODY = ["services:", "  app:", "    networks:", "      - default", "      - <ai-network>",
+               "networks:", "  <ai-network>:", "    external: true"]
+AI_NET_H10 = ("King has no login", "with owner rights", "does not limit this",
+              "Only trusted containers may join this network")
+
 
 class PackagingTests(unittest.TestCase):
 
@@ -237,6 +253,21 @@ class PackagingTests(unittest.TestCase):
         reached, _ = closure(REPO, entries)  # from-submodule imports, import_module("ai.tasks")
         self.assertLessEqual({"ai/tasks/recipe_generate.py", "ai/adapters/gemini.py", "clock.py",
                               "nutrition/bootstrap.py", "scripts/restore-backup.py"}, reached)
+
+    def test_the_ai_check_script_and_its_samples_are_in_the_image(self):
+        # scripts/check-ai-provider.py finds its samples at <its parent's parent>/tests/fixtures/ai.
+        workdir, copies, _ = read_dockerfile(REPO)
+        landed = {source: lands for source, lands, _, _ in copies}
+        self.assertEqual(workdir, "/app")
+        self.assertEqual(landed.get("scripts/check-ai-provider.py"), "/app/scripts/check-ai-provider.py")
+        self.assertEqual(landed.get("tests/fixtures/ai"), "/app/tests/fixtures/ai")
+        self.assertFalse([s for s in landed if s.startswith("tests") and s != "tests/fixtures/ai"])
+        rules = (REPO / ".dockerignore").read_text(encoding="utf-8").split()
+        # The last matching rule wins: nothing after the negation may exclude a sample again.
+        self.assertIn(AI_FIXTURES_KEEP, rules)
+        later = rules[len(rules) - rules[::-1].index(AI_FIXTURES_KEEP):]
+        self.assertEqual([r for r in later if _ignored(r, "tests/fixtures/ai/x.json")], [])
+        self.assertTrue((REPO / "tests/fixtures/ai").is_dir())
 
     def apply(self, tree: Path, edits) -> None:
         for rel, old, new in edits:
@@ -269,6 +300,14 @@ class PackagingTests(unittest.TestCase):
                 tree = self.tree()
                 (tree / rel).write_text((tree / rel).read_text() + added)
                 self.assertRaises(UnmodelledImport, packaging_problems, tree)
+
+    def test_the_ai_net_overlay_is_a_placeholder_template(self):
+        lines = (REPO / AI_NET_OVERLAY).read_text(encoding="utf-8").splitlines()
+        body = [line.rstrip() for line in lines if line.strip() and not line.lstrip().startswith("#")]
+        self.assertEqual(body, AI_NET_BODY)
+        comment = " ".join(line.strip().lstrip("#").strip() for line in lines if line.lstrip().startswith("#"))
+        for phrase in AI_NET_H10:
+            self.assertIn(phrase, comment)
 
 
 if __name__ == "__main__":

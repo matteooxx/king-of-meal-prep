@@ -60,8 +60,9 @@ def translate_many(items: list[str]) -> dict[str, str]:
     no per-item fallback call. An entry the task refuses (markup, a line
     break, a control character, blank, longer than ENTRY_MAX) comes back as
     None and only that term stays untranslated. When AI is unavailable the terms stay
-    untranslated: an unusable chunk moves on to the next one, any other
-    reason (not configured, cap reached, busy, offline) stops the rest.
+    untranslated: an unusable chunk, or one too long for every configured
+    provider (`too_long`), moves on to the next one; any other reason (not
+    configured, cap reached, busy, offline) stops the rest.
     """
     out: dict[str, str] = {}
     misses: list[str] = []
@@ -95,8 +96,8 @@ def translate_many(items: list[str]) -> dict[str, str]:
             result = ai.run("translate_terms", terms=chunk)
         except ai.AIUnavailable as e:
             log.info("translate_many: AI unavailable (%s)", e.reason)
-            if e.reason == "invalid_output":
-                continue  # this chunk's reply was unusable; try the next
+            if e.reason in ("invalid_output", "too_long"):
+                continue  # this chunk's reply was unusable or too long; try the next
             break  # not configured, cap, busy, offline: the rest would fail too
         dropped = 0
         for en, it in zip(chunk, result.data):

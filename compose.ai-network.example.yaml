@@ -1,0 +1,38 @@
+# Example overlay: joins the app service to an existing external Docker
+# network (for example the one a local AI gateway is on), so King can reach
+# the services on it by name.
+#
+# This is a template. Copy it outside the repository, replace every
+# <ai-network> with the real network name, and pass your copy after
+# compose.yaml:
+#
+#   docker compose -f compose.yaml -f /path/to/your-copy.yaml up -d app
+#
+# Pass the same copy to every later compose command (or set COMPOSE_FILE):
+# a command without it recreates the app without this network, and King
+# silently runs without the AI services on it.
+#
+# Left as is, Docker finds no external network named <ai-network>, so
+# starting the app with this file unchanged fails instead of joining a wrong
+# network.
+#
+# SECURITY - accepted exposure: King has no login. Every container on this
+# shared Docker network can reach King's HTTP port (5002) directly, with
+# owner rights: it can read, change and export all household data and the
+# settings. KING_BIND_ADDRESS in compose.yaml does not limit this; it only
+# limits the port published on the host. Neither do CSRF tokens nor
+# TRUSTED_HOSTS: a client on the network fetches the token with a GET and
+# sets any Host header. Only trusted containers may join this network.
+#
+# `default` stays in the list: without it the app would leave the project's
+# own network.
+
+services:
+  app:
+    networks:
+      - default
+      - <ai-network>
+
+networks:
+  <ai-network>:
+    external: true

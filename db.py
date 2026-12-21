@@ -1121,7 +1121,9 @@ def _gemini_caps_from_kv(c: sqlite3.Connection) -> tuple[int, int]:
 
 
 def _ensure_gemini_provider(c: sqlite3.Connection) -> int:
-    """Insert the Gemini provider row if missing; return its id."""
+    """Insert the Gemini provider row if missing; return its id. Called on
+    a fresh install and by _migration_9 only, never on a later start (a
+    Gemini row the owner deleted is not re-created)."""
     row = c.execute(
         "SELECT id FROM ai_providers WHERE kind = 'gemini'"
     ).fetchone()
@@ -1276,6 +1278,10 @@ def init() -> None:
         _apply_migrations(c)
     else:
         c.executescript(SCHEMA)
+        # A fresh install gets the Gemini provider row (an upgrade gets it
+        # from _migration_9). Only here: the owner may delete it (owner
+        # decision 2026-12-10), and a later start must not bring it back.
+        _ensure_gemini_provider(c)
         c.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         c.execute(
             "INSERT INTO migration_history (version, applied_at) VALUES (?, ?)",
@@ -1284,9 +1290,8 @@ def init() -> None:
     # Seed singleton rows for tables that demand id=1
     c.execute("INSERT OR IGNORE INTO user_profile (id) VALUES (1)")
     c.execute("INSERT OR IGNORE INTO preferences (id) VALUES (1)")
-    # The Gemini provider row exists on every database (fresh installs get
-    # it here; _migration_9 adds it with the hand-set caps on upgrade).
-    _ensure_gemini_provider(c)
+    # No Gemini row here: a deleted one stays deleted across restarts
+    # (it is created on a fresh install above and by _migration_9).
     c.execute(_AI_CALLS_TS_INDEX_SQL)
     # Seed defaults — only INSERTs that don't already exist, so a user override
     # never gets clobbered on restart.

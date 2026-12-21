@@ -45,6 +45,8 @@ COPY --chown=king:king barcodes/ barcodes/
 COPY --chown=king:king ai/ ai/
 COPY --chown=king:king scripts/init-local-env.py scripts/init-local-env.py
 COPY --chown=king:king scripts/restore-backup.py scripts/restore-backup.py
+COPY --chown=king:king scripts/check-ai-provider.py scripts/check-ai-provider.py
+COPY --chown=king:king tests/fixtures/ai/ tests/fixtures/ai/
 
 # Gunicorn 25.1 and later open a control socket at $XDG_RUNTIME_DIR/gunicorn.ctl,
 # falling back to $HOME/.gunicorn/gunicorn.ctl when that variable is unset. The

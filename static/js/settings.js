@@ -156,6 +156,18 @@
     translations: (body) => {
       renderKVSelect(body, "translation_mode", "italian display",
         [["hover","hover/tap"],["side_by_side","side-by-side"],["italian_only","italian only"]]);
+      // AI is optional: say what happens to names the dictionary lacks.
+      const hint = el("p", { className: "hint", dataset: { aiTranslations: "" },
+        text: "Italian names come from the built-in dictionary first." });
+      body.appendChild(hint);
+      king.aiTask("translate_terms").then((task) => {
+        if (!task) return;
+        hint.textContent = task.state === "ready"
+          ? "Italian names come from the built-in dictionary first; names it does not " +
+            `know are translated by AI (Sent to: ${task.provider}).`
+          : "Italian names come from the built-in dictionary. AI translation is off: " +
+            `${task.message || "AI is not available."} Names the dictionary does not know stay in English.`;
+      });
     },
     data: (body) => {
       body.innerHTML = `
@@ -173,7 +185,7 @@
           <section class="data-tool">
             <div>
               <p class="section-eyebrow">Encrypted full backup</p>
-              <p class="section-summary">Includes the database, stored photos, and app.env secrets.</p>
+              <p class="section-summary">Includes the database and stored photos. The app.env secrets are not included.</p>
             </div>
             <div class="field-row">
               <div class="field">
@@ -287,9 +299,10 @@
     "ai-activity": (body) => renderAIActivity(body),
   };
 
-  // ---- AI providers and AI activity (plan §3.8, R1.8) ----
-  // Labels and models are owner data: drawn with textContent only. Every
-  // message shown comes from the server's fixed sentences.
+  // ---- AI providers and AI activity (plan §3.8, R1.8, R2.6) ----
+  // Labels, models and addresses are owner data: drawn with textContent
+  // only. Every message shown comes from the server's fixed sentences (or
+  // app.js's, when the server could not answer).
 
   const AI_TASK_LABELS = {
     recipe_generate: "Recipe generation",
@@ -297,16 +310,48 @@
     translate_terms: "Translations",
   };
   const AI_ROLES = ["fast", "quality", "vision"];
+  const AI_KIND_LABELS = {
+    openai_compat: "OpenAI-compatible",
+    gemini: "Gemini",
+  };
   const AI_STATE_TEXT = {
     closed: "ready",
     half_open: "ready (retrying after failures)",
     open: "paused after failures",
-    misconfigured: "key or model refused: change its settings or run Test",
+    misconfigured: "key or model refused",
     no_key: "no key",
     disabled: "disabled",
     unsupported: "not supported in this version",
     boundary_violation: "blocked: its address changed",
   };
+  // What the owner can do about a state; shown under the provider's name.
+  const AI_STATE_HELP = {
+    boundary_violation:
+      "King stopped using this provider: its address now leads to a different kind of " +
+      "network (your own network or the internet) than when it was saved. Check the " +
+      "address, then press Test: a pass clears this. Saving a new address clears it too.",
+    misconfigured:
+      "The provider refused the key or a model. Change its settings, or press Test once " +
+      "it is fixed.",
+    open: "Paused after failures. King tries it again by itself in a few minutes; Test checks it now.",
+    no_key: "This provider needs a key before King can use it.",
+    unsupported: "This kind of provider cannot be used in this version of King.",
+    disabled: "Disabled: King sends nothing to it.",
+  };
+  const AI_REASON_TEXT = {
+    busy: "refused: busy",
+    cap_reached: "refused: daily limit reached",
+    local_ai_required: "refused: local AI required",
+    context_truncated: "skipped: too long for its context",
+  };
+  const AI_BASE_URL_HINT =
+    "An OpenAI-compatible address usually ends in /v1 (for example " +
+    "http://10.0.0.1:11434/v1). Without it, Test answers that the server has no " +
+    "model list at this address.";
+  const AI_LOCAL_ONLY_HINT = "Disable every internet provider to use local AI only.";
+  const AI_GEMINI_KEY_NOTE =
+    "Gemini's key is GEMINI_API_KEY in app.env. Adding Gemini without a key here " +
+    "clears that line; deleting Gemini clears it too.";
 
   function el(tag, props = {}, children = []) {
     const node = document.createElement(tag);
@@ -322,11 +367,47 @@
 
   function aiTaskLabel(name) { return AI_TASK_LABELS[name] || name; }
 
+  function kvRow(label, input) {
+    return el("div", { className: "kv-row" }, [el("span", { className: "key", text: label }), input]);
+  }
+
+  function textInput(value, props = {}) {
+    const input = el("input", { type: "text", autocomplete: "off", ...props });
+    input.value = value ?? "";
+    return input;
+  }
+
+  // "fast model (Translations, URL import)": which features a role serves.
+  function roleUsers(status, role) {
+    const names = Object.entries(status.tasks || {})
+      .filter(([, t]) => t.role === role).map(([name]) => aiTaskLabel(name));
+    return names.length ? names.join(", ") : "not used yet";
+  }
+
+  // A number field's value for the API: "" -> null, a whole number -> it,
+  // anything else as typed (the server answers with its fixed sentence).
+  function wholeOrNull(input) {
+    const raw = input.value.trim();
+    if (raw === "") return null;
+    const n = Number(raw);
+    return Number.isInteger(n) ? n : raw;
+  }
+
+  function showResult(out, ok, text) {
+    out.className = "result " + (ok ? "ok" : "err");
+    out.textContent = text;
+  }
+
+  // A refused write names its field; anything else is a plain sentence.
+  function writeError(e) {
+    return e.data?.field ? `${e.data.field}: ${e.message}` : e.message;
+  }
+
   async function renderAIProviders(body) {
     body.replaceChildren(el("p", { className: "dim", text: "Loading…" }));
-    let providers, status;
+    let listing, status;
     try {
-      [providers, status] = await Promise.all([
+      [listing, status] = await Promise.all([
         king.fetchJSON("/api/ai/providers"),
         king.fetchJSON("/api/ai/status"),
       ]);
@@ -334,16 +415,21 @@
       body.replaceChildren(el("p", { className: "result err", text: e.message }));
       return;
     }
+    const ctx = { body, listing, status, reload: () => renderAIProviders(body) };
     body.replaceChildren();
-    const gemini = providers.providers.find((p) => p.kind === "gemini");
-    renderGeminiKey(body, gemini);
-    body.appendChild(el("hr", { className: "hr-dotted" }));
-    body.appendChild(el("p", { className: "eyebrow", text: "Providers" }));
+    body.appendChild(el("p", { className: "hint",
+      text: "AI is optional: with no provider, everything else in King works. " +
+            "Providers are tried in this order; the first one that can answer is used." }));
     const list = el("div", { dataset: { aiProviders: "" } });
-    providers.providers.forEach((p) => list.appendChild(providerCard(p, body)));
+    listing.providers.forEach((p, i) => list.appendChild(providerCard(p, i, ctx)));
+    if (!listing.providers.length) {
+      list.appendChild(el("p", { className: "dim", text: "No AI provider. AI features are off." }));
+    }
     body.appendChild(list);
-    // Release 2 (plan R2.6, owner H6) adds the local-only hint here, once a
-    // local provider can exist; with Gemini alone it would switch AI off.
+    // Owner H6: local AI only is the enabled flags; said under the list.
+    body.appendChild(el("p", { className: "hint", dataset: { aiLocalOnly: "" },
+                               text: AI_LOCAL_ONLY_HINT }));
+    body.appendChild(addProviderForm(ctx));
     body.appendChild(el("p", { className: "eyebrow", text: "Status" }));
     const tasks = el("ul", { dataset: { aiStatus: "" } });
     Object.entries(status.tasks).forEach(([name, t]) => {
@@ -353,136 +439,280 @@
       tasks.appendChild(el("li", { text: `${aiTaskLabel(name)}: ${line}` }));
     });
     body.appendChild(tasks);
-  }
-
-  function renderGeminiKey(body, gemini) {
-    const env = data.env || {};
-    const meta = env.GEMINI_API_KEY?.set
-      ? `set · ${env.GEMINI_API_KEY.length} chars` : "not set";
-    const input = el("input", { type: "password", id: "sec_GEMINI_API_KEY",
-                                placeholder: meta, autocomplete: "off" });
-    body.appendChild(el("div", { className: "kv-row" }, [
-      el("span", { className: "key", text: "GEMINI_API_KEY" }), input,
-    ]));
-    const testBtn = el("button", { className: "btn", type: "button",
-                                   dataset: { act: "test-gemini" }, text: "Test Gemini key" });
-    const out = el("span", { className: "result", dataset: { result: "test-gemini" } });
-    body.appendChild(el("div", { style: "display:flex; gap:.5rem; align-items:center; margin: var(--sp-2) 0;" },
-                        [testBtn, out]));
-    const saveBtn = el("button", { className: "btn btn-primary", type: "button",
-                                   dataset: { act: "secrets-save" }, text: "Save key" });
-    body.appendChild(el("div", { style: "margin-top: var(--sp-2);" }, [saveBtn]));
     body.appendChild(el("p", { className: "hint",
-      text: "The key is kept in app.env and never shown again. Test checks the typed key, or the saved key when the field is empty." }));
-    // A typed key is tested before it is saved (the deprecated
-    // /api/settings/test/gemini, as in the setup wizard); an empty field
-    // tests the saved key through the provider's own Test.
-    testBtn.addEventListener("click", async () => {
-      const typed = input.value;
-      testBtn.disabled = true;
-      out.className = "result"; out.textContent = "Testing…";
-      try {
-        const r = typed || !gemini
-          ? await king.fetchJSON("/api/settings/test/gemini", {
-              method: "POST", body: JSON.stringify(typed ? { key: typed } : {}) })
-          : await king.fetchJSON(`/api/ai/providers/${gemini.id}/test`, {
-              method: "POST", body: "{}" });
-        out.textContent = r.message;
-        out.className = "result " + (r.ok ? "ok" : "err");
-      } catch (err) {
-        // A server sentence (e.g. the 429 one) is shown as is; anything
-        // else (no answer, a proxy's non-JSON 5xx) reads as a network error.
-        out.textContent = err.data?.error ? err.message : `Network error: ${err.message}`;
-        out.className = "result err";
-      } finally {
-        testBtn.disabled = false;
-      }
-    });
-    saveBtn.addEventListener("click", async () => {
-      const payload = {};
-      if (input.value !== "") payload.GEMINI_API_KEY = input.value;
-      try {
-        const r = await king.fetchJSON("/api/settings/secrets", { method: "PATCH", body: JSON.stringify(payload) });
-        data.env = r.env || data.env;
-        king.toast(r.persisted ? "Saved." : "Saved (in-memory only — disk write failed).", r.persisted ? "success" : "error");
-        renderAIProviders(body);
-      } catch (e) { king.toast(e.message, "error"); }
-    });
+      text: "Daily limits count UTC days. Keys are kept in app.env and never shown again." }));
   }
 
-  function providerCard(p, sectionBody) {
-    const card = el("div", { className: "data-tool", dataset: { providerId: String(p.id) } });
-    const head = el("p", {}, [el("strong", { text: p.label })]);
-    head.appendChild(document.createTextNode(
-      ` · ${p.kind} · ${p.locality === "hosted" ? "internet" : "local network"}` +
-      ` · ${AI_STATE_TEXT[p.state] || p.state}` +
-      (p.state === "no_key" ? "" : ` · key ${p.key_set ? "set" : "not set"}`)));
-    card.appendChild(head);
-
-    const enabled = el("input", { type: "checkbox", dataset: { field: "enabled" } });
-    enabled.checked = !!p.enabled;
-    card.appendChild(el("div", { className: "kv-row" }, [
-      el("span", { className: "key", text: "enabled" }), enabled]));
-    const priority = el("input", { type: "number", min: "1", max: "1000", step: "1",
-                                   dataset: { field: "priority" } });
-    priority.value = p.priority;
-    card.appendChild(el("div", { className: "kv-row" }, [
-      el("span", { className: "key", text: "priority (1 is tried first)" }), priority]));
+  // The model, daily-limit and context fields of a provider form, filled
+  // from `p` (null: a new provider).
+  function providerFields(card, p, ctx) {
     const models = {}, caps = {};
     AI_ROLES.forEach((role) => {
-      models[role] = el("input", { type: "text", maxlength: "128", dataset: { model: role } });
-      models[role].value = p.models[role] || "";
-      card.appendChild(el("div", { className: "kv-row" }, [
-        el("span", { className: "key", text: `${role} model` }), models[role]]));
+      models[role] = textInput(p ? p.models[role] : "", { maxlength: "128", dataset: { model: role } });
+      card.appendChild(kvRow(`${role} model (${roleUsers(ctx.status, role)})`, models[role]));
     });
     AI_ROLES.forEach((role) => {
       caps[role] = el("input", { type: "number", min: "0", step: "1",
-                                 placeholder: "no cap", dataset: { cap: role } });
-      caps[role].value = p.daily_caps[role] ?? "";
-      card.appendChild(el("div", { className: "kv-row" }, [
-        el("span", { className: "key", text: `${role} calls per day` }), caps[role]]));
+                                 placeholder: "no limit", dataset: { cap: role } });
+      caps[role].value = p ? (p.daily_caps[role] ?? "") : "";
+      card.appendChild(kvRow(`${role} calls per day`, caps[role]));
     });
-    const save = el("button", { className: "btn btn-primary", type: "button",
-                                dataset: { act: "provider-save" }, text: "Save" });
-    const test = el("button", { className: "btn", type: "button",
-                                dataset: { act: "provider-test" }, text: "Test" });
-    const out = el("span", { className: "result" });
-    card.appendChild(el("div", { style: "display:flex; gap:.5rem; align-items:center; margin-top: var(--sp-2);" },
-                        [save, test, out]));
+    const context = el("input", { type: "number", min: "512", step: "1",
+                                  dataset: { field: "context_tokens" } });
+    card.appendChild(kvRow("context (tokens)", context));
+    return { models, caps, context };
+  }
 
-    save.addEventListener("click", async () => {
-      const payload = { enabled: enabled.checked, models: {}, daily_caps: {} };
-      const prio = Number(priority.value);
-      payload.priority = Number.isInteger(prio) ? prio : priority.value;
+  function contextPlaceholder(p) {
+    return p.context_tokens_default
+      ? `default: ${p.context_tokens_default}` : "default: no limit";
+  }
+
+  function contextHint(ctx, kind) {
+    const least = ctx.listing.context_tokens_min?.[kind];
+    return "Context: the most text, in tokens, this provider takes in one request. " +
+      "Empty is the default: 4096 for a server on your network, no limit for an " +
+      "internet provider." + (least ? ` At least ${least}.` : "");
+  }
+
+  function providerCard(p, index, ctx) {
+    const card = el("div", { className: "data-tool", dataset: { providerId: String(p.id) } });
+    const where = p.locality === "hosted" ? "internet" : "your network";
+    const kind = AI_KIND_LABELS[p.kind] || p.kind;
+    const head = el("p", {}, [el("strong", { text: p.label })]);
+    head.appendChild(document.createTextNode(
+      (kind === p.label ? "" : ` · ${kind}`) + ` · ${where}` +
+      ` · ${AI_STATE_TEXT[p.state] || p.state}` +
+      // "no key · key not set" would say it twice.
+      (p.state === "no_key" ? "" : ` · key ${p.key.set ? `set (${p.key.length} characters)` : "not set"}`)));
+    card.appendChild(head);
+    if (AI_STATE_HELP[p.state]) {
+      card.appendChild(el("p", { className: "hint", dataset: { stateHelp: p.state },
+                                 text: AI_STATE_HELP[p.state] }));
+    }
+    if (p.rung) {
+      card.appendChild(el("p", { className: "hint",
+        text: `Reply format in use: ${p.rung} (King steps down by itself when a server does not support one).` }));
+    }
+
+    const label = textInput(p.label, { maxlength: "60", dataset: { field: "label" } });
+    card.appendChild(kvRow("name", label));
+    let baseUrl = null;
+    if (p.kind !== "gemini") {
+      baseUrl = textInput(p.base_url, { maxlength: "2048", dataset: { field: "base_url" } });
+      card.appendChild(kvRow("base URL", baseUrl));
+      card.appendChild(el("p", { className: "hint", text: AI_BASE_URL_HINT }));
+    }
+    const enabled = el("input", { type: "checkbox", dataset: { field: "enabled" } });
+    enabled.checked = !!p.enabled;
+    card.appendChild(kvRow("enabled", enabled));
+    const { models, caps, context } = providerFields(card, p, ctx);
+    context.value = p.context_tokens_set ?? "";  // empty: the default
+    context.placeholder = contextPlaceholder(p);
+    card.appendChild(el("p", { className: "hint", text: contextHint(ctx, p.kind) }));
+    const key = el("input", { type: "password", autocomplete: "off", dataset: { field: "key" },
+      placeholder: p.key.set ? "set · leave empty to keep" : "not set" });
+    card.appendChild(kvRow(p.kind === "gemini" ? "key (GEMINI_API_KEY)" : "key (optional)", key));
+    if (p.kind === "gemini") {
+      card.appendChild(el("p", { className: "hint", text: AI_GEMINI_KEY_NOTE }));
+    }
+
+    const button = (act, text, cls = "btn") =>
+      el("button", { className: cls, type: "button", dataset: { act }, text });
+    const save = button("provider-save", "Save", "btn btn-primary");
+    const test = button("provider-test", "Test");
+    const actions = [save, test];
+    if (p.key.set) actions.push(button("provider-remove-key", "Remove key"));
+    const providers = ctx.listing.providers;
+    const up = button("provider-up", "Move up");
+    const down = button("provider-down", "Move down");
+    up.disabled = index === 0;
+    down.disabled = index === providers.length - 1;
+    const del = button("provider-delete", "Delete");
+    actions.push(up, down, del);
+    const out = el("span", { className: "result", role: "status" });
+    card.appendChild(el("div", { style: "display:flex; flex-wrap:wrap; gap:.5rem; align-items:center; margin-top: var(--sp-2);" },
+                        [...actions, out]));
+
+    const busy = async (btn, work) => {
+      btn.disabled = true;
+      try { await work(); } finally { btn.disabled = false; }
+    };
+    save.addEventListener("click", () => busy(save, async () => {
+      const payload = { label: label.value, enabled: enabled.checked, models: {}, daily_caps: {},
+                        context_tokens: wholeOrNull(context) };
+      if (baseUrl) payload.base_url = baseUrl.value;
       AI_ROLES.forEach((role) => {
-        const m = models[role].value.trim();
-        payload.models[role] = m || null;
-        const c = caps[role].value.trim();
-        payload.daily_caps[role] = c === "" ? null : (Number.isInteger(Number(c)) ? Number(c) : c);
+        payload.models[role] = models[role].value.trim() || null;
+        payload.daily_caps[role] = wholeOrNull(caps[role]);
       });
-      save.disabled = true;
+      if (key.value.trim()) payload.key = key.value.trim();
       try {
         await king.fetchJSON(`/api/ai/providers/${p.id}`, {
           method: "PATCH", body: JSON.stringify(payload) });
         king.toast("Saved.", "success");
-        renderAIProviders(sectionBody);
-      } catch (e) {
-        out.className = "result err";
-        out.textContent = e.data?.field ? `${e.data.field}: ${e.message}` : e.message;
-      } finally { save.disabled = false; }
-    });
-    test.addEventListener("click", async () => {
-      test.disabled = true;
+        ctx.reload();
+      } catch (e) { showResult(out, false, writeError(e)); }
+    }));
+    test.addEventListener("click", () => busy(test, async () => {
       out.className = "result"; out.textContent = "Testing…";
       try {
         const r = await king.fetchJSON(`/api/ai/providers/${p.id}/test`, {
           method: "POST", body: "{}" });
-        out.textContent = r.message;
-        out.className = "result " + (r.ok ? "ok" : "err");
+        showResult(out, r.ok, r.message);
+        if (r.ok && p.state !== "closed") ctx.reload();  // a pass may clear a state
+      } catch (e) { showResult(out, false, e.message); }
+    }));
+    card.querySelector('[data-act="provider-remove-key"]')?.addEventListener("click", (ev) => {
+      if (!confirm(`Remove the key of ${p.label}? Its line in app.env is emptied.`)) return;
+      busy(ev.currentTarget, async () => {
+        try {
+          await king.fetchJSON(`/api/ai/providers/${p.id}`, {
+            method: "PATCH", body: JSON.stringify({ key: null }) });
+          king.toast("Key removed.", "success");
+          ctx.reload();
+        } catch (e) { showResult(out, false, writeError(e)); }
+      });
+    });
+    const move = (step) => async () => {
+      const ids = providers.map((x) => x.id);
+      const to = index + step;
+      [ids[index], ids[to]] = [ids[to], ids[index]];
+      try {
+        await king.fetchJSON("/api/ai/providers/order", {
+          method: "POST", body: JSON.stringify({ ids }) });
+        ctx.reload();
+      } catch (e) { showResult(out, false, e.message); }
+    };
+    up.addEventListener("click", () => busy(up, move(-1)));
+    down.addEventListener("click", () => busy(down, move(1)));
+    del.addEventListener("click", () => {
+      const extra = p.kind === "gemini" ? " GEMINI_API_KEY is emptied." : " Its key is removed from app.env.";
+      if (!confirm(`Delete ${p.label}?${extra} Its AI activity stays.`)) return;
+      busy(del, async () => {
+        try {
+          await king.fetchJSON(`/api/ai/providers/${p.id}`, { method: "DELETE" });
+          king.toast("Deleted.", "success");
+          ctx.reload();
+        } catch (e) { showResult(out, false, e.message); }
+      });
+    });
+    return card;
+  }
+
+  function addProviderForm(ctx) {
+    const wrap = el("div", { dataset: { aiAdd: "" } });
+    const open = el("button", { className: "btn", type: "button", dataset: { act: "provider-add-open" },
+                                text: "Add a provider" });
+    wrap.appendChild(open);
+    open.addEventListener("click", () => {
+      open.hidden = true;
+      const form = addForm(ctx, () => { form.remove(); open.hidden = false; });
+      wrap.appendChild(form);
+    });
+    return wrap;
+  }
+
+  function addForm(ctx, close) {
+    const { listing } = ctx;
+    const hasGemini = listing.providers.some((p) => p.kind === "gemini");
+    const kinds = listing.kinds.filter((k) => k !== "gemini" || !hasGemini);
+    const card = el("div", { className: "data-tool", dataset: { aiAddForm: "" } });
+    card.appendChild(el("p", { className: "eyebrow", text: "New AI provider" }));
+    const kind = el("select", { dataset: { field: "kind" } });
+    kinds.forEach((k) => kind.appendChild(el("option", { value: k, text: AI_KIND_LABELS[k] || k })));
+    card.appendChild(kvRow("kind", kind));
+    const label = textInput("", { maxlength: "60", dataset: { field: "label" } });
+    card.appendChild(kvRow("name", label));
+    const baseUrl = textInput("", { maxlength: "2048", placeholder: "http://10.0.0.1:11434/v1",
+                                    dataset: { field: "base_url" } });
+    const baseRow = kvRow("base URL", baseUrl);
+    const baseHint = el("p", { className: "hint", text: AI_BASE_URL_HINT });
+    card.append(baseRow, baseHint);
+    const enabled = el("input", { type: "checkbox", dataset: { field: "enabled" } });
+    enabled.checked = true;
+    card.appendChild(kvRow("enabled", enabled));
+    const { models, caps, context } = providerFields(card, null, ctx);
+    const contextNote = el("p", { className: "hint" });
+    card.appendChild(contextNote);
+    const capsNote = el("p", { className: "hint",
+      text: `An internet provider needs a daily limit for every role it has a model for: ` +
+            `${listing.suggested_daily_cap} a day is suggested, filled in for an https address. ` +
+            "Limits count UTC days." });
+    card.appendChild(capsNote);
+    const key = el("input", { type: "password", autocomplete: "off", dataset: { field: "key" } });
+    card.appendChild(kvRow("key", key));
+    const geminiNote = el("p", { className: "hint", text: AI_GEMINI_KEY_NOTE });
+    card.appendChild(geminiNote);
+    const add = el("button", { className: "btn btn-primary", type: "button",
+                               dataset: { act: "provider-add" }, text: "Add" });
+    const cancel = el("button", { className: "btn", type: "button", text: "Cancel" });
+    const out = el("span", { className: "result", role: "status" });
+    card.appendChild(el("div", { style: "display:flex; flex-wrap:wrap; gap:.5rem; align-items:center; margin-top: var(--sp-2);" },
+                        [add, cancel, out]));
+
+    // An https address may be an internet provider, which needs a daily
+    // limit per role it has a model for: prefill the suggested one there.
+    const suggestCaps = () => {
+      AI_ROLES.forEach((role) => {
+        if (models[role].value.trim() && caps[role].value === "") {
+          caps[role].value = String(listing.suggested_daily_cap);
+        }
+      });
+    };
+    const maybeSuggest = () => {
+      if (kind.value !== "gemini" && /^https:\/\//i.test(baseUrl.value.trim())) suggestCaps();
+    };
+    baseUrl.addEventListener("change", maybeSuggest);
+    AI_ROLES.forEach((role) => models[role].addEventListener("change", maybeSuggest));
+    const showKind = () => {
+      const gemini = kind.value === "gemini";
+      baseRow.hidden = baseHint.hidden = gemini;
+      capsNote.hidden = gemini;
+      geminiNote.hidden = !gemini;
+      label.placeholder = gemini ? "Gemini" : "Home server";
+      AI_ROLES.forEach((role) => {
+        models[role].placeholder = gemini ? "default" : "";
+        caps[role].placeholder = gemini ? "default" : "no limit";
+      });
+      context.placeholder = gemini ? "default: no limit" : "default";
+      contextNote.textContent = contextHint(ctx, kind.value);
+      key.placeholder = gemini ? "needed to use Gemini" : "optional (a local server has none)";
+    };
+    kind.addEventListener("change", showKind);
+    showKind();
+
+    cancel.addEventListener("click", close);
+    add.addEventListener("click", async () => {
+      const gemini = kind.value === "gemini";
+      const payload = { kind: kind.value, enabled: enabled.checked };
+      if (label.value.trim() || !gemini) payload.label = label.value;
+      if (!gemini) payload.base_url = baseUrl.value;
+      const chosen = {}, limits = {};
+      AI_ROLES.forEach((role) => {
+        const m = models[role].value.trim();
+        if (m) chosen[role] = m;
+        const c = wholeOrNull(caps[role]);
+        if (c !== null) limits[role] = c;
+      });
+      // Gemini keeps its default models and limits unless some are typed.
+      if (Object.keys(chosen).length) payload.models = chosen;
+      if (Object.keys(limits).length) payload.daily_caps = limits;
+      const figure = wholeOrNull(context);
+      if (figure !== null) payload.context_tokens = figure;
+      if (key.value.trim()) payload.key = key.value.trim();
+      add.disabled = true;
+      try {
+        await king.fetchJSON("/api/ai/providers", { method: "POST", body: JSON.stringify(payload) });
+        king.toast("Added. Press Test to check it.", "success");
+        ctx.reload();
       } catch (e) {
-        out.textContent = e.data?.error ? e.message : `Network error: ${e.message}`;
-        out.className = "result err";
-      } finally { test.disabled = false; }
+        showResult(out, false, writeError(e));
+        if (e.data?.field === "daily_caps") {
+          suggestCaps();
+          out.textContent += " The suggested limit is filled in: press Add again.";
+        }
+      } finally { add.disabled = false; }
     });
     return card;
   }
@@ -499,11 +729,13 @@
     const tbody = el("tbody");
     rows.forEach((r) => {
       const where = r.locality === "hosted" ? "internet"
-        : r.locality === "none" ? "—" : "local network";
-      const status = r.status === "refused" && r.reason ? `refused (${r.reason})` : r.status;
-      // A refused run reached no provider: it has no token counts.
+        : r.locality === "none" ? "—" : "your network";
+      const status = r.status === "refused" && r.reason
+        ? (AI_REASON_TEXT[r.reason] || `refused (${r.reason})`) : r.status;
+      // A refused or skipped run reached no provider: it has no token counts.
       const refused = r.status === "refused";
-      const cells = [aiTaskLabel(r.task), r.provider || "—", where, status, String(r.n),
+      const provider = r.provider || (r.provider_deleted ? "deleted provider" : "—");
+      const cells = [aiTaskLabel(r.task), provider, where, status, String(r.n),
                      refused ? "—" : String(r.in_t), refused ? "—" : String(r.out_t)];
       const tr = el("tr", { style: "border-top:1px dotted var(--hairline);" });
       cells.forEach((value, i) => tr.appendChild(el("td", {
@@ -535,19 +767,20 @@
     const limits = el("ul", { dataset: { aiLimits: "" } });
     d.tasks.forEach((t) => {
       const text = t.daily_cap === null
-        ? `${aiTaskLabel(t.task)}: no limit of its own (each provider's ${t.role} cap applies)`
+        ? `${aiTaskLabel(t.task)}: no limit of its own (each provider's ${t.role} limit applies)`
         : `${aiTaskLabel(t.task)}: ${t.runs_today} of ${t.daily_cap} runs today (${t.role} model)`;
       limits.appendChild(el("li", { text }));
     });
     d.providers.forEach((p) => {
       const text = p.daily_cap === null
-        ? `${p.label} · ${p.role}: ${p.used_today} calls today, no cap`
+        ? `${p.label} · ${p.role}: ${p.used_today} calls today, no limit`
         : `${p.label} · ${p.role}: ${p.used_today} of ${p.daily_cap} calls today`;
       limits.appendChild(el("li", { text }));
     });
     body.appendChild(limits);
     body.appendChild(el("p", { className: "hint",
-      text: "Limits count UTC days. A run refused as busy or over a limit is listed as refused." }));
+      text: "Limits count UTC days. A run refused as busy or over a limit is listed as refused; " +
+            "a provider skipped because the text was too long for its context is listed as skipped." }));
   }
 
   // ---- helpers used by multiple renderers ----

@@ -261,6 +261,12 @@ TASK = register(Task(
     build=build,
     check=check,
     max_output_tokens=2048,  # the 3.1 Gemini client's generationConfig
+    # R2.5 ("Riduci la riserva"): the least output worth asking a provider
+    # with a tight window for. Step 0's page (8 ingredients, 5 steps) came
+    # back well under 1,024 tokens; a recipe of ~15 lines and ~8 steps is
+    # about 500. 768 leaves half again, and an 8,000-character page still
+    # fits a 4,096 window (whose room, by the pessimistic estimate, is 940).
+    min_output_tokens=768,
     attempt_timeout_s=30,    # the 3.1 Gemini client's timeout
     total_timeout_s=90,
     daily_cap=100,

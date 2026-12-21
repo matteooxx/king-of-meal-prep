@@ -36,7 +36,7 @@ Gunicorn (one process, eight gthread threads)
         +-- domain services and planners
         +-- SQLite application database (read/write)
         +-- SQLite nutrition index (read-only)
-        +-- AI layer (ai/), optional Gemini HTTPS API
+        +-- AI layer (ai/), optional AI providers (Gemini, OpenAI-compatible servers)
 ```
 
 The reference container runs as UID/GID `1000:1000`, drops all capabilities,
@@ -55,7 +55,7 @@ directory and temporary filesystem are writable.
 | `pantry/dao.py` | pantry stock and reversible consumption |
 | `pantry/units.py` | canonical identity and unit conversion |
 | `recipes/` | recipe persistence, scrape, safe fetch, AI page import, text import |
-| `ai/` | AI layer: registry, schema check, call log and caps, router, transport, Gemini adapter, tasks |
+| `ai/` | AI layer: registry, schema check, call log and caps, router, address boundary, transport, Gemini and OpenAI-compatible adapters, tasks |
 | `barcodes/` | GTIN validation, Open Food Facts parsing, lookup and cache |
 | `recognition.py` | durable unknown-barcode, product-photo, and OCR review |
 | `receipts.py` | receipt parsing, reconciliation, pantry commit, price history |
@@ -509,13 +509,23 @@ API groups:
 - `GET /api/ai/usage`: AI activity for today, 7 days and 30 days (UTC days),
   grouped by task, provider, locality, privacy and status, plus each task's
   daily cap and each provider's cap and use per model role
-- `GET /api/ai/providers`, `PATCH /api/ai/providers/<id>` (enabled, priority,
-  models, daily caps), `POST /api/ai/providers/<id>/test` (saved provider and
-  saved key only); keys are never returned
+- `GET /api/ai/providers` (the providers with `rung`, `context_tokens`,
+  `context_tokens_set`, `context_tokens_default`, the kinds that can be added,
+  `suggested_daily_cap` and `context_tokens_min`); `POST /api/ai/providers`
+  (add, 30 an hour); `PATCH /api/ai/providers/<id>` (label, base URL, enabled,
+  priority, models, daily caps, context figure and `key`: a string sets it,
+  `null` removes it; 60 an hour); `DELETE /api/ai/providers/<id>` (30 an
+  hour); `POST /api/ai/providers/order` (`{"ids": [...]}`, 60 an hour);
+  `POST /api/ai/providers/<id>/test` (saved provider and saved key only, 10 an
+  hour). A refused change answers `400` with `{error, field}`. Keys are never
+  returned: only `{set, length}`. While setup is unfinished only `GET` and
+  `POST /api/ai/providers`, `PATCH /api/ai/providers/<id>` and the Test are
+  allowed
 - `/api/recipes/generate` (10 an hour), `/api/recipes/from-url` (30 an hour)
-- Deprecated, removed in 4.0.0: `/api/llm/budget` (use `/api/ai/usage`) and
-  `POST /api/settings/test/gemini` (use `/api/ai/providers/<id>/test`); both
-  still answer
+- Removed in 4.0.0: `GET /api/llm/budget` (use `/api/ai/usage`),
+  `POST /api/settings/test/gemini` (use `/api/ai/providers/<id>/test`),
+  `PATCH /api/settings/secrets` (use `PATCH /api/ai/providers/<id>`) and the
+  `env` field of `GET /api/settings`
 
 `GET /health` returns readiness for both SQLite
 databases plus the schema version. It returns `503` when either database is not
@@ -554,9 +564,11 @@ owner's browser from acting on the app:
 - requests for a host name outside `TRUSTED_HOSTS` are refused with `400`,
   which also stops DNS rebinding. Keep that list exact.
 
-Secrets live in `runtime/app.env`. The Settings UI never returns secret values;
-it returns only whether a secret is set and its length. Updates are locked,
-written atomically, and kept mode `0600`.
+Secrets live in `runtime/app.env`. No route returns a secret value; AI provider
+keys are reported only as whether one is set and its length. Updates are locked
+and written atomically: a temporary file is filled, set to mode `0600`, then
+renamed. The temporary file is created with the process umask, so the image runs
+with `umask 077`; start the app with `umask 077` outside the container too.
 
 ## 7. External Data
 
@@ -614,8 +626,10 @@ AI is optional. Every call goes through the `ai/` package; only `ai/store.py`
 imports `db`, task builders import only the standard library and
 `ai.registry`, and nothing outside `ai/` imports `ai.transport` or
 `ai.adapters` (`tests/test_z_ai_boundary.py` enforces this and runs a canary
-that household data never reaches a hosted request). Gemini is the only
-provider in this release. Three tasks exist, all generic: `recipe_generate`
+that household data never reaches a hosted request). A provider is Gemini or an
+OpenAI-compatible server (for example Ollama), added, ordered and deleted in
+Settings; keys live in `app.env` as `GEMINI_API_KEY` and
+`AI_PROVIDER_<n>_API_KEY`, bound to the provider id. Three tasks exist, all generic: `recipe_generate`
 (5 runs a day), `recipe_import_page` (100 pages a day sent to AI import,
 a valid "not a recipe" answer included; pages recipe-scrapers parses never
 count) and `translate_terms` (no task cap). Each attempt is logged in
@@ -623,10 +637,17 @@ count) and `translate_terms` (no task cap). Each attempt is logged in
 started or succeeded; the provider's cap for a model role counts attempts
 started or succeeded, and a failed attempt stops counting once closed
 (Gemini starts at 1200 a day for the fast model and 40 for the quality
-model). Code must never send profile measurements, pantry inventory, meal
+model). Each provider has an address class (private or hosted), decided from
+its base URL when saved and again before every attempt; requests are pinned to
+the addresses that attempt resolved, and a changed class marks the provider
+and sends nothing (SECURITY.md, "AI Provider Privacy"). Providers are tried in
+their set order and a failure falls back to the next enabled one. A provider
+with a context figure (4096 for a private one unless set) is sent a request
+only if the prompt and a useful answer fit; otherwise it is skipped, and when
+that is the only obstacle the task answers `too_long`. Code must never send profile measurements, pantry inventory, meal
 history, credentials, or training data. Page text is fenced as untrusted, and
-the reply must match the task's schema. The key Test uses a free
-`countTokens` request. Log lines that carry an AI key or key header are
+the reply must match the task's schema. The Test of a Gemini key uses a free
+`countTokens` request; an OpenAI-compatible server gets `GET {base}/models`. Log lines that carry an AI key or key header are
 redacted.
 
 ## 8. Development and Tests
@@ -658,7 +679,7 @@ Every test module also fences its own database (`tests/_db_guard.py`).
 Neither the guard nor the Makefile clears `GEMINI_API_KEY`: a test run with it exported
 could reach Google through background translations, so unset it first.
 
-Expected tail: `Ran 881 tests`, `OK`, `API smoke test passed`, exit `0`.
+Expected tail: `Ran 1172 tests`, `OK`, `API smoke test passed`, exit `0`.
 `AI-HANDBOOK.md` records the two disposable container paths that validate a
 published snapshot.
 
@@ -712,6 +733,27 @@ Stop:
 ```bash
 docker compose down
 ```
+
+Check the configured AI providers against the golden samples (manual only,
+never in CI):
+
+```bash
+docker exec -it <king container> python scripts/check-ai-provider.py
+```
+
+It sends invented sample texts to the configured providers (hosted ones
+included), prints PASS, FAIL or TOO_LONG per sample, uses the daily caps (2 of
+the 5 recipe generations) and writes `ai_calls` rows. Run it only with
+`docker exec` in the running container, never with `docker run` of a new image
+on the production volume. To test one provider, put it first or disable the
+others.
+
+To reach an AI server on another Docker network by name, copy
+`compose.ai-network.example.yaml` outside the repository, replace
+`<ai-network>` and pass the copy after `compose.yaml` in every compose command
+(or set `COMPOSE_FILE`): a command without it recreates the app without that
+network.
+Every container on that network reaches the app's HTTP port with owner rights.
 
 Do not bind the reference Compose port to a public interface without a
 separate hardened HTTPS/authentication boundary: the app has none of its own.
@@ -798,8 +840,10 @@ import.
 ### Encrypted Full Backups
 
 The full-backup endpoint takes a passphrase of 12-256 characters and creates a
-consistent SQLite snapshot plus `app.env` when present. Stored review and
-receipt photos are inside the database and therefore included.
+consistent SQLite snapshot. Stored review and receipt photos are inside the
+database and therefore included. `app.env` is not included: its manifest says
+`contains_app_env: false`. Backups made by earlier releases may contain
+`app.env`; they keep the same format version, validate, and stage it as before.
 
 The `.kingbackup` format uses:
 
@@ -807,8 +851,8 @@ The `.kingbackup` format uses:
 - scrypt (`N=32768`, `r=8`, `p=1`) with a random 16-byte salt;
 - a random 12-byte nonce;
 - authenticated format, creation-time, and schema metadata;
-- a deterministic uncompressed tar payload containing `manifest.json`,
-  `database.sqlite`, and optionally `app.env`.
+- a deterministic uncompressed tar payload containing `manifest.json` and
+  `database.sqlite` (plus `app.env` in backups made by earlier releases).
 
 Temporary plaintext and partial encrypted files are mode `0600` and removed on
 success or failure. The downloaded backup is not retained by the application
@@ -841,7 +885,7 @@ Staging requires an empty directory and writes only:
 
 ```text
 data.db.restored
-app.env.restored     # only when the backup contains app.env
+app.env.restored     # only when the backup contains app.env (earlier releases)
 ```
 
 Files are installed atomically within the staging directory with mode `0600`.
@@ -856,9 +900,19 @@ The command deliberately never replaces live files or starts/stops the app.
 5. Confirm the reported schema and creation time match the intended source
    revision.
 6. Replace `runtime/data.db` and, when intended, `runtime/app.env` from the
-   staged files using an atomic, mode-preserving host operation.
+   staged files using an atomic, mode-preserving host operation. A backup
+   without `app.env` stages none: keep the current `runtime/app.env`, or, when
+   none survives, create one with `python scripts/init-local-env.py`, set
+   `FORCE_HTTPS` and `TRUSTED_HOSTS`, and enter the AI provider keys again in
+   Settings after the start.
 7. Remove stale `data.db-wal` and `data.db-shm` only while the app is stopped
    and only after the original runtime was preserved.
+   Warning: `AI_PROVIDER_<n>_API_KEY` lines are bound to the provider id,
+   not to its URL. Restoring a database from another install, or one where a
+   provider's base URL differed, while keeping the current `app.env` can send
+   a kept key to a different endpoint. Check each provider's base URL in
+   Settings, or empty the line, before the first request. Changing a base URL
+   does not clear its key.
 8. Start the matching application revision and verify `/health`, a page load,
    database `quick_check`, foreign keys, pantry, recipes, and one
    non-destructive settings read.
@@ -936,7 +990,6 @@ detected item lines remains available for inspection or discard.
 - Confirm the passphrase is 12-256 characters and entered identically.
 - Confirm free space in `DB_BACKUP_DIR` for a plaintext SQLite snapshot and
   encrypted output during creation.
-- Confirm `app.env` is at most 1 MiB and readable by the app user.
 - An incorrect passphrase and a modified/truncated archive intentionally return
   the same authentication failure.
 - Validation does not repair a backup. Retain the failed file for diagnosis and
@@ -987,4 +1040,5 @@ unsafe Git history remain.
   Measure with `python tests/fixtures/synthetic_planner.py --recipes 300
   --runs 5` (invented data, temporary database, prints timings, not run by the
   test suite)
-- AI features require an external provider (Gemini)
+- AI features need a configured provider (Gemini, or an OpenAI-compatible
+  server); with none, they are off and the rest of the app works

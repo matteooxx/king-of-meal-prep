@@ -37,6 +37,7 @@ from unittest import mock
 
 import httpx
 
+from ai import boundary as B
 from ai import transport as T
 from ai.adapters import CODES, HTTPRequest, ProviderError
 from ai.adapters import gemini as G
@@ -61,6 +62,18 @@ from test_z_ai_gemini import (  # noqa: E402  (shared fixtures)
 URL = ("https://generativelanguage.googleapis.com/v1beta/models/"
        "gemini-2.5-flash:generateContent")
 TIMEOUTS = Timeouts(connect=5, read=30, total=30)
+# Gemini's host as an attempt classifies it (R2.3): hosted, pinned to a
+# global address. MockTransport replaces the pinned connection here;
+# tests/test_z_ai_pinning.py covers the pinning itself.
+GEMINI_ENDPOINT = B.Classification(
+    address_class=B.HOSTED, scheme="https", host="generativelanguage.googleapis.com",
+    port=443, addresses=("8.8.8.8",), host_is_literal=False)
+
+
+def loopback_endpoint(scheme: str, port: int) -> B.Classification:
+    """The endpoint of a test server on 127.0.0.1 (an allow-listed literal)."""
+    return B.Classification(address_class=B.PRIVATE, scheme=scheme, host="127.0.0.1",
+                            port=port, addresses=("127.0.0.1",), host_is_literal=True)
 
 
 def gemini_request(user=f"hello {PROMPT_SENTINEL}"):
@@ -142,6 +155,7 @@ class TransportCase(unittest.TestCase):
         rec = Recorder(respond)
         kw.setdefault("privacy", GENERIC)
         kw.setdefault("timeouts", TIMEOUTS)
+        kw.setdefault("endpoint", GEMINI_ENDPOINT)
         result = T.send(request or gemini_request(), transport=rec.transport, **kw)
         return result, rec
 
@@ -149,6 +163,7 @@ class TransportCase(unittest.TestCase):
         rec = Recorder(respond)
         kw.setdefault("privacy", GENERIC)
         kw.setdefault("timeouts", TIMEOUTS)
+        kw.setdefault("endpoint", GEMINI_ENDPOINT)
         with self.assertRaises(ProviderError) as cm:
             T.send(request or gemini_request(), transport=rec.transport, **kw)
         e = cm.exception
@@ -236,14 +251,38 @@ class RequestTests(TransportCase):
                 result = task.parse(G.parse_response(data).text, inputs)
                 self.assertTrue(result)
 
-    def test_only_post_is_sent(self):
-        for method in ("GET", "PUT", "post"):
+    def test_only_post_and_get_are_sent(self):
+        # R2.3: GET for a probe (openai_compat's GET {base}/models), with an
+        # empty body and no Content-Type; any other method is refused.
+        for method in ("PUT", "post", "get", "DELETE", "HEAD"):
             with self.subTest(method):
                 req = HTTPRequest(url=URL, headers={}, body=b"{}", method=method)
                 rec = Recorder(ok())
                 with self.assertRaises(ValueError):
-                    T.send(req, privacy=GENERIC, timeouts=TIMEOUTS, transport=rec.transport)
+                    T.send(req, privacy=GENERIC, timeouts=TIMEOUTS,
+                           endpoint=GEMINI_ENDPOINT, transport=rec.transport)
                 self.assertEqual(rec.requests, [])
+        for body, headers in ((b"{}", {}), (b"", {"Content-Type": "application/json"}),
+                              (b"", {"content-type": "text/plain"})):
+            with self.subTest(body=body, headers=headers):
+                req = HTTPRequest(url=URL, headers=headers, body=body, method="GET")
+                rec = Recorder(ok())
+                with self.assertRaises(ValueError):
+                    T.send(req, privacy=GENERIC, timeouts=TIMEOUTS,
+                           endpoint=GEMINI_ENDPOINT, transport=rec.transport)
+                self.assertEqual(rec.requests, [])
+
+    def test_a_get_goes_without_body_or_content_type(self):
+        req = HTTPRequest(url=URL, headers={"Accept": "application/json",
+                                            G.KEY_HEADER: KEY}, body=b"", method="GET")
+        data, rec = self.send(ok({"data": []}), request=req)
+        self.assertEqual(data, {"data": []})
+        [r] = rec.requests
+        self.assertEqual(r.method, "GET")
+        self.assertEqual(r.content, b"")
+        self.assertNotIn("content-type", r.headers)
+        self.assertNotIn("content-length", r.headers)
+        self.assertEqual(r.headers["accept-encoding"], "gzip")
 
     def test_urls_that_could_carry_a_key_are_refused_unsent(self):
         for url in (URL + "?key=" + KEY, "https://u:p@example.test/x",
@@ -252,7 +291,8 @@ class RequestTests(TransportCase):
                 req = HTTPRequest(url=url, headers={}, body=b"{}")
                 rec = Recorder(ok())
                 with self.assertRaises(ValueError):
-                    T.send(req, privacy=GENERIC, timeouts=TIMEOUTS, transport=rec.transport)
+                    T.send(req, privacy=GENERIC, timeouts=TIMEOUTS,
+                           endpoint=GEMINI_ENDPOINT, transport=rec.transport)
                 self.assertEqual(rec.requests, [])
 
     def test_personal_prompt_is_refused_before_any_request(self):
@@ -724,11 +764,15 @@ class DeadlineSocketTests(TransportCase):
                           headers={"Content-Type": "application/json",
                                    G.KEY_HEADER: KEY},
                           body=json.dumps({"q": PROMPT_SENTINEL}).encode())
-        transport = (httpx.HTTPTransport(verify=client_tls)
-                     if client_tls is not None else None)
+        if client_tls is not None:
+            # The production (pinned) path, with the test CA (R2.3).
+            patcher = mock.patch.object(T, "_ssl_context", lambda: client_tls)
+            patcher.start()
+            self.addCleanup(patcher.stop)
         t0 = time.monotonic()
         try:
-            data = T.send(req, privacy=GENERIC, timeouts=DEADLINE, transport=transport)
+            data = T.send(req, privacy=GENERIC, timeouts=DEADLINE,
+                          endpoint=loopback_endpoint(scheme, server.port))
             return data, None, time.monotonic() - t0
         except ProviderError as e:
             self.assertClean(e)

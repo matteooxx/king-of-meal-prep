@@ -94,7 +94,28 @@
 
   // ---- add modal ----
 
-  function openAdd() { openModal("addModal"); }
+  function openAdd() {
+    openModal("addModal");
+    checkGenerateOption();
+  }
+
+  // Owner rule: AI is optional. With generation unable to run (no provider,
+  // today's limit reached, paused), its option is disabled and says why,
+  // pointing to the paths that need no AI.
+  const NO_AI_PATHS = "Type by hand, import a URL or paste text instead.";
+  let generateOptionHint = null;
+  async function checkGenerateOption() {
+    const option = $("generateOption");
+    const hint = $("generateOptionHint");
+    if (generateOptionHint === null) generateOptionHint = hint.textContent;
+    const task = await king.aiTask("recipe_generate");
+    if (!task) return;  // unknown: leave it; the server answers with a sentence
+    const ready = task.state === "ready";
+    option.disabled = !ready;
+    option.setAttribute("aria-disabled", String(!ready));
+    hint.textContent = ready ? generateOptionHint
+      : `${task.message || "AI is not available."} ${NO_AI_PATHS}`;
+  }
   function pickMode(mode) {
     closeModal("addModal");
     editingRid = null;
@@ -108,7 +129,25 @@
     $("generateBlock").hidden = mode !== "generate";
     $("pasteBlock").hidden = mode !== "paste";
     if (mode === "generate") showSentTo();
+    if (mode === "url") showUrlFallback();
     openModal("formModal");
+  }
+
+  // The URL import's AI fallback: say whether it is on, and where a page
+  // that recipe-scrapers cannot read would be sent.
+  const URL_HINT_READY = "Tries recipe-scrapers first; falls back to AI when needed.";
+  let urlFallbackReady = null;  // null: not known
+  async function showUrlFallback() {
+    const hint = $("urlHint");
+    hint.textContent = URL_HINT_READY;
+    urlFallbackReady = null;
+    const task = await king.aiTask("recipe_import_page");
+    if (!task) return;
+    urlFallbackReady = task.state === "ready";
+    hint.textContent = urlFallbackReady
+      ? `Tries recipe-scrapers first; falls back to AI (Sent to: ${task.provider}) when needed.`
+      : `Tries recipe-scrapers. The AI fallback is off: ${task.message || "AI is not available."} ` +
+        "If a page cannot be read, copy the recipe and use Paste raw text.";
   }
 
   // Decision 1: say where a typed request goes before it is sent — the
@@ -118,14 +157,15 @@
     const line = $("genSentTo");
     const request = ++sentToRequest;
     line.textContent = "";
-    let status;
-    try { status = await king.fetchJSON("/api/ai/status"); } catch { return; }
-    if (request !== sentToRequest) return;
-    const task = status.tasks && status.tasks.recipe_generate;
-    if (!task) return;
-    line.textContent = task.state === "ready"
+    $("genGoBtn").disabled = false;
+    const task = await king.aiTask("recipe_generate");
+    if (request !== sentToRequest || !task) return;
+    const ready = task.state === "ready";
+    // Not ready: say why, offer the paths without AI, and do not send.
+    $("genGoBtn").disabled = !ready;
+    line.textContent = ready
       ? `Sent to: ${task.provider}`
-      : (task.message || "");
+      : `${task.message || "AI is not available."} ${NO_AI_PATHS}`;
   }
 
   async function generateRecipe() {
@@ -143,7 +183,7 @@
       out.textContent = "Generated. Review + Save.";
     } catch (e) {
       out.className = "result err";
-      out.textContent = e.data?.error || e.message;
+      out.textContent = e.message;  // the server's fixed sentence, or app.js's
     } finally { document.getElementById("genGoBtn").disabled = false; }
   }
 
@@ -504,10 +544,22 @@
         : "Parsed. Review + Save.";
     } catch (e) {
       $("urlResult").className = "result err";
-      $("urlResult").textContent = e.data?.error || e.message;
+      $("urlResult").textContent = urlImportError(e);
     } finally {
       btn.disabled = false;
     }
+  }
+
+  // The server's "could not parse" answer, told with the way forward: with
+  // the AI fallback off it is the only way; otherwise both readers failed.
+  const URL_NOT_PARSED = "could not parse this URL";
+  function urlImportError(e) {
+    if (e.status !== 422 || e.data?.error !== URL_NOT_PARSED) return e.message;
+    return urlFallbackReady === false
+      ? "recipe-scrapers could not read this page, and the AI fallback is off. " +
+        "Copy the recipe from the page and use Paste raw text instead."
+      : "Could not read a recipe from this page. Copy the recipe from the page " +
+        "and use Paste raw text instead.";
   }
 
   async function save() {

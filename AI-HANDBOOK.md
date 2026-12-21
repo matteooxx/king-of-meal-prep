@@ -15,8 +15,8 @@ feedback, exports, and encrypted backups.
 ## No-Cloud Runtime
 
 No Amazon service is required. The core stack is Flask, SQLite, local files,
-and Docker. Gemini, Open Food Facts, and large nutrition imports are
-optional. Disable online barcode lookup and leave optional credentials empty
+and Docker. AI providers (Gemini or an OpenAI-compatible server), Open Food
+Facts, and large nutrition imports are optional. Disable online barcode lookup and leave optional credentials empty
 for an entirely local workflow.
 
 ```bash
@@ -39,7 +39,7 @@ proxy: the app itself has no sign-in.
 | Hosted application compute | Flask/Gunicorn in Docker or a local virtual environment |
 | Managed database | SQLite in the private `runtime/` directory |
 | Object storage | local `runtime/` backups and host-level snapshots |
-| Managed AI | leave the Gemini key unset; core planning remains local |
+| Managed AI | configure no provider or only a local server; core planning remains local |
 | Managed email | none: the app sends no email |
 
 ## Required Reading
@@ -176,7 +176,7 @@ docker run --rm -v "$PWD":/src:ro -w /work --tmpfs /work:rw,exec,size=2g \
   '
 ```
 
-Expected: `Ran 881 tests`, `OK`, then `API smoke test passed`, exit `0`.
+Expected: `Ran 1172 tests`, `OK`, then `API smoke test passed`, exit `0`.
 `compileall` is silent.
 
 The two `apt-get` lines are the whole reason this path works, and they belong
@@ -208,11 +208,17 @@ All AI calls live in `ai/`. Only `ai/store.py` (and the later `ai/personal.py`)
 imports `db`; modules in `ai/` import no other first-party module except as
 listed in `tests/test_z_ai_boundary.py`. Task builders (`ai/tasks/`) import
 only the standard library and `ai.registry`. Nothing outside `ai/` imports
-`ai.transport` or `ai.adapters`. Provider URLs stay under `ai/`, and AI key names (`GEMINI_API_KEY`,
+`ai.transport` or `ai.adapters`. `ai/boundary.py` decides a provider's address
+class (private or hosted) and uses no household import. Provider URLs stay under `ai/`, and AI key names (`GEMINI_API_KEY`,
 `AI_PROVIDER_<n>_API_KEY`) appear only under `ai/` and in the files that
 test lists with a reason each (production code; tests and Markdown excluded). That test also holds the frozen list of generic
 tasks and a canary that fails if household data reaches a hosted request. A
 change that needs an exception edits the allow-list in the test, with a reason.
+
+`scripts/check-ai-provider.py` runs the golden samples in `tests/fixtures/ai/`
+through the configured providers. It is manual only, never in CI, and runs with
+`docker exec` in the running container (see `docs/HANDBOOK.md`, Docker
+Operation).
 
 ## Data And Publication Rules
 

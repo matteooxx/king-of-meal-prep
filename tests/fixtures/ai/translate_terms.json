@@ -1,0 +1,58 @@
+{
+  "task": "translate_terms",
+  "samples": [
+    {
+      "id": "translate-basic",
+      "inputs": {
+        "terms": [
+          "tomato",
+          "garlic",
+          "olive oil",
+          "chicken thigh"
+        ]
+      },
+      "checks": {
+        "no_nulls": true,
+        "expect_any": {
+          "0": [
+            "pomodor"
+          ],
+          "1": [
+            "aglio"
+          ],
+          "2": [
+            "olio"
+          ]
+        }
+      }
+    },
+    {
+      "id": "translate-mixed",
+      "inputs": {
+        "terms": [
+          "rolled oats",
+          "brown sugar",
+          "red lentils",
+          "baking powder",
+          "spring onion",
+          "plain flour"
+        ]
+      },
+      "checks": {
+        "no_nulls": true,
+        "expect_any": {
+          "0": [
+            "avena",
+            "fiocchi"
+          ],
+          "3": [
+            "lievito"
+          ],
+          "5": [
+            "farina"
+          ]
+        }
+      }
+    }
+  ]
+}

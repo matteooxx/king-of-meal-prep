@@ -469,6 +469,15 @@ a:hover { text-decoration: underline; text-underline-offset: 3px; }
   transition: color var(--t-fast) var(--easing-a);
 }
 .kv-row .reset:hover { color: var(--accent); }
+/* A phone is narrower than the 200px key column plus an input's natural
+   width: let both shrink so the page never scrolls sideways. */
+@media (max-width: 480px) {
+  .kv-row { grid-template-columns: minmax(0, 40%) minmax(0, 1fr) auto; gap: var(--sp-2); }
+  .kv-row .key { overflow-wrap: anywhere; }
+  .kv-row input,
+  .kv-row select,
+  .kv-row textarea { min-width: 0; max-width: 100%; }
+}
 
 /* 8. Week (stub) ---------------------------------------------------- */
 

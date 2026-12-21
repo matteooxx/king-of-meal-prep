@@ -1,16 +1,49 @@
 """The only module that opens a socket to an AI provider (final plan §3.1).
 
-    send(request, *, privacy, timeouts, refine=None, transport=None) -> JSON
+    send(request, *, privacy, timeouts, endpoint, refine=None,
+         transport=None, network_backend=None) -> JSON
 
-POSTs an adapter's HTTPRequest and returns the parsed JSON body of a 200
-reply; every failure is a ProviderError with a fixed code (the table is
-`ai.adapters.CODES`).
+Sends an adapter's HTTPRequest (POST, or GET for a probe) and returns the
+parsed JSON body of a 200 reply; every failure is a ProviderError with a
+fixed code (the table is `ai.adapters.CODES`).
+
+Pinning (§3.3; Release 2 step 3). `endpoint` is the boundary.Classification
+the router made for THIS attempt (ai.boundary.classify_url of the
+provider's base URL; Gemini's fixed API base too). The request is sent
+only to it:
+- the request URL must have the endpoint's scheme, host and port (the
+  adapter built it from the URL that was classified), else ValueError
+  before anything is sent; a hosted endpoint must be https, else
+  `refused`;
+- the connection is pinned: httpx's own name resolution is never used.
+  The client's httpcore pool gets a network backend (_PinnedBackend) whose
+  connect_tcp refuses any origin but the endpoint's (`refused`), connects
+  only to the endpoint's `addresses` (resolver order, the next one after a
+  refused or failed connect, all within the one connect timeout), and
+  checks the connected peer (getpeername, boundary.canonical_address)
+  against the address it dialled BEFORE returning the stream: a mismatch
+  closes the socket and is `peer_mismatch` (status `refused`), before TLS
+  and before any byte of the request is written;
+- the URL keeps the host name, so the Host header is the original one
+  (httpx writes it from the URL: an IPv6 literal in brackets, a port that
+  is not the default); for a name, TLS gets SNI (`sni_hostname`, without
+  a trailing dot, RFC 6066) and the certificate is verified against the
+  name (ssl's check_hostname); an IP literal sends no SNI and its
+  certificate is verified against the address;
+- certificates are verified with certifi's CAs (trust_env=False: no
+  SSL_CERT_FILE / SSL_CERT_DIR from the environment);
+- `transport` (an httpx.BaseTransport, tests only: httpx.MockTransport)
+  replaces the pinned connection entirely; production passes None.
+  `network_backend` (tests only) replaces the socket layer under the
+  pinning (an httpcore.NetworkBackend; default httpcore.SyncBackend).
 
 Rules (§3.3, §3.4):
 - one fresh httpx.Client per call with `trust_env=False` (no proxy, netrc
   or CA settings from the environment can redirect the key or the prompt)
   and `follow_redirects=False`. Any 3xx is the error `redirect` and is
-  never followed; its body is not read;
+  never followed; its body is not read and nothing is sent again;
+- POST (an adapter's task request) or GET (a probe, e.g. GET {base}/models:
+  an empty body and no Content-Type, else ValueError); nothing else;
 - timeouts come from the caller (Timeouts: connect, read, total; the
   router passes the task's attempt budget). connect and read bound each
   socket operation; `total` bounds the whole attempt once the TCP
@@ -20,27 +53,26 @@ Rules (§3.3, §3.4):
   the total runs out, whatever phase the call is in (TLS handshake,
   request, header bytes trickling in, endless `100 Continue`, body), and
   the attempt ends as `timeout`. So send() returns within `total` plus
-  scheduling slack. Not covered: the name lookup before the socket exists
-  (getaddrinfo cannot be interrupted); a lookup that takes L seconds can
-  stretch the attempt to at most L + connect when the connection then
-  completes after the deadline (the socket is shut at once). The total is
-  also checked between body chunks;
+  scheduling slack. There is no name lookup here any more (the router
+  resolved the name when it classified the endpoint, inside its budget);
+  a connect that completes after the deadline is shut at once. The total
+  is also checked between body chunks;
 - the reply body is capped at `max_bytes` (MAX_RESPONSE_BYTES) as it
   arrives, before decompression is trusted: only gzip (bounded) and
   identity are accepted;
 - a URL with user info, a query or a fragment is refused before sending,
   so a key can never ride in a URL;
-- privacy: only GENERIC prompts are sent. A PERSONAL prompt needs an
-  endpoint verified local for this attempt (§3.3, enforcement point 2);
-  that verification arrives in Release 3, so until then it is refused
-  (`refused`) before any connection is made;
+- privacy: only GENERIC prompts are sent. A PERSONAL prompt needs the
+  endpoint of THIS attempt to be one boundary.verify_local() made (§3.3,
+  enforcement point 2): the check reads the endpoint object the router
+  passes for the attempt, never a stored value. verify_local() arrives in
+  Release 3 (_LOCAL_ENDPOINTS is empty until then), so a personal prompt
+  is refused (`refused`) before any connection is made; a Classification,
+  even a private one, is not a confirmation;
 - the key and the prompt are never logged or put in an error, and no
   upstream text (body, reason phrase, exception message) reaches a
   ProviderError or a log line: errors carry only a code and the HTTP
   status number, logs only the code, the status and the host.
-
-`transport` is an httpx.BaseTransport for tests (httpx.MockTransport);
-production passes None and httpx opens the connection.
 
 No household imports.
 """
@@ -56,12 +88,14 @@ import zlib
 from dataclasses import dataclass
 from typing import Any, Callable
 
+import httpcore
 import httpx
 
+from ai import boundary as _boundary
 from ai.adapters import CODES, HTTPRequest, ProviderError
 from ai.registry import GENERIC
 
-__all__ = ["MAX_ERROR_BYTES", "MAX_RESPONSE_BYTES", "Timeouts", "send"]
+__all__ = ["MAX_ERROR_BYTES", "MAX_RESPONSE_BYTES", "METHODS", "Timeouts", "send"]
 
 log = logging.getLogger("king-of-meal-prep.ai.transport")
 
@@ -70,6 +104,11 @@ log = logging.getLogger("king-of-meal-prep.ai.transport")
 MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 # An error body is read only to refine its code (e.g. Gemini's bad key).
 MAX_ERROR_BYTES = 64 * 1024
+# POST: a task request; GET: a probe (empty body, no Content-Type).
+METHODS = frozenset({"POST", "GET"})
+# The endpoint types boundary.verify_local() makes (Release 3). Empty until
+# then: no endpoint qualifies for a personal prompt.
+_LOCAL_ENDPOINTS: tuple[type, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -105,6 +144,132 @@ def _client(transport: httpx.BaseTransport | None, timeout: httpx.Timeout) -> ht
         trust_env=False,
         follow_redirects=False,
     )
+
+
+# ------------------------------------------------------------------ pinning
+
+
+class _PinRefused(Exception):
+    """httpcore asked for a connection to an origin that is not the
+    attempt's endpoint (or for a Unix socket). Nothing was connected."""
+
+
+class _PeerMismatch(Exception):
+    """The connected peer is not the pinned address. The socket was closed
+    before TLS and before any byte of the request was written."""
+
+
+def _ssl_context():
+    """Certificate verification for the pinned connection: certifi's CAs,
+    nothing from the environment (trust_env=False), hostname checking on.
+    A function so the loopback TLS tests can give their own CA."""
+    return httpx.create_ssl_context(trust_env=False)
+
+
+def _check_peer(stream: Any, address: str) -> None:
+    """The stream's peer must be `address` (both in canonical form). An
+    unreadable peer counts as a mismatch. Closes the stream on mismatch."""
+    try:
+        peer = stream.get_extra_info("server_addr")
+        same = (isinstance(peer, tuple) and len(peer) >= 2
+                and isinstance(peer[0], str)
+                and _boundary.canonical_address(peer[0])
+                == _boundary.canonical_address(address))
+    except (OSError, ValueError, TypeError):
+        same = False
+    if not same:
+        try:
+            stream.close()
+        finally:
+            raise _PeerMismatch
+
+
+class _PinnedBackend(httpcore.NetworkBackend):
+    """httpcore's socket layer for one attempt: connects only to the
+    endpoint's addresses (module docstring, Pinning). `inner` opens the
+    sockets (httpcore.SyncBackend; a fake in tests)."""
+
+    def __init__(self, endpoint: _boundary.Classification,
+                 inner: httpcore.NetworkBackend) -> None:
+        self._endpoint = endpoint
+        self._inner = inner
+
+    def connect_tcp(self, host: str, port: int, timeout: float | None = None,
+                    local_address: str | None = None,
+                    socket_options: Any = None) -> httpcore.NetworkStream:
+        e = self._endpoint
+        if host.lower() != e.host.lower() or port != e.port:
+            raise _PinRefused
+        deadline = None if timeout is None else time.monotonic() + timeout
+        last: Exception | None = None
+        for address in e.addresses:
+            left = None
+            if deadline is not None:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise httpcore.ConnectTimeout("connect timeout")
+            try:
+                stream = self._inner.connect_tcp(
+                    address, port, timeout=left, local_address=local_address,
+                    socket_options=socket_options)
+            except (httpcore.ConnectError, httpcore.ConnectTimeout) as exc:
+                last = exc  # the next address, within the same timeout
+                continue
+            _check_peer(stream, address)
+            return stream
+        if isinstance(last, httpcore.ConnectTimeout):
+            raise httpcore.ConnectTimeout("connect timeout")
+        raise httpcore.ConnectError("connect failed")
+
+    def connect_unix_socket(self, path: str, timeout: float | None = None,
+                            socket_options: Any = None) -> httpcore.NetworkStream:
+        raise _PinRefused
+
+    def sleep(self, seconds: float) -> None:
+        self._inner.sleep(seconds)
+
+
+class _PinnedTransport(httpx.HTTPTransport):
+    """httpx's transport with its connection pool on _PinnedBackend. httpx
+    0.29's HTTPTransport takes no network backend, so the pool it built
+    (never used, nothing opened) is replaced. If httpx no longer keeps an
+    httpcore.ConnectionPool in `_pool`, construction raises RuntimeError
+    (nothing is sent); tests/test_z_ai_pinning.py also fails if httpx stops
+    sending through `_pool`."""
+
+    def __init__(self, endpoint: _boundary.Classification,
+                 inner: httpcore.NetworkBackend | None) -> None:
+        ssl_context = _ssl_context()
+        super().__init__(verify=ssl_context, trust_env=False)
+        if type(getattr(self, "_pool", None)) is not httpcore.ConnectionPool:
+            # httpx no longer keeps its pool where this replaces it: refuse,
+            # rather than send through a pool that resolves names itself.
+            raise RuntimeError("httpx.HTTPTransport has no httpcore pool to pin")
+        self._pool = httpcore.ConnectionPool(
+            ssl_context=ssl_context,
+            max_connections=1,
+            max_keepalive_connections=0,
+            http1=True,
+            http2=False,
+            retries=0,
+            network_backend=_PinnedBackend(
+                endpoint, httpcore.SyncBackend() if inner is None else inner),
+        )
+
+
+def _same_origin(url: httpx.URL, endpoint: _boundary.Classification) -> bool:
+    """The request URL names the endpoint that was classified."""
+    port = url.port or (443 if url.scheme == "https" else 80)
+    return (url.scheme == endpoint.scheme and url.host.lower() == endpoint.host.lower()
+            and port == endpoint.port)
+
+
+def _sni(endpoint: _boundary.Classification) -> str | None:
+    """The TLS server name for a name (no trailing dot); None for an IP
+    literal (no SNI; the certificate is checked against the address)."""
+    if endpoint.host_is_literal:
+        return None
+    return endpoint.host[:-1] if endpoint.host.endswith(".") else endpoint.host
 
 
 class _Watchdog:
@@ -262,12 +427,16 @@ def _parse_json(body: bytes) -> Any:
         raise ProviderError("malformed_response") from None
 
 
-def _exchange(url, headers, content, timeout, transport, watchdog, refine,
-              max_bytes, deadline) -> bytes:
-    """One POST; the raw 200 body, or ProviderError / httpx.HTTPError."""
+def _exchange(method, url, headers, content, timeout, transport, watchdog, refine,
+              max_bytes, deadline, sni) -> bytes:
+    """One request; the raw 200 body, or ProviderError / httpx.HTTPError /
+    _PinRefused / _PeerMismatch."""
+    extensions: dict[str, Any] = {"trace": watchdog.trace}
+    if sni is not None:
+        extensions["sni_hostname"] = sni
     with _client(transport, timeout) as client:
-        with client.stream("POST", url, headers=headers, content=content,
-                           extensions={"trace": watchdog.trace}) as r:
+        with client.stream(method, url, headers=headers, content=content,
+                           extensions=extensions) as r:
             status = r.status_code
             host = url.host
             if status != 200:
@@ -296,26 +465,43 @@ def send(
     *,
     privacy: str,
     timeouts: Timeouts,
+    endpoint: _boundary.Classification,
     refine: Callable[[int, Any], str | None] | None = None,
     max_bytes: int = MAX_RESPONSE_BYTES,
     transport: httpx.BaseTransport | None = None,
+    network_backend: httpcore.NetworkBackend | None = None,
 ) -> Any:
-    """Send `request`; return the parsed JSON body of a 200 reply.
+    """Send `request` to `endpoint` (pinned, module docstring); return the
+    parsed JSON body of a 200 reply.
 
     `refine(http_status, parsed_error_body)` (an adapter's `error_code`)
     may turn a `bad_request` into another code of CODES; it sees the error
-    body, never returns its text. Raises ProviderError; ValueError for a
-    malformed request or Timeouts (programming errors)."""
+    body, never returns its text. Raises ProviderError; ValueError /
+    TypeError for a malformed request, endpoint or Timeouts (programming
+    errors), before anything is sent."""
     if not isinstance(request, HTTPRequest):
         raise TypeError("send() takes an HTTPRequest")
     if not isinstance(timeouts, Timeouts):
         raise TypeError("timeouts must be a Timeouts")
-    if request.method != "POST":
-        raise ValueError("provider requests are POSTs")
+    if not isinstance(endpoint, _boundary.Classification):
+        raise TypeError("endpoint must be the attempt's boundary.Classification")
+    if request.method not in METHODS:
+        raise ValueError("provider requests are POSTs or GETs")
+    if request.method == "GET" and (request.body or any(
+            k.lower() == "content-type" for k in request.headers)):
+        raise ValueError("a GET carries no body and no Content-Type")
     url = _check_url(request.url)
-    host = url.host
-    if privacy != GENERIC:
-        # Release 3 adds the verified-local endpoint path (§3.3, point 2).
+    if not _same_origin(url, endpoint):
+        raise ValueError("the request URL is not the endpoint that was classified")
+    host = endpoint.host
+    if endpoint.address_class not in (_boundary.HOSTED, _boundary.PRIVATE) \
+            or not endpoint.addresses:
+        raise _fail("refused", host)
+    if endpoint.address_class == _boundary.HOSTED and endpoint.scheme != "https":
+        raise _fail("refused", host)  # §3.3: https only for hosted
+    if privacy != GENERIC and not isinstance(endpoint, _LOCAL_ENDPOINTS):
+        # §3.3, point 2: only an endpoint verify_local() made for this
+        # attempt may receive a personal prompt (Release 3).
         raise _fail("refused", host)
 
     start = time.monotonic()
@@ -329,11 +515,19 @@ def send(
     headers = httpx.Headers(request.headers)
     headers["Accept-Encoding"] = "gzip"  # the only coding _read_body decodes
 
+    if transport is None:
+        transport = _PinnedTransport(endpoint, network_backend)
+    content = request.body if request.method == "POST" else None
+
     watchdog = _Watchdog(timeouts.total)
     watchdog.start()
     try:
-        body = _exchange(url, headers, request.body, timeout, transport, watchdog,
-                         refine, max_bytes, deadline)
+        body = _exchange(request.method, url, headers, content, timeout, transport,
+                         watchdog, refine, max_bytes, deadline, _sni(endpoint))
+    except _PeerMismatch:
+        raise _fail("peer_mismatch", host) from None
+    except _PinRefused:
+        raise _fail("refused", host) from None
     except ProviderError:
         if watchdog.fired:  # e.g. a gzip body cut short by our shutdown
             raise _fail("timeout", host) from None

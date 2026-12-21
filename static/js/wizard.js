@@ -45,8 +45,10 @@
     profile: {},
     preferences: { equipment: [], dislikes: [], allergies: [], favorites: [] },
     kv: {},
-    env: {},
   };
+  // The AI card (R2.6): the stored providers (GET /api/ai/providers, keys
+  // as {set, length} only) and whether the card changed since it was saved.
+  const ai = { providers: [], dirty: false };
 
   // ---- DOM helpers ----
   const $ = (id) => document.getElementById(id);
@@ -128,21 +130,25 @@
     return el ? el.value : null;
   }
 
-  function load() {
-    return king.fetchJSON("/api/settings").then((d) => {
-      state = {
-        profile: d.profile || {},
-        preferences: {
-          equipment: d.preferences?.equipment || [],
-          dislikes: d.preferences?.dislikes || [],
-          allergies: d.preferences?.allergies || [],
-          favorites: d.preferences?.favorites || [],
-        },
-        kv: d.kv || {},
-        env: d.env || {},
-      };
-      hydrate();
-    });
+  async function load() {
+    const [d, providers] = await Promise.all([
+      king.fetchJSON("/api/settings"),
+      // AI is optional: if the list cannot be read, the card starts at
+      // "No AI" and saving it reports the server's sentence.
+      king.fetchJSON("/api/ai/providers").catch(() => ({ providers: [] })),
+    ]);
+    state = {
+      profile: d.profile || {},
+      preferences: {
+        equipment: d.preferences?.equipment || [],
+        dislikes: d.preferences?.dislikes || [],
+        allergies: d.preferences?.allergies || [],
+        favorites: d.preferences?.favorites || [],
+      },
+      kv: d.kv || {},
+    };
+    ai.providers = providers.providers || [];
+    hydrate();
   }
 
   function hydrate() {
@@ -173,10 +179,8 @@
     // 7. Translations
     setRadio("translation_mode", state.kv.translation_mode?.value || "hover");
 
-    // 8. Gemini
-    if (state.env.GEMINI_API_KEY?.set) {
-      $("GEMINI_API_KEY").placeholder = `set · ${state.env.GEMINI_API_KEY.length} chars (leave blank to keep)`;
-    }
+    // 8. AI
+    hydrateAI();
 
     // Tag renderers
     renderEquipment();
@@ -272,14 +276,153 @@
         method: "PATCH", body: JSON.stringify({ value: mode }),
       });
     } else if (n === 8) {
-      const v = $("GEMINI_API_KEY").value.trim();
-      if (v) {
-        await king.fetchJSON("/api/settings/secrets", {
-          method: "PATCH", body: JSON.stringify({ GEMINI_API_KEY: v }),
-        });
-      }
+      if (ai.dirty) await saveAI();
     }
     return true;
+  }
+
+  // ---- AI card (step 8): none / local server / hosted key ----
+
+  const GEMINI_OFF_FAILED =
+    "The local server is saved, but Gemini could not be turned off, so recipe text " +
+    "could still go to the internet. Try again, or turn Gemini off in Settings → AI providers.";
+  const geminiProvider = () => ai.providers.find((p) => p.kind === "gemini");
+  const localProvider = () => ai.providers.find((p) => p.kind === "openai_compat");
+  const keyPlaceholder = (p) =>
+    `set · ${p.key.length} characters (leave empty to keep)`;
+
+  function hydrateAI() {
+    const gemini = geminiProvider();
+    const local = localProvider();
+    if (local) {
+      $("aiBaseUrl").value = local.base_url || "";
+      $("aiModel").value = local.models.quality || local.models.fast || "";
+      if (local.key.set) $("aiLocalKey").placeholder = keyPlaceholder(local);
+    }
+    if (gemini?.key.set) $("aiGeminiKey").placeholder = keyPlaceholder(gemini);
+    // The first provider that is set up decides the starting choice.
+    const first = ai.providers.find((p) =>
+      p.enabled && (p.kind === "openai_compat" || (p.kind === "gemini" && p.key.set)));
+    const choice = !first ? "none" : first.kind === "gemini" ? "hosted" : "local";
+    setRadio("ai_choice", choice);
+    showAIChoice(choice);
+    ai.dirty = false;
+  }
+
+  function showAIChoice(choice) {
+    document.querySelectorAll("[data-ai-choice]").forEach((el) => {
+      el.hidden = el.dataset.aiChoice !== choice;
+    });
+    $("aiTestRow").hidden = choice === "none";
+    $("aiNoneKept").hidden = !(choice === "none" && ai.providers.some((p) =>
+      p.kind === "openai_compat" || p.key.set));
+    $("aiTestResult").className = "result";
+    $("aiTestResult").textContent = "";
+  }
+
+  function rememberProvider(p) {
+    const i = ai.providers.findIndex((x) => x.id === p.id);
+    if (i >= 0) ai.providers[i] = p; else ai.providers.push(p);
+  }
+
+  // Save the chosen AI provider: the local server is created (or the one
+  // already there edited) and an enabled Gemini turned off; or the Gemini
+  // key set on the Gemini provider (or Gemini added back). Returns its id;
+  // null for "No AI", which changes nothing. Throws with a sentence to show.
+  async function saveAI() {
+    const choice = getRadio("ai_choice") || "none";
+    let saved = null;
+    if (choice === "local") {
+      const baseUrl = $("aiBaseUrl").value.trim();
+      const model = $("aiModel").value.trim();
+      const key = $("aiLocalKey").value.trim();
+      if (!baseUrl || !model) {
+        throw new Error("Enter the server's base URL and a model, or choose No AI.");
+      }
+      const body = { base_url: baseUrl, models: { fast: model, quality: model }, enabled: true };
+      if (key) body.key = key;
+      const local = localProvider();
+      const r = local
+        ? await king.fetchJSON(`/api/ai/providers/${local.id}`, {
+            method: "PATCH", body: JSON.stringify(body) })
+        : await king.fetchJSON("/api/ai/providers", {
+            method: "POST",
+            body: JSON.stringify({ kind: "openai_compat", label: "Local AI server", ...body }) });
+      saved = r.provider;
+      rememberProvider(saved);  // a retry edits it rather than adding a second
+      $("aiLocalKey").value = "";
+      // "Local server" means recipe text stays on your network (owner rule,
+      // R2.6): an enabled Gemini is turned off — kept, its key untouched.
+      const gemini = geminiProvider();
+      if (gemini?.enabled) {
+        try {
+          const g = await king.fetchJSON(`/api/ai/providers/${gemini.id}`, {
+            method: "PATCH", body: JSON.stringify({ enabled: false }) });
+          rememberProvider(g.provider);
+        } catch (e) {
+          throw new Error(GEMINI_OFF_FAILED);
+        }
+      }
+    } else if (choice === "hosted") {
+      const key = $("aiGeminiKey").value.trim();
+      const gemini = geminiProvider();
+      if (!key && !gemini?.key.set) throw new Error("Paste the Gemini key, or choose No AI.");
+      if (!key && gemini.enabled) {
+        saved = gemini;
+      } else {
+        const body = key ? { key, enabled: true } : { enabled: true };
+        const r = gemini
+          ? await king.fetchJSON(`/api/ai/providers/${gemini.id}`, {
+              method: "PATCH", body: JSON.stringify(body) })
+          : await king.fetchJSON("/api/ai/providers", {
+              method: "POST", body: JSON.stringify({ kind: "gemini", key }) });
+        saved = r.provider;
+      }
+      $("aiGeminiKey").value = "";
+    }
+    if (saved) {
+      rememberProvider(saved);
+      hydrateAI();
+      setRadio("ai_choice", choice);
+      showAIChoice(choice);
+    }
+    ai.dirty = false;
+    renderReview();
+    return saved ? saved.id : null;
+  }
+
+  async function saveAndTestAI() {
+    const btn = $("aiTestBtn");
+    const out = $("aiTestResult");
+    btn.disabled = true;
+    out.className = "result"; out.textContent = "Saving…";
+    try {
+      const id = await saveAI();
+      if (id === null) { out.textContent = ""; return; }
+      out.textContent = "Testing…";
+      const r = await king.fetchJSON(`/api/ai/providers/${id}/test`, { method: "POST", body: "{}" });
+      out.textContent = r.message;
+      out.className = "result " + (r.ok ? "ok" : "err");
+    } catch (e) {
+      // A refused field is named; every message is a fixed sentence.
+      out.textContent = e.data?.field ? `${e.data.field}: ${e.message}` : e.message;
+      out.className = "result err";
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  function aiSummary() {
+    const choice = getRadio("ai_choice") || "none";
+    const pending = ai.dirty ? " (saved on Finish)" : "";
+    if (choice === "local") {
+      const url = localProvider()?.base_url || $("aiBaseUrl").value.trim() || "?";
+      return `local server · ${url}${pending}`;
+    }
+    if (choice === "hosted") {
+      return `Gemini · key ${geminiProvider()?.key.set ? "set" : "not set"}${pending}`;
+    }
+    return "none (the app works without AI)";
   }
 
   function renderReview() {
@@ -294,7 +437,7 @@
       `equipment    ${eq}`,
       `allergies    ${all}`,
       `dislikes     ${dis}`,
-      `gemini       ${state.env.GEMINI_API_KEY?.set ? `set · ${state.env.GEMINI_API_KEY.length} chars` : "not set (LLM features disabled)"}`,
+      `ai           ${aiSummary()}`,
     ];
     $("reviewSummary").textContent = lines.join("\n");
   }
@@ -330,7 +473,11 @@
     } else if (step === 7) {
       setRadio("translation_mode", "hover");
     } else if (step === 8) {
-      $("GEMINI_API_KEY").value = "";
+      ["aiBaseUrl", "aiModel", "aiLocalKey", "aiGeminiKey"].forEach((id) => { $(id).value = ""; });
+      setRadio("ai_choice", "none");
+      showAIChoice("none");
+      ai.dirty = false;
+      renderReview();
     }
     king.toast("Step reset to defaults.", "info");
   }
@@ -384,27 +531,19 @@
     syncEquipmentPressed();
     showStep(1);
 
-    // Wizard step 11: "Test key" button — POSTs the typed value (or, if empty,
-    // hits the saved one) to /api/settings/test/gemini and shows ok/err inline.
-    $("testGeminiBtn")?.addEventListener("click", async () => {
-      const btn = $("testGeminiBtn");
-      const out = $("testGeminiResult");
-      const typed = $("GEMINI_API_KEY").value.trim();
-      btn.disabled = true; out.className = "result"; out.textContent = "Testing…";
-      try {
-        const body = typed ? { key: typed } : {};
-        const r = await king.fetchJSON("/api/settings/test/gemini", {
-          method: "POST", body: JSON.stringify(body),
-        });
-        out.textContent = r.message;
-        out.className = "result " + (r.ok ? "ok" : "err");
-      } catch (e) {
-        out.textContent = `Network error: ${e.message}`;
-        out.className = "result err";
-      } finally {
-        btn.disabled = false;
-      }
+    // Step 8's AI card: the choice shows its fields; "Save and test" saves
+    // the provider (the routes the setup gate allows) and runs its Test.
+    document.querySelectorAll('input[name="ai_choice"]').forEach((r) => {
+      r.addEventListener("change", () => {
+        showAIChoice(r.value);
+        ai.dirty = true;
+        renderReview();
+      });
     });
+    ["aiBaseUrl", "aiModel", "aiLocalKey", "aiGeminiKey"].forEach((id) => {
+      $(id).addEventListener("input", () => { ai.dirty = true; });
+    });
+    $("aiTestBtn").addEventListener("click", saveAndTestAI);
 
     $("wizBack").addEventListener("click", () => showStep(currentStep - 1));
     $("wizDefaults").addEventListener("click", () => applyDefaults(currentStep));

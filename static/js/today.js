@@ -27,7 +27,7 @@
             <div class="momentum-num num">1</div>
             <div class="momentum-body">
               <strong>Add 5–10 recipes.</strong>
-              <p class="dim">Paste a URL — recipe-scrapers handles ~500 cooking sites. Or generate one with AI.</p>
+              <p class="dim">Paste a URL — recipe-scrapers handles ~500 cooking sites. Or type one in, or paste its text.<span id="momentumAI"></span></p>
               <div class="page-head-actions" style="margin-top: var(--sp-2);">
                 <a class="btn btn-primary" href="/recipes">+ Add recipes</a>
               </div>
@@ -49,6 +49,14 @@
           </li>
         </ol>
       </section>`;
+    offerGeneration();
+  }
+
+  // AI is optional: generation is offered only when it can run now.
+  async function offerGeneration() {
+    const task = await king.aiTask("recipe_generate");
+    const slot = $("momentumAI");
+    if (slot && task && task.state === "ready") slot.textContent = " Or generate one with AI.";
   }
 
   // ---- day ribbon ----

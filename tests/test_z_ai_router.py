@@ -37,6 +37,7 @@ _ROOT = data_dir()  # refuses a DB_PATH outside the temporary directory
 import httpx
 
 import config
+from _fake_dns import FakeDns  # noqa: E402  (tests/_fake_dns.py)
 import db
 import ai
 from ai import router as R
@@ -141,13 +142,13 @@ class FakeSend:
             return "gemini"
         return httpx.URL(request.url).host.split(".")[0].replace("-", "_")
 
-    def __call__(self, request, *, privacy, timeouts, refine=None,
+    def __call__(self, request, *, privacy, timeouts, endpoint, refine=None,
                  max_bytes=None, transport=None):
         host = self.host_of(request)
         with self._lock:
             self.calls.append({"host": host, "privacy": privacy,
                                "timeouts": timeouts, "refine": refine,
-                               "request": request})
+                               "request": request, "endpoint": endpoint})
             actions = self.script.get(host) or [ProviderError("connect_failed")]
             action = actions.pop(0) if len(actions) > 1 else actions[0]
         if callable(action) and not isinstance(action, ProviderError):
@@ -265,6 +266,7 @@ class RouterCase(unittest.TestCase):
         kw.setdefault("clock", self.clock)
         kw.setdefault("adapters", {"gemini": R.GEMINI,
                                    "openai_compat": self.compat.adapter()})
+        kw.setdefault("resolver", FakeDns())
         return R.Router(send=send, registry=make_registry(*tasks), **kw)
 
     def assertUnavailable(self, reason, fn, *a, **k) -> R.AIUnavailable:
@@ -1133,7 +1135,7 @@ class ResultTests(RouterCase):
 
     def test_real_task_translate_terms(self):
         send = FakeSend(gemini=[gem('["  \\"pollo\\" ", "riso"]')])
-        r = R.Router(send=send, keys=gemini_key, clock=self.clock)
+        r = R.Router(send=send, keys=gemini_key, clock=self.clock, resolver=FakeDns())
         result = r.run("translate_terms", {"terms": ["chicken", "rice"]})
         self.assertEqual(result.data, ["pollo", "riso"])
         [call] = send.calls
@@ -1143,7 +1145,7 @@ class ResultTests(RouterCase):
         reply = {"name": " Pasta ", "ingredients": ["200 g pasta"],
                  "steps": ["Boil."], "servings": None, "injected": "<b>"}
         send = FakeSend(gemini=[gem(json.dumps(reply))])
-        r = R.Router(send=send, keys=gemini_key, clock=self.clock)
+        r = R.Router(send=send, keys=gemini_key, clock=self.clock, resolver=FakeDns())
         result = r.run("recipe_generate", {"request": "quick pasta"})
         self.assertEqual(result.data["name"], "Pasta")
         self.assertNotIn("injected", result.data)
@@ -1185,7 +1187,9 @@ class ErrorTextTests(RouterCase):
     def test_every_reason_has_a_fixed_sentence(self):
         self.assertEqual(set(R.REASONS), {
             "not_configured", "local_ai_required", "local_ai_offline",
-            "all_failed", "invalid_output", "cap_reached", "busy"})
+            "all_failed", "invalid_output", "cap_reached", "busy", "too_long"})
+        # R2.5: a length that no provider can take is not a "try again".
+        self.assertNotIn("Try again", R.REASONS["too_long"])
         for reason, sentence in R.REASONS.items():
             e = R.AIUnavailable(reason)
             self.assertEqual((e.reason, e.message, str(e)), (reason, sentence, sentence))
@@ -1220,8 +1224,9 @@ class ConfigurationTests(RouterCase):
     def test_disabled_violating_modelless_or_adapterless_providers_are_skipped(self):
         send = FakeSend(gemini=[gem(answer())])
         add_provider("No adapter", base_url=OTHER_URL)
-        r = R.Router(send=send, keys=gemini_key, clock=self.clock,
-                     registry=make_registry())  # default adapters: gemini only
+        # A kind without an adapter: this router knows Gemini only.
+        r = R.Router(send=send, keys=gemini_key, clock=self.clock, resolver=FakeDns(),
+                     registry=make_registry(), adapters={"gemini": R.GEMINI})
         db._conn().execute("UPDATE ai_providers SET enabled = 0 WHERE kind = 'gemini'")
         self.assertUnavailable("not_configured", r.run, "fake_generic", {"text": "x"})
         db._conn().execute("UPDATE ai_providers SET enabled = 1, model_fast = NULL "
@@ -1264,6 +1269,7 @@ class ConfigurationTests(RouterCase):
             self.assertIs(router._keys, R._configured_key)
             self.assertIs(R._key_source, R._no_key_source)
             self.assertIs(router._send, R._transport.send)
+            self.assertIsNone(router._resolver)  # socket.getaddrinfo (R2.3)
             self.assertUnavailable("not_configured", ai.run,
                                    "recipe_generate", request="pasta")
             self.assertEqual(ai.available("translate_terms"),
@@ -1307,7 +1313,7 @@ class GeminiTransportTests(RouterCase):
         def spy(request, **kw):
             sent_with.append(kw)
             return T.send(request, **kw)
-        r = R.Router(send=spy, keys=gemini_key, clock=self.clock,
+        r = R.Router(send=spy, keys=gemini_key, clock=self.clock, resolver=FakeDns(),
                      http_transport=httpx.MockTransport(handler),
                      registry=make_registry())
         result = r.run("fake_generic", {"text": "x"})
@@ -1326,7 +1332,7 @@ class GeminiTransportTests(RouterCase):
             return streamed(400, {"error": {
                 "status": "INVALID_ARGUMENT", "message": UPSTREAM,
                 "details": [{"reason": "API_KEY_INVALID"}]}})
-        r = R.Router(keys=gemini_key, clock=self.clock,
+        r = R.Router(keys=gemini_key, clock=self.clock, resolver=FakeDns(),
                      http_transport=httpx.MockTransport(handler),
                      registry=make_registry())
         with self.assertLogs("king-of-meal-prep.ai", "WARNING") as logs:
@@ -1369,6 +1375,7 @@ class ConfigureTests(RouterCase):
             return streamed(200, gem('["riso"]'))
         router = R.default_router()  # exists before configure
         router._http_transport = httpx.MockTransport(handler)
+        router._resolver = FakeDns()  # R2.3: no system name lookup in tests
         ai.configure(key_source=gemini_key)
         self.assertEqual(ai.run("translate_terms", terms=["rice"]).data, ["riso"])
         ai.configure(key_source=lambda p: KEY + "-second")
@@ -1384,6 +1391,7 @@ class ConfigureTests(RouterCase):
             return streamed(401, {"error": {"status": "UNAUTHENTICATED",
                                             "message": "bad key " + KEY}})
         R.default_router()._http_transport = httpx.MockTransport(handler)
+        R.default_router()._resolver = FakeDns()
         ai.configure(key_source=gemini_key)
         with self.assertLogs("king-of-meal-prep", "DEBUG") as logs:
             error = self.assertUnavailable("all_failed", ai.run,

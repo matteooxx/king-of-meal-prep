@@ -13,6 +13,7 @@ and passes declared inputs. A task is declared once, in `ai/tasks/*.py`:
         build=build,                           # inputs -> Prompt(system, user)
         check=check,                           # (data, inputs) -> data
         max_output_tokens=2048,
+        min_output_tokens=1024,                # optional: see below
         attempt_timeout_s=30, total_timeout_s=90,
         daily_cap=5,                           # or UNLIMITED; no default
         interactive=True,
@@ -33,6 +34,14 @@ import time and in the tests:
   budget (Decision 11); a duplicate name.
 The declaration is first copied read-only (each mapping read once); that
 copy is what is validated and stored.
+
+`min_output_tokens` (optional; R2.5, owner decision 2026-12-15 "Riduci la
+riserva") is the smallest output the task can still use: an int
+1..max_output_tokens, or a callable inputs -> int for a task whose output
+grows with its input (translate_terms). For a provider with a context
+figure the router may send less than max_output_tokens (the window left
+after the estimated prompt) but never less than `output_floor(inputs)`;
+None means max_output_tokens (never reduced).
 
 What a registered task guarantees to its caller (§3.4):
 - `prompt(inputs)`: only the declared inputs, each checked by type and
@@ -261,6 +270,10 @@ class Task:
     # translate_terms); gets a deep copy of the schema and the inputs.
     fit_schema: Callable[[dict, Mapping[str, Any]], Mapping[str, Any]] | None = None
     max_output_tokens: int | None = None
+    # The least output worth asking for when a provider's window is tight
+    # (module docstring): an int, a callable inputs -> int, or None (=
+    # max_output_tokens).
+    min_output_tokens: int | Callable[[Mapping[str, Any]], int] | None = None
     attempt_timeout_s: float | None = None
     total_timeout_s: float | None = None
     daily_cap: Any = None
@@ -307,6 +320,20 @@ class Task:
         return result
 
     # -- output
+
+    def output_floor(self, inputs: Mapping[str, Any]) -> int:
+        """The least output tokens a request for these (checked) inputs may
+        ask for: min_output_tokens (called with the inputs when it is a
+        callable), clamped to 1..max_output_tokens; max_output_tokens when
+        the task declares none."""
+        floor = self.min_output_tokens
+        if floor is None:
+            return self.max_output_tokens
+        if callable(floor):
+            floor = floor(inputs)
+        if type(floor) is not int:
+            raise TypeError(f"task {self.name}: min_output_tokens must give an int")
+        return max(1, min(floor, self.max_output_tokens))
 
     def schema_for(self, inputs: Mapping[str, Any]) -> dict[str, Any]:
         """The output schema for this call: a fresh, plain (dict and list)
@@ -474,6 +501,11 @@ def validate_task(task: Any) -> None:
     # limits
     if not _is_count(task.max_output_tokens) or task.max_output_tokens > MAX_OUTPUT_TOKENS:
         raise RegistrationError(f"{where}: max_output_tokens must be 1..{MAX_OUTPUT_TOKENS}")
+    floor = task.min_output_tokens
+    if floor is not None and not callable(floor) and (
+            not _is_count(floor) or floor > task.max_output_tokens):
+        raise RegistrationError(
+            f"{where}: min_output_tokens must be 1..max_output_tokens or a callable")
     if not _is_seconds(task.attempt_timeout_s) or not _is_seconds(task.total_timeout_s):
         raise RegistrationError(f"{where}: timeouts are required (seconds > 0)")
     if task.attempt_timeout_s > task.total_timeout_s:

@@ -24,6 +24,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _db_guard import data_dir  # noqa: E402  (tests/_db_guard.py)
+from _fake_dns import FakeDns  # noqa: E402  (tests/_fake_dns.py)
 
 _ROOT = data_dir()  # refuses a DB_PATH outside the temporary directory
 
@@ -108,7 +109,7 @@ class TranslateCacheTests(unittest.TestCase):
         self.use_router(lambda provider: KEY)
 
     def use_router(self, keys) -> None:
-        router = R.Router(keys=keys,
+        router = R.Router(resolver=FakeDns(), keys=keys,
                           http_transport=httpx.MockTransport(self.gemini))
         patcher = mock.patch.object(R, "_default", router)
         patcher.start()

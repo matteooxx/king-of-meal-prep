@@ -306,6 +306,24 @@ async function _ensureCsrf() {
   return king._csrf;
 }
 
+// What a failed request says when the server sent no sentence of its own:
+// never a browser's raw "Failed to fetch" or a bare "HTTP 502".
+king.NETWORK_ERROR = "King could not be reached. Check the connection and try again.";
+king.httpError = (status) =>
+  `The server could not answer (HTTP ${status}). Try again in a moment.`;
+
+async function _send(url, opts) {
+  try {
+    return await fetch(url, opts);
+  } catch (cause) {
+    const err = new Error(king.NETWORK_ERROR);
+    err.status = 0;
+    err.data = null;
+    err.cause = cause;
+    throw err;
+  }
+}
+
 king.fetchJSON = async (url, opts = {}) => {
   const headers = {
     "Content-Type": "application/json",
@@ -319,7 +337,7 @@ king.fetchJSON = async (url, opts = {}) => {
     const tok = await _ensureCsrf();
     if (tok) headers["X-CSRF-Token"] = tok;
   }
-  let res = await fetch(url, { ...opts, headers });
+  let res = await _send(url, { ...opts, headers });
   // Token rotation: the server issues a new one with each new session
   // cookie; on 403 refresh the cache and retry once.
   if (res.status === 403 && method !== "GET") {
@@ -327,18 +345,33 @@ king.fetchJSON = async (url, opts = {}) => {
     const tok = await _ensureCsrf();
     if (tok) {
       headers["X-CSRF-Token"] = tok;
-      res = await fetch(url, { ...opts, headers });
+      res = await _send(url, { ...opts, headers });
     }
   }
   let data = null;
   try { data = await res.json(); } catch {}
   if (!res.ok) {
-    const err = new Error((data && data.error) || `HTTP ${res.status}`);
+    const err = new Error((data && typeof data.error === "string" && data.error)
+                          || king.httpError(res.status));
     err.status = res.status;
     err.data = data;
     throw err;
   }
   return data;
+};
+
+// AI is optional (owner rule: with no AI nothing may fail). An AI entry
+// point asks whether its task can run now (GET /api/ai/status: state,
+// fixed-sentence message, "Sent to" provider) and offers the non-AI path
+// when it cannot. null when the status cannot be read: the entry point
+// stays as it is and the server answers with its own sentence.
+king.aiTask = async (name) => {
+  try {
+    const status = await king.fetchJSON("/api/ai/status");
+    return (status && status.tasks && status.tasks[name]) || null;
+  } catch {
+    return null;
+  }
 };
 
 king.fetchMultipart = async (url, formData, opts = {}) => {
@@ -351,7 +384,7 @@ king.fetchMultipart = async (url, formData, opts = {}) => {
     const token = await _ensureCsrf();
     if (token) headers["X-CSRF-Token"] = token;
   }
-  let response = await fetch(url, {
+  let response = await _send(url, {
     ...opts,
     method,
     body: formData,
@@ -362,7 +395,7 @@ king.fetchMultipart = async (url, formData, opts = {}) => {
     const token = await _ensureCsrf();
     if (token) {
       headers["X-CSRF-Token"] = token;
-      response = await fetch(url, {
+      response = await _send(url, {
         ...opts,
         method,
         body: formData,
@@ -373,7 +406,8 @@ king.fetchMultipart = async (url, formData, opts = {}) => {
   let data = null;
   try { data = await response.json(); } catch {}
   if (!response.ok) {
-    const error = new Error((data && data.error) || `HTTP ${response.status}`);
+    const error = new Error((data && typeof data.error === "string" && data.error)
+                            || king.httpError(response.status));
     error.status = response.status;
     error.data = data;
     throw error;
@@ -394,19 +428,20 @@ king.fetchBlob = async (url, opts = {}) => {
     const token = await _ensureCsrf();
     if (token) headers["X-CSRF-Token"] = token;
   }
-  let response = await fetch(url, { ...opts, method, headers });
+  let response = await _send(url, { ...opts, method, headers });
   if (response.status === 403 && method !== "GET") {
     king._csrf = null;
     const token = await _ensureCsrf();
     if (token) {
       headers["X-CSRF-Token"] = token;
-      response = await fetch(url, { ...opts, method, headers });
+      response = await _send(url, { ...opts, method, headers });
     }
   }
   if (!response.ok) {
     let data = null;
     try { data = await response.json(); } catch {}
-    const error = new Error((data && data.error) || `HTTP ${response.status}`);
+    const error = new Error((data && typeof data.error === "string" && data.error)
+                            || king.httpError(response.status));
     error.status = response.status;
     error.data = data;
     throw error;

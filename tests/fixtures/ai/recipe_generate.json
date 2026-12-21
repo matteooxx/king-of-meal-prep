@@ -1,0 +1,35 @@
+{
+  "task": "recipe_generate",
+  "samples": [
+    {
+      "id": "generate-pasta",
+      "inputs": {
+        "request": "A simple vegetarian pasta dinner for two with tomatoes and basil"
+      },
+      "checks": {
+        "ingredients_min": 4,
+        "ingredients_max": 15,
+        "steps_min": 3,
+        "servings_min": 1,
+        "has_ingredient": [
+          "pasta"
+        ]
+      }
+    },
+    {
+      "id": "generate-oats",
+      "inputs": {
+        "request": "A quick breakfast with oats and fruit, ready in 10 minutes"
+      },
+      "checks": {
+        "ingredients_min": 3,
+        "ingredients_max": 12,
+        "steps_min": 2,
+        "servings_min": 1,
+        "has_ingredient": [
+          "oat"
+        ]
+      }
+    }
+  ]
+}

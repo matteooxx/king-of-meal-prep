@@ -22,7 +22,6 @@ from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
 
-import config
 import db
 from errors import UserMessage
 
@@ -61,6 +60,11 @@ PORTABLE_TABLES = (
 PRIVATE_SETTING_KEYS = {
     "setup_completed_at",
 }
+# settings_kv rows that belong to one AI provider (ai/store.py: its context
+# figure) stay out like the ai_providers table ("AI provider settings").
+PRIVATE_SETTING_PREFIXES = (
+    "ai_provider_",
+)
 BLOB_COLUMNS = {
     ("receipt_imports", "image_jpeg"),
     ("recognition_inbox", "image_jpeg"),
@@ -81,11 +85,14 @@ def _portable_rows(table: str) -> list[dict]:
     connection = db._conn()
     if table == "settings_kv":
         placeholders = ",".join("?" for _ in PRIVATE_SETTING_KEYS)
-        rows = connection.execute(
-            f"SELECT * FROM settings_kv WHERE key NOT IN ({placeholders}) "
-            "ORDER BY key",
-            tuple(sorted(PRIVATE_SETTING_KEYS)),
-        ).fetchall()
+        rows = [
+            row for row in connection.execute(
+                f"SELECT * FROM settings_kv WHERE key NOT IN ({placeholders}) "
+                "ORDER BY key",
+                tuple(sorted(PRIVATE_SETTING_KEYS)),
+            ).fetchall()
+            if not row["key"].startswith(PRIVATE_SETTING_PREFIXES)
+        ]
     else:
         rows = connection.execute(f'SELECT * FROM "{table}"').fetchall()
     output = []
@@ -243,13 +250,6 @@ def _create_plain_backup(path: Path) -> dict:
         finally:
             destination.close()
 
-        app_env = b""
-        env_path = Path(config.APP_ENV_PATH)
-        if env_path.exists():
-            app_env = env_path.read_bytes()
-            if len(app_env) > MAX_ENV_BYTES:
-                raise BackupError("app.env exceeds the backup size limit")
-
         counts = {}
         for table in (
             "recipes",
@@ -269,7 +269,10 @@ def _create_plain_backup(path: Path) -> dict:
             "format_version": BACKUP_VERSION,
             "schema_version": db.SCHEMA_VERSION,
             "created_at": _now(),
-            "contains_app_env": bool(app_env),
+            # app.env (SECRET_KEY, provider keys) stays out of new backups
+            # (Decision 9). Older archives may hold it; the reader below
+            # still validates and stages it, under the same format version.
+            "contains_app_env": False,
             "counts": counts,
         }
 
@@ -291,13 +294,6 @@ def _create_plain_backup(path: Path) -> dict:
                 database_path,
                 mode=0o600,
             )
-            if app_env:
-                _tar_add_bytes(
-                    archive,
-                    "app.env",
-                    app_env,
-                    mode=0o600,
-                )
     return manifest
 
 

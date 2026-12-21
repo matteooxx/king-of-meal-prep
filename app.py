@@ -156,13 +156,12 @@ db.init()
 
 
 def _ai_key(provider) -> str | None:
-    """The AI layer's key source (ai.configure): the Gemini provider's key is
-    GEMINI_API_KEY, read through the settings overlay on every run, so a key
-    saved in Settings works at once. Other provider kinds have no key here
-    yet (Release 2)."""
-    if provider.kind == "gemini":
-        return app_settings.get("GEMINI_API_KEY")
-    return None
+    """The AI layer's key source (ai.configure): GEMINI_API_KEY for the
+    Gemini provider, AI_PROVIDER_<n>_API_KEY for any other (plan §3.2),
+    read through the settings overlay on every run, so a key saved in
+    Settings works at once. An empty line is no key."""
+    return app_settings.get(
+        app_settings.provider_key_name(provider.kind, provider.id))
 
 
 def _ai_housekeeping() -> None:
@@ -237,27 +236,36 @@ _SETUP_EXEMPT_PATHS = (
     "/setup", "/api/csrf-token", "/health", "/favicon.svg",
 )
 # API endpoints that the setup wizard itself needs to call. These are exempt
-# from the setup-gate so the profile / prefs / secrets / kv knobs can be
-# filled in even though setup_completed_at is still null. Anything
-# NOT in this set returns 409 setup_required while the wizard is unfinished.
+# from the setup-gate so the profile / prefs / kv knobs can be filled in
+# even though setup_completed_at is still null. Anything NOT in this set
+# returns 409 setup_required while the wizard is unfinished.
 _SETUP_API_ALLOWED = (
     "/api/settings",
     "/api/settings/profile",
     "/api/settings/preferences",
-    "/api/settings/secrets",
     "/api/settings/recompute-targets",
-    "/api/settings/test/gemini",
     "/api/setup/finish",
+)
+# The wizard's AI card (R2.6: none / local server / hosted key) lists the
+# providers, adds one or edits one (its key above all), then tests it:
+# exactly these methods on these paths. Deleting, reordering, status and
+# activity wait until setup is finished.
+_SETUP_AI_ALLOWED = (
+    ("GET", re.compile(r"/api/ai/providers\Z")),
+    ("POST", re.compile(r"/api/ai/providers\Z")),
+    ("PATCH", re.compile(r"/api/ai/providers/[0-9]+\Z")),
+    ("POST", re.compile(r"/api/ai/providers/[0-9]+/test\Z")),
 )
 
 
-def _setup_api_allowed(path: str) -> bool:
+def _setup_api_allowed(method: str, path: str) -> bool:
     if path in _SETUP_API_ALLOWED:
         return True
     # KV PATCH/reset endpoints have a key suffix; allow those too.
     if path.startswith("/api/settings/kv/"):
         return True
-    return False
+    return any(method == allowed and pattern.match(path)
+               for allowed, pattern in _SETUP_AI_ALLOWED)
 
 
 @app.after_request
@@ -374,7 +382,7 @@ def _setup_gate():
     if not db.setup_completed():
         if request.path.startswith("/api/"):
             # Wizard-needed endpoints pass through; everything else 409.
-            if _setup_api_allowed(request.path):
+            if _setup_api_allowed(request.method, request.path):
                 return None
             return jsonify({"error": "setup_required"}), 409
         return redirect("/setup")
@@ -486,12 +494,13 @@ def favicon():
 
 @app.route("/api/settings", methods=["GET"])
 def get_settings():
-    """Full settings view: profile + preferences + KV + secrets-redacted env."""
+    """Full settings view: profile + preferences + KV. AI provider keys are
+    in GET /api/ai/providers ({set, length} only); the `env` field went in
+    4.0.0 (plan H7)."""
     return jsonify({
         "profile": db.get_user_profile(),
         "preferences": db.get_preferences(),
         "kv": app_settings.kv_all(),
-        "env": app_settings.public_view(),
         "setup_completed": db.setup_completed(),
     })
 
@@ -855,34 +864,14 @@ def reset_kv(key: str):
     return jsonify({"ok": True, "value": db.KV_DEFAULTS[key]})
 
 
-@app.route("/api/settings/secrets", methods=["PATCH"])
-def patch_secrets():
-    """Write to app.env. Values that come back as empty strings on secret keys
-    are treated as 'leave alone' — same convention as recsbot-ui."""
-    body = object_body(request)
-    reject_unknown(body, set(app_settings.MANAGED_ENV_KEYS))
-    to_save: dict[str, str] = {}
-    for k in app_settings.MANAGED_ENV_KEYS:
-        if k not in body:
-            continue
-        v = body[k]
-        if k in app_settings.SECRET_ENV_KEYS and v == "":
-            continue
-        to_save[k] = text(v, k, max_length=4096) or ""
-    if not to_save:
-        return jsonify(app_settings.public_view())
-    persisted = app_settings.persist_env(to_save)
-    if not persisted:
-        return jsonify({"error": "could not persist settings"}), 500
-    app_settings.set_env(to_save)
-    return jsonify({"ok": True, "persisted": persisted, "env": app_settings.public_view()})
-
-
 # Fixed sentences of the manual provider Test (plan §3.2, Decision 14): an
 # outcome code of ai.router.Router.test_provider picks one; no provider text
 # is ever returned or logged.
 _TEST_SENTENCES = {
     "ok": "Test passed. The key is valid and the models exist.",
+    # R2.6: a pass of a provider with no key (a local server) says nothing
+    # about a key.
+    "ok_no_key": "Test passed. The server answered and the models exist.",
     "no_key": "No key set.",
     "no_model": "Set a model for at least one role first.",
     "unsupported": "This provider cannot be tested in this version.",
@@ -892,66 +881,86 @@ _TEST_SENTENCES = {
     "connect_timeout": "Network error reaching the provider.",
     "timeout": "Network error reaching the provider.",
     "network_error": "Network error reaching the provider.",
+    # R2.3 (plan §3.3): the provider's address, checked before every Test.
+    "unresolvable": "The provider's address could not be resolved. "
+                    "Check the network and try again.",
+    "boundary_violation": "The provider's address no longer has the class it "
+                          "was saved with, so King will not use it. Check the "
+                          "address, or save it again.",
+    # R2.5: the model-list probe of an OpenAI-compatible server.
+    "model_not_found": "The server answered, but a model was not found. "
+                       "Check the model names.",
+    "bad_base_url": "The server has no model list at this address. Check the "
+                    "base URL (it usually ends in /v1).",
 }
 _TEST_MISCONFIGURED = {
     403: "Key rejected (403). Check that the API is enabled for this key.",
     404: "A model was not found. Check the model names.",
 }
 _TEST_KEY_INVALID = "Key invalid. Check the key and try again."
+# A 401/403 from a provider with no key set: it asks for one.
+_TEST_NEEDS_KEY = "The server refused the request: it may need a key. Add its key and test again."
 _TEST_FAILED = "Key test failed. Check the key and try again."
+_TEST_FAILED_NO_KEY = "Test failed. Check the provider's settings and try again."
 AI_PROVIDER_NOT_FOUND = "No such AI provider."
 AI_SETTINGS_UNAVAILABLE = "AI settings are not available right now. Try again in a moment."
 
 
-def _test_sentence(outcome) -> str:
+def _test_sentence(outcome, key_set: bool = True) -> str:
+    """The fixed sentence of a Test outcome. `key_set`: the provider has a
+    key, so a pass or a refusal may speak of it."""
+    if outcome.code == "ok" and not key_set:
+        return _TEST_SENTENCES["ok_no_key"]
     if outcome.code == "misconfigured":
+        if outcome.http_status in (401, 403) and not key_set:
+            return _TEST_NEEDS_KEY
         return _TEST_MISCONFIGURED.get(outcome.http_status, _TEST_KEY_INVALID)
-    return _TEST_SENTENCES.get(outcome.code, _TEST_FAILED)
+    return _TEST_SENTENCES.get(outcome.code,
+                               _TEST_FAILED if key_set else _TEST_FAILED_NO_KEY)
 
 
-def _run_provider_test(provider_id: int, key: str | None):
-    """The manual Test through the AI layer (adapter + transport rules);
-    a JSON answer with a fixed sentence. Logs a class name only."""
+def _key_set(p) -> bool:
+    """Whether provider `p` has a key (blank is none), for the sentences."""
     try:
-        outcome = ai_router.default_router().test_provider(provider_id, key=key)
+        return bool((_ai_key(p) or "").strip())
+    except Exception:
+        return False
+
+
+def _run_provider_test(provider_id: int):
+    """The manual Test of a saved provider with its saved key, through the
+    AI layer (adapter + transport rules); a JSON answer with a fixed
+    sentence. Logs a class name only."""
+    try:
+        p = ai_store.provider(provider_id)
+        if p is None:
+            return jsonify({"error": AI_PROVIDER_NOT_FOUND}), 404
+        outcome = ai_router.default_router().test_provider(provider_id)
     except Exception as exc:  # a store error or a bug: no text, no traceback
         failed = type(exc).__name__
     else:
         if outcome.code == "not_found":
             return jsonify({"error": AI_PROVIDER_NOT_FOUND}), 404
-        return jsonify({"ok": outcome.ok, "message": _test_sentence(outcome)}), 200
+        return jsonify({"ok": outcome.ok,
+                        "message": _test_sentence(outcome, _key_set(p))}), 200
     log.warning("ai provider test failed: %s", failed)
     return jsonify({"ok": False, "message": _TEST_FAILED}), 200
-
-
-@app.route("/api/settings/test/gemini", methods=["POST"])
-@limiter.limit("10 per hour")
-def test_gemini():
-    """Deprecated alias of POST /api/ai/providers/<id>/test for the Gemini
-    provider (plan §3.8: the setup wizard is unchanged in Release 1; the
-    route goes in 4.0.0). It still accepts a key typed in the form, tested
-    before it is saved; empty, the saved key is tested. Same AI-layer Test,
-    same fixed sentences, {ok, message}."""
-    body = object_body(request)
-    reject_unknown(body, {"key"})
-    typed = text(body.get("key"), "key", max_length=4096)
-    try:
-        gemini = next((p for p in ai_store.providers(enabled_only=False)
-                       if p.kind == "gemini"), None)
-    except sqlite3.Error as exc:
-        log.warning("ai provider test failed: %s", type(exc).__name__)
-        return jsonify({"ok": False, "message": _TEST_FAILED}), 200
-    if gemini is None:
-        return jsonify({"ok": False, "message": _TEST_SENTENCES["unsupported"]}), 200
-    response, status = _run_provider_test(gemini.id, typed or None)
-    if status == 404:  # deleted in between
-        return jsonify({"ok": False, "message": _TEST_SENTENCES["unsupported"]}), 200
-    return response, status
 
 
 # --- API: AI providers and activity (plan §3.2, §3.4, §3.8; R1.8) -------
 
 AI_STATUS_UNAVAILABLE = "AI status is not available right now. Try again in a moment."
+
+# The HTTP status of an AIUnavailable reason (ai.router.REASONS) on a route
+# that runs a task: the daily cap is 429, a text too long for every
+# configured provider 422 (the request itself cannot be served; trying
+# again will not help), anything else 503 (AI off or unavailable now).
+AI_REASON_STATUS = {"cap_reached": 429, "too_long": 422}
+
+
+def _ai_unavailable(e):
+    """The JSON answer for an AIUnavailable: its fixed sentence only."""
+    return jsonify({"error": e.message}), AI_REASON_STATUS.get(e.reason, 503)
 
 
 def _cap_value(cap):
@@ -961,22 +970,35 @@ def _cap_value(cap):
 
 def _provider_view(p) -> dict:
     """A provider as Settings shows it. The key never: only whether one is
-    set (from app.env, through the AI layer's key source)."""
+    set and its length, {set, length} (from app.env, through the AI layer's
+    key source); `key_set` repeats `key.set` for the Release 1 page.
+    `context_tokens` is the figure in force (the owner's, else the class
+    default), `context_tokens_set` the owner's (null: none),
+    `context_tokens_default` the class default (null: none).
+    `rung`: the structured-output rung this worker would use next (R2.5
+    ladder; null for a kind without one)."""
     try:
-        key_set = bool((_ai_key(p) or "").strip())
+        key = (_ai_key(p) or "").strip()
     except Exception:
-        key_set = False
+        key = ""
+    router = ai_router.default_router()
     return {
         "id": p.id,
         "label": p.label,
         "kind": p.kind,
+        "base_url": p.base_url,
         "locality": p.locality,
         "enabled": p.enabled,
         "priority": p.priority,
         "models": dict(p.models),
         "daily_caps": dict(p.daily_caps),
-        "key_set": key_set,
-        "state": ai_router.default_router().provider_state(p),
+        "context_tokens": p.context_tokens,
+        "context_tokens_set": p.context_tokens_set,
+        "context_tokens_default": ai_store.default_context_tokens(p.address_class),
+        "key": {"set": bool(key), "length": len(key)},
+        "key_set": bool(key),
+        "state": router.provider_state(p),
+        "rung": router.rung(p),
     }
 
 
@@ -1036,32 +1058,261 @@ def ai_usage():
 
 @app.route("/api/ai/providers", methods=["GET"])
 def ai_providers():
-    """The stored AI providers in priority order (keys never returned)."""
+    """The stored AI providers in priority order (keys never returned:
+    {set, length} only), the kinds that can be added, the daily cap the
+    form suggests for an internet provider (§3.4: 50), and per kind the
+    smallest context figure a provider may be given (_context_floor)."""
     try:
         providers = [_provider_view(p)
                      for p in ai_store.providers(enabled_only=False)]
     except sqlite3.Error as exc:
         log.warning("ai providers unavailable: %s", type(exc).__name__)
         return jsonify({"error": AI_SETTINGS_UNAVAILABLE}), 503
-    return jsonify({"providers": providers})
+    return jsonify({"providers": providers,
+                    "kinds": list(ai_store.CREATABLE_KINDS),
+                    "suggested_daily_cap": ai_store.SUGGESTED_DAILY_CAP,
+                    "context_tokens_min": {
+                        kind: _context_floor(kind)
+                        for kind in ai_store.CREATABLE_KINDS}})
+
+
+# Provider writes (R2.4). A refused change answers 400 {error, field?} with
+# a fixed sentence; a submitted value (a key above all) is never echoed.
+AI_KEY_FIELD = "key"
+AI_CREATE_FIELDS = (
+    "Only kind, label, base_url, enabled, priority, models, daily_caps, "
+    "context_tokens and key can be set here.")
+AI_EDIT_FIELDS = (
+    "Only label, base_url, enabled, priority, models, daily_caps, "
+    "context_tokens and key can be changed here.")
+AI_KEY_EMPTY = "The key is empty. To remove the key, send null."
+AI_KEY_NOT_SAVED = "The key could not be saved. Try again."
+AI_DELETE_NO_BODY = "Deleting takes no parameters."
+
+
+def _context_floor(kind: str) -> int:
+    """The smallest context figure a provider of `kind` may be given: the
+    store's lower bound, or more when the shortest request of a registered
+    task needs more (ai.router.Router.context_floor; R2.6, review #37b)."""
+    try:
+        need = ai_router.default_router().context_floor(kind)
+    except Exception as exc:  # a task that cannot be built: the store's bound
+        log.warning("ai context floor unavailable for %s: %s", kind,
+                    type(exc).__name__)
+        need = None
+    return max(ai_store.MIN_CONTEXT_TOKENS, need or 0)
+
+
+def _check_context_figure(kind, body: dict) -> None:
+    """Refuse a context figure below _context_floor(kind) before anything is
+    stored (InvalidChange, a fixed sentence naming the least figure).
+    Absent, null (the class default) or not an integer: left to the store,
+    which validates the type and the bounds."""
+    value = body.get("context_tokens")
+    if type(value) is not int or kind not in ai_store.CREATABLE_KINDS:
+        return
+    floor = _context_floor(kind)
+    if ai_store.MIN_CONTEXT_TOKENS <= value < floor:
+        raise ai_store.InvalidChange("context_tokens", (
+            f"Must be at least {floor}: the shortest request of every AI "
+            "feature needs that much. Leave it empty for the default."))
+
+
+def _ai_refused(field: str | None, message: str):
+    out = {"error": message}
+    if field:
+        out["field"] = field
+    return jsonify(out), 400
+
+
+def _ai_key_change(body: dict) -> tuple[bool, str | None]:
+    """The `key` of a provider write: (given, value). Absent: (False,
+    None), the key is left alone. null: (True, None), the key is removed
+    (its app.env line written empty). A string: stripped, then it must pass
+    settings.valid_key (printable, no spaces, quotes, #, $ or backslash);
+    an empty one is refused (AI_KEY_EMPTY: removal is explicit)."""
+    if AI_KEY_FIELD not in body:
+        return False, None
+    value = body[AI_KEY_FIELD]
+    if value is None:
+        return True, None
+    if not isinstance(value, str):
+        raise ai_store.InvalidChange(AI_KEY_FIELD, app_settings.KEY_INVALID)
+    value = value.strip()
+    if not value:
+        raise ai_store.InvalidChange(AI_KEY_FIELD, AI_KEY_EMPTY)
+    if not app_settings.valid_key(value):
+        raise ai_store.InvalidChange(AI_KEY_FIELD, app_settings.KEY_INVALID)
+    return True, value
+
+
+def _save_provider_key(p, value: str | None) -> bool:
+    """Write provider `p`'s key line (value None: the empty line) through
+    settings.set_provider_key: app.env at 0600 with every other line kept,
+    then the overlay."""
+    return app_settings.set_provider_key(
+        app_settings.provider_key_name(p.kind, p.id), value)
+
+
+class _KeyNotSaved(Exception):
+    """The new provider's key line could not be written: its creation is
+    rolled back (ai_provider_create)."""
+
+
+@app.route("/api/ai/providers", methods=["POST"])
+@limiter.limit("30 per hour")
+def ai_provider_create():
+    """Add a provider (R2.4): {kind: gemini | openai_compat, label,
+    base_url (openai_compat), enabled, priority, models, daily_caps,
+    context_tokens, key} (ai.store.create_provider; `key` optional). The
+    base URL is classified before anything is stored: refused or
+    unresolvable -> 400 with its sentence, nothing stored. The new id's key
+    line is always written (empty without a key), inside the creating
+    transaction before its commit (store.create_provider's before_commit):
+    a new provider never inherits a stale line, and no committed provider
+    can exist whose line was not written (R2.5: a crash in between leaves
+    no row). A failed key write stores nothing (500). 201 {ok, provider}."""
+    try:
+        body = object_body(request)
+        if any(name not in ai_store.CREATABLE and name != AI_KEY_FIELD
+               for name in body):
+            return _ai_refused(None, AI_CREATE_FIELDS)
+        _, key = _ai_key_change(body)
+        _check_context_figure(body.get("kind"), body)
+        spec = {k: v for k, v in body.items() if k != AI_KEY_FIELD}
+
+        def write_key(provider) -> None:
+            if not _save_provider_key(provider, key):
+                raise _KeyNotSaved()
+        created = ai_store.create_provider(
+            spec, resolver=ai_router.default_router().resolver,
+            before_commit=write_key)
+    except ValidationError as exc:
+        return _ai_refused(exc.field, exc.message)
+    except ai_store.InvalidChange as exc:
+        return _ai_refused(exc.field, exc.message)
+    except _KeyNotSaved:
+        log.warning("ai provider create: key line not written; nothing stored")
+        return jsonify({"error": AI_KEY_NOT_SAVED}), 500
+    except sqlite3.Error as exc:
+        log.warning("ai provider create failed: %s", type(exc).__name__)
+        return jsonify({"error": AI_SETTINGS_UNAVAILABLE}), 503
+    return jsonify({"ok": True, "provider": _provider_view(created)}), 201
 
 
 @app.route("/api/ai/providers/<int:provider_id>", methods=["PATCH"])
+@limiter.limit("60 per hour")
 def ai_provider_patch(provider_id: int):
-    """Release 1 edit: enabled, priority, models and daily_caps only
-    (ai.store.update_provider validates each). The key stays in app.env,
-    edited through PATCH /api/settings/secrets."""
-    body = object_body(request)
+    """Edit a provider: label, base_url, enabled, priority, models,
+    daily_caps, context_tokens (ai.store.update_provider validates each;
+    a new base URL is re-classified, its local confirmation and boundary
+    violation cleared) and `key`: a string sets it, null removes it (the
+    line written empty), absent leaves it. The key is never echoed.
+    400 {error, field?} for a refused change, nothing written. A provider
+    deleted while its key was being written gets its line emptied again
+    and answers 404 (R2.6). 60 requests an hour."""
     try:
-        updated = ai_store.update_provider(provider_id, body)
+        body = object_body(request)
+        if any(name not in ai_store.EDITABLE and name != AI_KEY_FIELD
+               for name in body):
+            return _ai_refused(None, AI_EDIT_FIELDS)
+        key_given, key = _ai_key_change(body)
+        changes = {k: v for k, v in body.items() if k != AI_KEY_FIELD}
+        if type(changes.get("context_tokens")) is int:
+            stored = ai_store.provider(provider_id)
+            if stored is None:
+                return jsonify({"error": AI_PROVIDER_NOT_FOUND}), 404
+            _check_context_figure(stored.kind, changes)
+        if changes:
+            updated = ai_store.update_provider(
+                provider_id, changes, resolver=ai_router.default_router().resolver)
+        elif key_given:
+            updated = ai_store.provider(provider_id)
+        else:
+            return _ai_refused(None, ai_store.NOTHING_TO_CHANGE)
+    except ValidationError as exc:
+        return _ai_refused(exc.field, exc.message)
     except ai_store.InvalidChange as exc:
-        raise ValidationError(exc.message, field=exc.field or None) from None
+        return _ai_refused(exc.field, exc.message)
     except sqlite3.Error as exc:
         log.warning("ai provider update failed: %s", type(exc).__name__)
         return jsonify({"error": AI_SETTINGS_UNAVAILABLE}), 503
     if updated is None:
         return jsonify({"error": AI_PROVIDER_NOT_FOUND}), 404
+    if key_given:
+        if not _save_provider_key(updated, key):
+            return jsonify({"error": AI_KEY_NOT_SAVED}), 500
+        # A DELETE between the update and this write emptied the line
+        # first: the key just written must not outlive its provider.
+        try:
+            gone = ai_store.provider(provider_id) is None
+        except sqlite3.Error as exc:
+            log.warning("ai provider update failed: %s", type(exc).__name__)
+            return jsonify({"error": AI_SETTINGS_UNAVAILABLE}), 503
+        if gone:
+            if not _save_provider_key(updated, None):
+                log.warning("ai provider %s: key line of a deleted provider "
+                            "not emptied", provider_id)
+                return jsonify({"error": AI_KEY_NOT_SAVED}), 500
+            return jsonify({"error": AI_PROVIDER_NOT_FOUND}), 404
     return jsonify({"ok": True, "provider": _provider_view(updated)})
+
+
+@app.route("/api/ai/providers/<int:provider_id>", methods=["DELETE"])
+@limiter.limit("30 per hour")
+def ai_provider_delete(provider_id: int):
+    """Delete a provider (Gemini too: owner decision 2026-12-10). Its key
+    line is written empty first (Decision 8; nothing is deleted when that
+    write fails), then the row and its context figure go, then the line is
+    written empty once more: a key PATCH that wrote the line in between
+    and checked before the row went cannot leave its key behind (R2.6).
+    Its AI activity stays. With no provider left every AI task is `off`
+    and the app works without AI. 200 {ok, deleted: id}. 30 an hour."""
+    if request.get_json(silent=True) not in (None, {}):
+        return _ai_refused(None, AI_DELETE_NO_BODY)
+    try:
+        p = ai_store.provider(provider_id)
+    except sqlite3.Error as exc:
+        log.warning("ai provider delete failed: %s", type(exc).__name__)
+        return jsonify({"error": AI_SETTINGS_UNAVAILABLE}), 503
+    if p is None:
+        return jsonify({"error": AI_PROVIDER_NOT_FOUND}), 404
+    if not _save_provider_key(p, None):
+        return jsonify({"error": AI_KEY_NOT_SAVED}), 500
+    try:
+        deleted = ai_store.delete_provider(provider_id)
+    except sqlite3.Error as exc:
+        log.warning("ai provider delete failed: %s", type(exc).__name__)
+        return jsonify({"error": AI_SETTINGS_UNAVAILABLE}), 503
+    if deleted is None:
+        return jsonify({"error": AI_PROVIDER_NOT_FOUND}), 404
+    if not _save_provider_key(p, None):
+        log.warning("ai provider %s deleted; its key line was not emptied again",
+                    provider_id)
+    ai_router.default_router().reset_breaker(provider_id)
+    return jsonify({"ok": True, "deleted": provider_id})
+
+
+@app.route("/api/ai/providers/order", methods=["POST"])
+@limiter.limit("60 per hour")
+def ai_provider_order():
+    """Set the order providers are tried in: {ids: [every provider id,
+    once, first tried first]} -> priorities 1..n (ai.store
+    .reorder_providers). An unknown, missing or repeated id -> 400, nothing
+    changed. 200 {ok, providers} in the new order. 60 an hour."""
+    try:
+        body = object_body(request)
+        if set(body) != {"ids"}:
+            return _ai_refused("ids", ai_store.ORDER_SENTENCE)
+        ordered = ai_store.reorder_providers(body["ids"])
+    except ValidationError as exc:
+        return _ai_refused(exc.field, exc.message)
+    except ai_store.InvalidChange as exc:
+        return _ai_refused(exc.field, exc.message)
+    except sqlite3.Error as exc:
+        log.warning("ai provider order failed: %s", type(exc).__name__)
+        return jsonify({"error": AI_SETTINGS_UNAVAILABLE}), 503
+    return jsonify({"ok": True, "providers": [_provider_view(p) for p in ordered]})
 
 
 @app.route("/api/ai/providers/<int:provider_id>/test", methods=["POST"])
@@ -1073,7 +1324,7 @@ def ai_provider_test(provider_id: int):
     body = request.get_json(silent=True)
     if body not in (None, {}):
         raise ValidationError("The test takes no parameters.")
-    return _run_provider_test(provider_id, None)
+    return _run_provider_test(provider_id)
 
 
 @app.route("/api/settings/recompute-targets", methods=["POST"])
@@ -1666,6 +1917,15 @@ def update_recipe_feedback(rid: int):
     return jsonify({"ok": True, "feedback": feedback})
 
 
+# A page too long for every AI provider that could read it (reason
+# too_long, 422): the generic sentence asks for a shorter text, which a URL
+# import cannot give; the way round is pasting the recipe part.
+URL_IMPORT_TOO_LONG = (
+    "This page is too long for the AI that is set up. Copy the recipe from "
+    "the page and use Paste raw text instead, or add a provider with a "
+    "larger context in Settings → AI providers.")
+
+
 @app.route("/api/recipes/from-url", methods=["POST"])
 @limiter.limit("30 per hour")
 def import_recipe_from_url():
@@ -1682,8 +1942,10 @@ def import_recipe_from_url():
     if not proposal:
         try:
             proposal = recipes_ai_import.parse_url(url)
-        except ai.AIUnavailable as e:  # busy or cap_reached: say so
-            return jsonify({"error": e.message}), (429 if e.reason == "cap_reached" else 503)
+        except ai.AIUnavailable as e:  # busy, cap_reached, too_long: say so
+            if e.reason == "too_long":  # a page, not a typed text (R2.6)
+                return jsonify({"error": URL_IMPORT_TOO_LONG}), AI_REASON_STATUS["too_long"]
+            return _ai_unavailable(e)
         used_llm = bool(proposal)
     if not proposal:
         return jsonify({"error": "could not parse this URL", "tried": ["recipe-scrapers", "ai"]}), 422
@@ -2608,40 +2870,6 @@ def shopping_done():
 
 # --- API: scan / OCR -----------------------------------------------------
 
-@app.route("/api/llm/budget", methods=["GET"])
-def llm_budget():
-    """Token + call counts: today, this week, this month, by model + status."""
-    from datetime import datetime, timedelta
-    today = datetime.utcnow().strftime("%Y-%m-%d")
-    week_ago = (datetime.utcnow() - timedelta(days=7)).isoformat()
-    month_ago = (datetime.utcnow() - timedelta(days=30)).isoformat()
-
-    def query(where_clause, params):
-        # Deprecated alias over ai_calls (plan §3.8; removed in 4.0.0):
-        # Gemini rows only, the statuses llm_calls had; timeout and
-        # invalid_output read as error. AI activity: /api/ai/usage.
-        rows = db._conn().execute(
-            f"SELECT model, status, COUNT(*) AS n, "
-            f"  COALESCE(SUM(input_tokens),0) AS in_t, "
-            f"  COALESCE(SUM(output_tokens),0) AS out_t "
-            f"FROM (SELECT model, input_tokens, output_tokens, ts, "
-            f"  CASE WHEN status IN ('timeout','invalid_output') "
-            f"  THEN 'error' ELSE status END AS status "
-            f"  FROM ai_calls WHERE provider_kind = 'gemini' "
-            f"  AND status NOT IN ('started','refused')) "
-            f"WHERE {where_clause} "
-            f"GROUP BY model, status",
-            params,
-        ).fetchall()
-        return [dict(r) for r in rows]
-
-    return jsonify({
-        "today": query("ts LIKE ?", (f"{today}%",)),
-        "week":  query("ts >= ?", (week_ago,)),
-        "month": query("ts >= ?", (month_ago,)),
-    })
-
-
 @app.route("/api/recipes/generate", methods=["POST"])
 @limiter.limit("10 per hour")
 def recipe_generate():
@@ -2656,7 +2884,7 @@ def recipe_generate():
     try:
         result = ai.run("recipe_generate", request=prompt_input)
     except ai.AIUnavailable as e:
-        return jsonify({"error": e.message}), (429 if e.reason == "cap_reached" else 503)
+        return _ai_unavailable(e)
     return jsonify({"ok": True, "proposal": result.data})
 
 

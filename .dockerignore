@@ -2,6 +2,7 @@
 **/*.py[cod]
 .git/
 tests/
+!tests/fixtures/ai/
 datasets/
 runtime/
 data.db*

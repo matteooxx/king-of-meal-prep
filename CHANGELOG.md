@@ -3,7 +3,140 @@
 All notable changes are documented here. The project follows semantic
 versioning from the first public release.
 
-## Unreleased
+## 4.0.0 - 2026-12-21
+
+### Breaking
+
+- `GET /api/llm/budget` is removed (deprecated in 3.2.0). Use
+  `GET /api/ai/usage`.
+- `POST /api/settings/test/gemini` is removed (deprecated in 3.2.0). Use
+  `POST /api/ai/providers/<id>/test`.
+- `PATCH /api/settings/secrets` is removed. A key is set, changed or removed
+  with `PATCH /api/ai/providers/<id>` (`key`), or given when the provider is
+  created with `POST /api/ai/providers`.
+- The `env` field of `GET /api/settings` is removed. `GET /api/ai/providers`
+  says per provider whether a key is set and its length (`key`: `{set,
+  length}`); no route returns a key.
+- New backups no longer contain `app.env` (`contains_app_env` is `false`), so
+  `SECRET_KEY` and the AI provider keys are not in them. After a restore, keep
+  the current `runtime/app.env` or create one with
+  `scripts/init-local-env.py`, and enter the provider keys again. Backups made
+  by earlier releases that hold `app.env` still validate and stage as before
+  (same format version).
+- `PATCH /api/ai/providers/<id>` answers `400` instead of `422` for a refused
+  change, with `{error, field}` where a field is at fault.
+
+### Added
+
+- **An OpenAI-compatible provider.** A server that speaks the OpenAI chat
+  API (for example Ollama, llama.cpp or LM Studio) can be added as a
+  provider next to Gemini, on a private network or on the internet. The key
+  is optional; when set it is sent as `Authorization: Bearer`. It asks for
+  structured output at the best level the server accepts (`json_schema`,
+  then `json_object`, then plain instructions), steps down when the server
+  refuses a level, and remembers the level for the life of the process.
+  `GET /api/ai/providers` shows it as `rung`.
+- **Address classes.** Each provider's base URL is classified when it is
+  saved and again before every attempt, from every IPv4 and IPv6 address of
+  its name: private (loopback, 10/8, 172.16/12, 192.168/16, 100.64/10,
+  fc00::/7; plain `http://` allowed), hosted (public addresses, `https://`
+  required), or refused (anything else, or a mix; the URL cannot be saved).
+  A name that does not resolve is not saved. An enabled hosted provider other
+  than Gemini needs a daily cap for every role it has a model for.
+- **Pinned connections and drift.** A request goes only to the addresses its
+  attempt resolved, and the connected peer is checked before TLS and before
+  any request byte. A provider whose address no longer has the class it was
+  saved with is marked (`boundary_violation_at`, kept across restarts),
+  nothing is sent, and it is skipped until a passing Test finds the saved
+  class again or its URL is changed. Gemini is checked the same way.
+- **Fallback across providers.** Providers are tried in the order set in
+  Settings, and a failure moves on to the next enabled one, hosted ones
+  included. To keep recipe text on your network, disable the hosted
+  providers.
+- **Add, delete and order providers.** `POST /api/ai/providers`
+  (`kind` `gemini` or `openai_compat`, `label`, `base_url`, `enabled`,
+  `priority`, `models`, `daily_caps`, `context_tokens`, `key`),
+  `DELETE /api/ai/providers/<id>` and `POST /api/ai/providers/order`
+  (`{"ids": [...]}`, every id once). `PATCH /api/ai/providers/<id>` now also
+  takes `label`, `base_url`, `context_tokens` and `key` (a string sets the
+  key, `null` removes it). Gemini can be deleted like any provider and is not
+  created again at start-up; it can be added back. A key must be printable
+  with no spaces, quotes, `#`, `$` or backslashes, and a label must be one
+  line of 1 to 60 characters without invisible formatting characters. A
+  deleted provider's key line in `app.env` is written empty.
+  `GET /api/ai/providers` also lists the kinds that can be added, the
+  suggested daily cap for an internet provider (50) and
+  `context_tokens_min`.
+- **Rate limits.** `PATCH /api/ai/providers/<id>` 60 an hour,
+  `POST /api/ai/providers/order` 60 an hour, `DELETE /api/ai/providers/<id>`
+  30 an hour; `POST /api/ai/providers` is 30 an hour.
+- **A size check before sending.** A provider with a context figure (the
+  owner's, else 4096 for a private provider; a hosted one has none unless
+  set) gets a request only when the prompt and a useful answer fit. For an
+  OpenAI-compatible provider the output limit is cut to the room left, down
+  to a per-task minimum; a provider that cannot take the text is skipped
+  and the skip is recorded in AI activity. When length is the only obstacle
+  for every provider, the task answers `422` with a "too long" sentence; a
+  URL import answers that the page is too long and says to copy the recipe
+  and use "Paste raw text", or to add a provider with a larger context.
+- **The context figure.** `context_tokens` per provider (`context_tokens_set`
+  is the owner's figure, `context_tokens` the one in force,
+  `context_tokens_default` the class default). It cannot be set below
+  `context_tokens_min` for its kind (the shortest request of every AI feature
+  needs that much). It is kept in `settings_kv` and left out of the portable
+  exports.
+- **Test sentences for a server with no key.** A passing Test says "The
+  server answered and the models exist." A 401 or 403 says the server may
+  need a key, and a failure does not mention a key. New sentences cover an
+  address that cannot be resolved, an address whose class changed, a model
+  missing from the server's list, and a base URL with no model list (it
+  usually ends in `/v1`).
+- **AI usage names the provider.** Rows in `GET /api/ai/usage` carry
+  `provider_id` and `provider_deleted`.
+- **The setup wizard has an AI step** on the review page: No AI (the default),
+  Local server, or a Gemini key, with "Save and test". Choosing "Local
+  server" turns an enabled Gemini off (its key is kept), the keyless
+  Gemini of a fresh install included. While setup is unfinished the setup
+  gate lets through only `GET` and `POST /api/ai/providers`,
+  `PATCH /api/ai/providers/<id>` and `POST /api/ai/providers/<id>/test`;
+  delete and order wait until setup is finished.
+- **Settings: AI provider cards.** Add, edit, delete, reorder and test
+  providers, set a context figure, and remove a key, each with a
+  confirmation where data is lost.
+- `scripts/check-ai-provider.py` runs the golden samples in
+  `tests/fixtures/ai/` through the configured providers. Manual only, never
+  in CI: run it with
+  `docker exec -it <king container> python scripts/check-ai-provider.py`.
+  It uses the daily caps (2 of the 5 recipe generations) and writes
+  `ai_calls` rows.
+- `compose.ai-network.example.yaml`: a template overlay that joins the app to
+  an existing Docker network to reach an AI server by name. Every container on
+  that network reaches the app's HTTP port with owner rights; see SECURITY.md.
+- SECURITY.md "AI Provider Privacy": what a provider receives, address
+  classes, pinning, drift, fallback, and what a backup holds.
+
+### Changed
+
+- **Settings on a phone.** Under 480 px wide, the label and value rows of
+  Settings shrink to fit instead of scrolling the page sideways.
+- The service worker cache moves to `king-static-v15`.
+- `cryptography` moves from 50.0.2 to 51.0.1. Backups written under the old
+  version read under the new one, and the reverse.
+
+### Developer-facing
+
+- The golden samples in `tests/fixtures/ai/` and `scripts/check-ai-provider.py`
+  ship in the image (`.dockerignore` lets `tests/fixtures/ai/` through).
+- The suite has 1172 tests.
+
+### Migration
+
+- No schema change: the schema stays at version `9`.
+- `AI_PROVIDER_<n>_API_KEY` lines in `app.env` belong to the provider id, not
+  its URL. Restoring a database from another install, or one where a provider
+  had another base URL, while keeping the current `app.env` can send a kept
+  key to a different server. Changing a provider's base URL does not clear
+  its key.
 
 ## 3.2.0 - 2026-12-10
 

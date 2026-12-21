@@ -126,6 +126,11 @@ TASK = register(Task(
     build=build,
     check=check,
     max_output_tokens=2048,  # the 3.1 Gemini client's generationConfig
+    # R2.5 ("Riduci la riserva"): a generated recipe is all written prose
+    # (Step 0: 11 ingredients, 8 steps); 1,024 holds a full one. Never
+    # binding at a 4,096 window (the longest request leaves ~2,900 room);
+    # it matters only for a smaller context figure.
+    min_output_tokens=1024,
     attempt_timeout_s=30,    # the 3.1 Gemini client's timeout
     total_timeout_s=90,
     daily_cap=5,             # today's limit (app.py recipe_generate)

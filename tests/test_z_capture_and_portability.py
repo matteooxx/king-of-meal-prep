@@ -1,15 +1,22 @@
 from __future__ import annotations
 
+import base64
 from io import BytesIO
 import json
 import os
+import struct
+import subprocess
 import sys
 from pathlib import Path
 import sqlite3
+import tarfile
 import tempfile
 import unittest
+from unittest import mock
 import zipfile
 
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
 from PIL import Image
 
 
@@ -86,6 +93,88 @@ def review_image() -> tuple[bytes, str]:
         return image_processing.review_jpeg(image)
     finally:
         image.close()
+
+
+REPO = Path(__file__).resolve().parents[1]
+LEGACY_APP_ENV = (
+    b"SECRET_KEY=fake-legacy-secret-for-tests\n"  # fake fixture  gitleaks:allow
+    b"GEMINI_API_KEY=fake-legacy-gemini-key-for-tests\n"  # fake fixture  gitleaks:allow
+    b"FORCE_HTTPS=false\n"
+)
+LEGACY_CREATED_AT = "2026-12-01T00:00:00+00:00"
+LEGACY_SCHEMA = 9
+
+
+def write_legacy_backup(path: Path, passphrase: str) -> None:
+    """Write a small, fake .kingbackup the way releases before Decision 9
+    did: format version 1 with an app.env member and contains_app_env true.
+
+    The fixture is generated here, not checked in. It spells the format
+    out with its own literals (magic, scrypt cost, header fields, the tar
+    members) and encrypts with AESGCM instead of data_portability's helpers,
+    so a reader change that stops accepting these archives fails the test
+    rather than moving the fixture with it.
+    """
+    with tempfile.TemporaryDirectory() as temporary:
+        database = Path(temporary) / "legacy.sqlite"
+        connection = sqlite3.connect(database)
+        try:
+            connection.executescript(
+                f"""
+                CREATE TABLE recipes (id INTEGER PRIMARY KEY, name TEXT);
+                CREATE TABLE pantry_items (
+                  id INTEGER PRIMARY KEY,
+                  display_name TEXT
+                );
+                CREATE TABLE settings_kv (key TEXT PRIMARY KEY, value TEXT);
+                INSERT INTO pantry_items (display_name)
+                  VALUES ('Fake legacy rice');
+                PRAGMA user_version = {LEGACY_SCHEMA};
+                """
+            )
+            connection.commit()
+        finally:
+            connection.close()
+        manifest = {
+            "format": "king-of-meal-prep-full-backup",
+            "format_version": 1,
+            "schema_version": LEGACY_SCHEMA,
+            "created_at": LEGACY_CREATED_AT,
+            "contains_app_env": True,
+            "counts": {"recipes": 0, "pantry_items": 1},
+        }
+        plain = BytesIO()
+        with tarfile.open(fileobj=plain, mode="w") as archive:
+            for name, value in (
+                ("manifest.json", json.dumps(manifest).encode("utf-8")),
+                ("database.sqlite", database.read_bytes()),
+                ("app.env", LEGACY_APP_ENV),
+            ):
+                info = tarfile.TarInfo(name)
+                info.size = len(value)
+                info.mode = 0o600
+                archive.addfile(info, BytesIO(value))
+
+    salt = os.urandom(16)
+    nonce = os.urandom(12)
+    key = Scrypt(salt=salt, length=32, n=1 << 15, r=8, p=1).derive(
+        passphrase.encode("utf-8")
+    )
+    header = json.dumps({
+        "format_version": 1,
+        "cipher": "AES-256-GCM",
+        "kdf": "scrypt",
+        "salt": base64.b64encode(salt).decode("ascii"),
+        "nonce": base64.b64encode(nonce).decode("ascii"),
+        "n": 1 << 15,
+        "r": 8,
+        "p": 1,
+        "created_at": LEGACY_CREATED_AT,
+        "schema_version": LEGACY_SCHEMA,
+    }, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    prefix = b"KINGBK1\0" + struct.pack(">I", len(header)) + header
+    # AESGCM appends the 16-byte tag: the file is prefix, ciphertext, tag.
+    path.write_bytes(prefix + AESGCM(key).encrypt(nonce, plain.getvalue(), prefix))
 
 
 class RecognitionInboxTests(unittest.TestCase):
@@ -644,13 +733,31 @@ class DataPortabilityTests(unittest.TestCase):
             )
             self.assertEqual(backup.stat().st_mode & 0o777, 0o600)
             self.assertEqual(manifest["schema_version"], db.SCHEMA_VERSION)
+            self.assertIs(manifest["contains_app_env"], False)
+
+            # The archive itself: no app.env member, no secret anywhere in
+            # the decrypted payload, though app.env exists on disk.
+            plain_tar = root / "plain.tar"
+            data_portability._decrypt_to_tar(backup, passphrase, plain_tar)
+            with tarfile.open(plain_tar, mode="r:") as archive:
+                self.assertEqual(
+                    sorted(archive.getnames()),
+                    ["database.sqlite", "manifest.json"],
+                )
+                stored_manifest = json.load(
+                    archive.extractfile("manifest.json")
+                )
+            self.assertIs(stored_manifest["contains_app_env"], False)
+            payload = plain_tar.read_bytes()
+            self.assertNotIn(b"backup-secret", payload)
+            self.assertNotIn(b"private-key", payload)
 
             report = data_portability.validate_encrypted_backup(
                 backup,
                 passphrase,
             )
             self.assertEqual(report["quick_check"], "ok")
-            self.assertTrue(report["contains_app_env"])
+            self.assertIs(report["contains_app_env"], False)
 
             with self.assertRaises(data_portability.BackupError):
                 data_portability.validate_encrypted_backup(
@@ -676,8 +783,8 @@ class DataPortabilityTests(unittest.TestCase):
             )
             self.assertEqual(staged_report["quick_check"], "ok")
             self.assertEqual(
-                (staged / "app.env.restored").read_text("utf-8"),
-                secret_env,
+                sorted(path.name for path in staged.iterdir()),
+                ["data.db.restored"],
             )
             restored = sqlite3.connect(staged / "data.db.restored")
             try:
@@ -695,10 +802,13 @@ class DataPortabilityTests(unittest.TestCase):
                 restored.close()
 
     def test_failed_backup_removes_plaintext_and_partial_files(self):
-        Path(config.APP_ENV_PATH).write_bytes(
-            b"x" * (data_portability.MAX_ENV_BYTES + 1)
-        )
-        with tempfile.TemporaryDirectory() as temporary:
+        # Fails while the plaintext tar is being written, after both
+        # temporary files exist (app.env, the old trigger, is no longer read).
+        with tempfile.TemporaryDirectory() as temporary, mock.patch.object(
+            data_portability,
+            "_tar_add_file",
+            side_effect=data_portability.BackupError("forced failure"),
+        ):
             root = Path(temporary)
             backup = root / "failed.kingbackup"
             with self.assertRaises(data_portability.BackupError):
@@ -715,6 +825,68 @@ class DataPortabilityTests(unittest.TestCase):
                 ],
                 [],
             )
+
+
+class LegacyBackupTests(unittest.TestCase):
+    """Archives written before Decision 9 carry app.env and must keep
+    validating and staging it exactly as before (no data loss)."""
+
+    def setUp(self):
+        reset_database()
+
+    def test_legacy_backup_with_app_env_validates_and_stages_it(self):
+        passphrase = "fake legacy passphrase"
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            backup = root / "legacy.kingbackup"
+            write_legacy_backup(backup, passphrase)
+
+            report = data_portability.validate_encrypted_backup(
+                backup,
+                passphrase,
+            )
+            self.assertEqual(report["quick_check"], "ok")
+            self.assertIs(report["contains_app_env"], True)
+            self.assertIs(report["manifest"]["contains_app_env"], True)
+            self.assertEqual(report["schema_version"], LEGACY_SCHEMA)
+
+            staged = root / "staged"
+            staged.mkdir(mode=0o700)
+            data_portability.stage_restore(backup, passphrase, staged)
+            self.assertEqual(
+                sorted(path.name for path in staged.iterdir()),
+                ["app.env.restored", "data.db.restored"],
+            )
+            env_restored = staged / "app.env.restored"
+            self.assertEqual(env_restored.read_bytes(), LEGACY_APP_ENV)
+            self.assertEqual(env_restored.stat().st_mode & 0o777, 0o600)
+            restored = sqlite3.connect(staged / "data.db.restored")
+            try:
+                self.assertEqual(
+                    restored.execute(
+                        "SELECT display_name FROM pantry_items"
+                    ).fetchone()[0],
+                    "Fake legacy rice",
+                )
+            finally:
+                restored.close()
+
+
+class RestoreCliTests(unittest.TestCase):
+    def test_help_points_to_init_local_env(self):
+        env = dict(os.environ, COLUMNS="80", NO_COLOR="1")
+        env.pop("FORCE_COLOR", None)
+        proc = subprocess.run(
+            [sys.executable, str(REPO / "scripts" / "restore-backup.py"), "--help"],
+            cwd=REPO,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("init-local-env.py", proc.stdout)
+        self.assertIn("do not contain app.env", proc.stdout)
 
 
 if __name__ == "__main__":
