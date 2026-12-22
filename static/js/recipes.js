@@ -482,12 +482,17 @@
     }
   }
 
+  // Check nutrition keeps focus while its request runs (as Generate, #62):
+  // its click handler reads this flag and aria-disabled says so; never
+  // `disabled`, which drops the focus.
+  let reviewing = false;
   async function reviewIngredients(input = null, quiet = false) {
     const ingredients = input || (
       ingredientReviewActive ? collectIngredientRows() : rawIngredientLines()
     );
     const button = $("ingredientReviewBtn");
-    button.disabled = true;
+    reviewing = true;
+    button.setAttribute("aria-disabled", "true");
     try {
       const result = await king.fetchJSON("/api/nutrition/ingredients/preview", {
         method: "POST",
@@ -504,7 +509,8 @@
       }
       return null;
     } finally {
-      button.disabled = false;
+      reviewing = false;
+      button.removeAttribute("aria-disabled");
     }
   }
 
@@ -578,7 +584,27 @@
         "and use Paste raw text instead.";
   }
 
+  // Save checks the ingredients first (a request that can take a while),
+  // then saves: the status says which step runs from the first press. The
+  // button keeps focus throughout (as Generate, #62): a second press is
+  // ignored by the flag and aria-disabled says so; never `disabled`.
+  let saving = false;
   async function save() {
+    if (saving) return;
+    const btn = $("formSaveBtn");
+    saving = true;
+    btn.setAttribute("aria-disabled", "true");
+    try {
+      await saveSteps();
+    } finally {
+      saving = false;
+      btn.removeAttribute("aria-disabled");
+    }
+  }
+
+  async function saveSteps() {
+    $("formResult").className = "result";
+    $("formResult").textContent = "Checking ingredients…";
     const preview = await reviewIngredients();
     if (!preview) return;
     const nutritionIncomplete = !preview.summary.complete;
@@ -611,8 +637,6 @@
       body.source_url = formMode === "url" ? ($("urlInput").value.trim() || null) : null;
     }
     if (!body.name) { $("formResult").className = "result err"; $("formResult").textContent = "Title required."; return; }
-    const btn = $("formSaveBtn");
-    btn.disabled = true;
     $("formResult").className = "result"; $("formResult").textContent = "Saving…";
     try {
       let id;
@@ -628,8 +652,6 @@
     } catch (e) {
       $("formResult").className = "result err";
       $("formResult").textContent = e.data?.error || e.message;
-    } finally {
-      btn.disabled = false;
     }
   }
 
@@ -697,6 +719,7 @@
     $("genGoBtn").addEventListener("click", generateRecipe);
     $("pasteImportBtn").addEventListener("click", importText);
     $("ingredientReviewBtn").addEventListener("click", () => {
+      if (reviewing) return;
       allowIncompleteNutrition = false;
       reviewIngredients();
     });

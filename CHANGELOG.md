@@ -3,6 +3,51 @@
 All notable changes are documented here. The project follows semantic
 versioning from the first public release.
 
+## 4.1.1 - 2026-12-22
+
+### Fixed
+
+- **Recipe Save no longer looks dead.** Save first checks the ingredients,
+  and on a large nutrition index that check could take a minute with no
+  sign of progress, so a second press sent it again. The status line now
+  says "Checking ingredients…" at once, then "Saving…", and further presses
+  are ignored until the first one finishes (the button keeps its focus and
+  is marked `aria-disabled`). Check nutrition behaves the same way. The
+  status line is a `role="status"` region.
+- **Nutrition lookups use indexes.** The name lookups behind the ingredient
+  preview, recipe save, pantry entry and the match search no longer read
+  every row: exact and prefix matches search a name index, and each source
+  is queried on its own, USDA first, so a USDA match reads only USDA rows.
+  A lookup that misses no longer repeats queries that cannot find
+  anything. The matches themselves are unchanged (same rows, same order;
+  between equally good rows the one stored first still wins).
+
+### Added
+
+- **An index on `(source, name)`** in the nutrition index
+  (`idx_ingredients_source_name`). New and refreshed indexes get it when
+  they are built.
+- **`python -m nutrition.bootstrap --add-indexes`** adds the missing
+  indexes to an existing `nutrition.db` without a download or a rebuild.
+  It is idempotent, leaves the rows as they are and swaps the file in
+  atomically. See "Nutrition Index" in `docs/HANDBOOK.md`.
+
+### Developer-facing
+
+- `tests/test_nutrition_lookup.py` pins the match results (written against
+  4.1.0), checks the query plans, a dataset without the new index, the
+  `--add-indexes` swap and owner rules, and the Save and Check nutrition
+  guards.
+- The service worker cache is `king-static-v17`.
+- The suite has 1375 tests.
+
+### Migration
+
+- No schema change in `data.db`. Without the new nutrition index the app
+  works as before, only slower; after deploying 4.1.1, run
+  `--add-indexes` once on the existing `nutrition.db`, or wait for the
+  next refresh.
+
 ## 4.1.0 - 2026-12-21
 
 ### Added

@@ -176,7 +176,7 @@ docker run --rm -v "$PWD":/src:ro -w /work --tmpfs /work:rw,exec,size=2g \
   '
 ```
 
-Expected: `Ran 1356 tests`, `OK`, then `API smoke test passed`, exit `0`.
+Expected: `Ran 1375 tests`, `OK`, then `API smoke test passed`, exit `0`.
 `compileall` is silent.
 
 The two `apt-get` lines are the whole reason this path works, and they belong

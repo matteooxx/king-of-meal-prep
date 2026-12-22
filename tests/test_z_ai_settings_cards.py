@@ -577,7 +577,7 @@ class PagesAndScriptsTests(unittest.TestCase):
         self.assertNotRegex(app_js, r"new Error\([^)]*`HTTP \$\{")
 
     def test_the_service_worker_cache_is_bumped(self):
-        self.assertRegex(source("static/sw.js"), r'^const CACHE = "king-static-v16";')
+        self.assertRegex(source("static/sw.js"), r'^const CACHE = "king-static-v17";')
 
 
 if __name__ == "__main__":

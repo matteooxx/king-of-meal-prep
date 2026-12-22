@@ -25,8 +25,10 @@ import hashlib
 import json
 import logging
 import os
+import re
 import shutil
 import sqlite3
+import stat
 import sys
 import tempfile
 import urllib.request
@@ -70,6 +72,15 @@ DATASET_DIR = Path(os.environ.get("KING_DATASETS", "./datasets"))
 DB_PATH     = Path(os.environ.get("NUTRITION_DB", str(DATASET_DIR / "nutrition.db")))
 
 
+# The lookup indexes nutrition/resolve.py relies on. (source, name) lets a
+# USDA query read only the USDA rows (about 1% of the file) and search a name
+# or a name prefix inside them. `--add-indexes` adds missing ones to an
+# existing file without a rebuild; the app works without them, only slower.
+INDEXES = """
+CREATE INDEX IF NOT EXISTS idx_ingredients_name ON ingredients(name COLLATE NOCASE);
+CREATE INDEX IF NOT EXISTS idx_ingredients_source_name ON ingredients(source, name COLLATE NOCASE);
+"""
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS ingredients (
   key TEXT PRIMARY KEY,
@@ -82,8 +93,7 @@ CREATE TABLE IF NOT EXISTS ingredients (
   fiber_100g REAL,
   source TEXT NOT NULL CHECK (source IN ('usda', 'off'))
 );
-CREATE INDEX IF NOT EXISTS idx_ingredients_name ON ingredients(name COLLATE NOCASE);
-
+""" + INDEXES + """
 CREATE TABLE IF NOT EXISTS barcodes (
   ean TEXT PRIMARY KEY,
   ingredient_key TEXT NOT NULL REFERENCES ingredients(key)
@@ -433,6 +443,88 @@ def _validate_database(path: Path, *, expect_off: bool) -> tuple[int, int]:
         c.close()
 
 
+def _dataset_facts(path: Path) -> tuple[set[str], int, int]:
+    """Index names and row counts, read the way the app reads the file."""
+    c = sqlite3.connect(
+        path.resolve().as_uri() + "?mode=ro&immutable=1", uri=True
+    )
+    try:
+        indexes = {
+            row[0] for row in c.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'index'"
+            )
+        }
+        ingredients = c.execute("SELECT COUNT(*) FROM ingredients").fetchone()[0]
+        barcodes = c.execute("SELECT COUNT(*) FROM barcodes").fetchone()[0]
+        return indexes, ingredients, barcodes
+    finally:
+        c.close()
+
+
+def add_indexes(path: Path) -> bool:
+    """Give an existing dataset the INDEXES it lacks; its rows stay as they are.
+
+    The app opens the file with immutable=1, a promise to SQLite that it never
+    changes while open, so it is never written in place: the indexes are built
+    on a copy next to it, checked, and swapped in with os.replace (the app
+    notices the new inode and reopens; a read in flight keeps the old file).
+    Returns False, without touching anything, when every index is there.
+    Run it outside a refresh: the refresh swaps the same file.
+
+    The swapped-in file must keep the owner the app reads it as: a copy
+    belongs to whoever made it. So only the file's owner may run this, or
+    root, which then hands the copy back to the original owner and group.
+    """
+    path = Path(path)
+    original = path.stat()
+    euid = os.geteuid()
+    if euid != 0 and euid != original.st_uid:
+        raise PermissionError(
+            f"--add-indexes must run as the owner of {path.name} "
+            f"(uid {original.st_uid}) or as root, not as uid {euid}: the "
+            f"indexed copy would belong to uid {euid} and the app could lose "
+            "access to it. Nothing was changed."
+        )
+    wanted = set(re.findall(r"CREATE INDEX IF NOT EXISTS (\w+)", INDEXES))
+    indexes, ingredients, barcodes = _dataset_facts(path)
+    if wanted <= indexes:
+        log.info("nutrition indexes already present: %s", ", ".join(sorted(wanted)))
+        return False
+    work = path.with_name(path.name + ".indexing")
+    leftovers = (work, Path(str(work) + "-wal"), Path(str(work) + "-shm"))
+    for candidate in leftovers:
+        candidate.unlink(missing_ok=True)
+    try:
+        shutil.copy2(path, work)
+        c = sqlite3.connect(str(work))
+        try:
+            c.executescript(INDEXES)
+            c.commit()
+            quick = c.execute("PRAGMA quick_check").fetchone()[0]
+            if quick != "ok":
+                raise RuntimeError(f"nutrition quick_check failed: {quick}")
+            c.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        finally:
+            c.close()
+        after, ingredients_after, barcodes_after = _dataset_facts(work)
+        if not wanted <= after:
+            raise RuntimeError("nutrition indexes missing after CREATE INDEX")
+        if (ingredients_after, barcodes_after) != (ingredients, barcodes):
+            raise RuntimeError("nutrition row counts changed while indexing")
+        if euid == 0:
+            os.chown(work, original.st_uid, original.st_gid)
+        os.chmod(work, stat.S_IMODE(original.st_mode))
+        os.replace(work, path)
+    finally:
+        for candidate in leftovers:
+            candidate.unlink(missing_ok=True)
+    log.info(
+        "nutrition indexes added (%s); %d ingredients, %d barcodes unchanged",
+        ", ".join(sorted(wanted - indexes)), ingredients, barcodes,
+    )
+    return True
+
+
 def main():
     global DB_PATH
     p = argparse.ArgumentParser()
@@ -445,7 +537,20 @@ def main():
         "--refresh-downloads", action="store_true",
         help="download source archives again instead of reusing local copies",
     )
+    p.add_argument(
+        "--add-indexes", action="store_true",
+        help="only add missing lookup indexes to the existing database "
+             "(no download, no rebuild, rows unchanged)",
+    )
     args = p.parse_args()
+
+    if args.add_indexes:
+        try:
+            add_indexes(DB_PATH)
+        except PermissionError as exc:
+            log.error("%s", exc)
+            return 1
+        return None
 
     target = DB_PATH
     build = target.with_name(target.name + ".build")

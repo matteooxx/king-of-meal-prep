@@ -612,6 +612,30 @@ throttled, and with sufficient free disk. The builder writes
 `nutrition.db.build`, validates integrity and minimum row counts, then replaces
 the live index atomically.
 
+An index built before 4.1.1 lacks the `(source, name)` index the lookups use.
+The app still works without it, only slower. Add it without a rebuild, after
+deploying 4.1.1:
+
+```bash
+NUTRITION_DB=./datasets/nutrition.db TMPDIR=/path/with/room \
+  python -m nutrition.bootstrap --add-indexes
+```
+
+- Run it as the user that owns `nutrition.db` (the app's user). Another user
+  is refused and nothing changes. Root is allowed: the new file is given
+  back to the original owner and group, and it keeps its mode.
+- It is idempotent: when every index exists it changes nothing.
+- It never writes the live file, which the app reads as immutable. It copies
+  the file to `nutrition.db.indexing`, builds the indexes there, checks
+  integrity and row counts, then swaps the copy in atomically. The app
+  reopens the new file on its next lookup.
+- It needs free space next to the file for the copy: about the file's size
+  plus a margin for the new index (tens of MB for about 800,000 rows).
+- `TMPDIR` needs room for the index sort (a few tens of MB at that size).
+- Do not run it during a refresh, which replaces the same file. Hold the
+  refresh's lock while it runs, for example
+  `flock -n /run/lock/<refresh-lock> python -m nutrition.bootstrap --add-indexes`.
+
 ### Online Barcode Lookup
 
 When `barcode_online_lookup` is enabled and local lookup misses, the normalized
@@ -736,7 +760,7 @@ Every test module also fences its own database (`tests/_db_guard.py`).
 Neither the guard nor the Makefile clears `GEMINI_API_KEY`: a test run with it exported
 could reach Google through background translations, so unset it first.
 
-Expected tail: `Ran 1356 tests`, `OK`, `API smoke test passed`, exit `0`.
+Expected tail: `Ran 1375 tests`, `OK`, `API smoke test passed`, exit `0`.
 `AI-HANDBOOK.md` records the two disposable container paths that validate a
 published snapshot.
 

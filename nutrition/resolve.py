@@ -230,20 +230,35 @@ def _lookup_name(name: str) -> Optional[tuple[sqlite3.Row, str]]:
     except sqlite3.OperationalError:
         log.warning("nutrition.db unavailable at %s", config.NUTRITION_DB)
         return None
+    # Every query here must be able to use an index: the dataset holds about
+    # 800k rows, and a full scan costs about 0.5 s on the NAS (Save waited a
+    # minute on 4.1.0). Callers pass `name` already lowercased (by
+    # _normalize_name or str.lower()). Without ICU, SQLite's LOWER(), NOCASE
+    # and LIKE all fold ASCII letters only, so `name = ? COLLATE NOCASE` and
+    # `name LIKE ?` match exactly the rows `LOWER(name) = ?` and
+    # `LOWER(name) LIKE ?` matched, but they can search
+    # idx_ingredients_source_name (and idx_ingredients_name) where LOWER()
+    # forced a scan. Each query is one source at a time, USDA first, which
+    # is what the old `ORDER BY (source = 'usda') DESC` did. Ties end on
+    # rowid: the old scans read rows in rowid order and kept the first of
+    # equal rows, an index reads them in name order.
     try:
         # Exact match (case-insensitive), USDA first
         for src in ("usda", "off"):
             r = c.execute(
-                "SELECT * FROM ingredients WHERE LOWER(name) = ? AND source = ? LIMIT 1",
+                "SELECT * FROM ingredients "
+                "WHERE name = ? COLLATE NOCASE AND source = ? "
+                "ORDER BY rowid LIMIT 1",
                 (name, src),
             ).fetchone()
             if r:
                 return r, "exact_name"
-        # Prefix match (USDA only — OFF prefixes are too noisy)
+        # Prefix match (USDA only — OFF prefixes are too noisy). SQLite turns
+        # the LIKE prefix into an index range (the LIKE optimization).
         r = c.execute(
             "SELECT * FROM ingredients "
-            "WHERE LOWER(name) LIKE ? ESCAPE '\\' AND source='usda' "
-            "ORDER BY LENGTH(name) LIMIT 1",
+            "WHERE name LIKE ? ESCAPE '\\' AND source='usda' "
+            "ORDER BY LENGTH(name), rowid LIMIT 1",
             (_like_pattern(name) + "%",),
         ).fetchone()
         if r:
@@ -254,7 +269,7 @@ def _lookup_name(name: str) -> Optional[tuple[sqlite3.Row, str]]:
         tokens = [t for t in name.split() if len(t) > 2]
         if tokens:
             where = " AND ".join(
-                "LOWER(name) LIKE ? ESCAPE '\\'" for _ in tokens
+                "name LIKE ? ESCAPE '\\'" for _ in tokens
             )
             params = [f"%{_like_pattern(t.lower())}%" for t in tokens]
             # Match the user's casual intent ("400 g chicken thigh" means raw
@@ -271,24 +286,34 @@ def _lookup_name(name: str) -> Optional[tuple[sqlite3.Row, str]]:
             noise_clause = " OR ".join(
                 f"LOWER(name) LIKE '%{w}%'" for w in noise_words
             )
+            # USDA reads only the USDA rows of the source index.
             sql = (
-                f"SELECT * FROM ingredients WHERE {where} "
-                f"ORDER BY (source = 'usda') DESC, "
+                f"SELECT * FROM ingredients WHERE {where} AND source = ? "
+                f"ORDER BY "
                 f"  CASE WHEN ({noise_clause}) THEN 1 ELSE 0 END, "
                 f"  CASE WHEN LOWER(name) LIKE '%raw%' THEN 0 ELSE 1 END, "
-                f"  LENGTH(name) "
+                f"  LENGTH(name), rowid "
                 f"LIMIT 1"
             )
-            r = c.execute(sql, params).fetchone()
+            for src in ("usda", "off"):
+                r = c.execute(sql, [*params, src]).fetchone()
+                if r:
+                    return r, "all_words"
+            # Each token is a substring of `name`, so a row containing `name`
+            # contains every token: the substring query below cannot find
+            # what this one did not. Skip its two scans.
+            return None
+        # Final substring fallback (names with no token over 2 characters)
+        for src in ("usda", "off"):
+            r = c.execute(
+                "SELECT * FROM ingredients "
+                "WHERE name LIKE ? ESCAPE '\\' AND source = ? "
+                "ORDER BY LENGTH(name), rowid LIMIT 1",
+                ("%" + _like_pattern(name) + "%", src),
+            ).fetchone()
             if r:
-                return r, "all_words"
-        # Final substring fallback (single word search like 'flour')
-        r = c.execute(
-            "SELECT * FROM ingredients WHERE LOWER(name) LIKE ? ESCAPE '\\' "
-            "ORDER BY (source = 'usda') DESC, LENGTH(name) LIMIT 1",
-            ("%" + _like_pattern(name) + "%",),
-        ).fetchone()
-        return (r, "name_substring") if r else None
+                return r, "name_substring"
+        return None
     finally:
         # Do NOT close — connection is thread-local + reused across calls.
         pass
@@ -411,7 +436,10 @@ def resolve(line_or_parsed) -> dict:
             else "no_match"
         ),
     }
-    match = _lookup_name(p.name_normalized) or _lookup_name(p.name.lower())
+    match = _lookup_name(p.name_normalized)
+    if not match and p.name.lower() != p.name_normalized:
+        # The same name again would rerun the same queries for the same miss.
+        match = _lookup_name(p.name.lower())
     if not match:
         return out
     row, basis = match
@@ -595,11 +623,14 @@ def search(query: str, *, limit: int = 6) -> list[dict]:
             if len(rows) >= limit:
                 break
 
+    # LIKE ignores ASCII case by itself; a COLLATE on its ESCAPE operand
+    # stopped SQLite turning the prefix into an index range. rowid keeps the
+    # old order of equal rows (see _lookup_name).
     add(
         connection.execute(
             "SELECT * FROM ingredients "
-            "WHERE name LIKE ? ESCAPE '\\' COLLATE NOCASE "
-            "ORDER BY (source = 'usda') DESC, LENGTH(name) LIMIT ?",
+            "WHERE name LIKE ? ESCAPE '\\' "
+            "ORDER BY (source = 'usda') DESC, LENGTH(name), rowid LIMIT ?",
             (_like_pattern(normalized) + "%", limit),
         ).fetchall(),
         "name_prefix",
