@@ -238,7 +238,8 @@ class RegistrationRejects(unittest.TestCase):
                 self.assertGreaterEqual(task.total_timeout_s, registry.MIN_TOTAL_TIMEOUT_S)
         self.assertEqual({t.name for t in registry.tasks()},
                          {"recipe_generate", "recipe_import_page", "translate_terms",
-                          "household_self_test", "recipe_generate_local"})
+                          "household_self_test", "recipe_generate_local",
+                          "ingredient_normalize", "nutrition_estimate"})
 
     def test_duplicate_name(self):
         reg = Registry()
@@ -869,6 +870,11 @@ class ImportHygiene(unittest.TestCase):
             "app.py": {"ai", "ai.registry", "ai.router", "ai.store"},
             "recipes/ai_import.py": {"ai"},
             "i18n/translate.py": {"ai", "ai.tasks.translate_terms"},
+            # 4.2.0: the AI nutrition fill pass, with the tasks' batch limits
+            "nutrition/ai_fill.py": {"ai", "ai.tasks.ingredient_normalize",
+                                     "ai.tasks.nutrition_estimate"},
+            # 4.2.0 Task 4: the worker asks ai.available before a pass
+            "nutrition/ai_worker.py": {"ai"},
         }
         paths = [p for p in ROOT.glob("*.py")]
         for pkg in ("recipes", "i18n", "pantry", "planner", "nutrition", "barcodes"):
@@ -877,12 +883,12 @@ class ImportHygiene(unittest.TestCase):
             rel = str(path.relative_to(ROOT))
             with self.subTest(path=rel):
                 used = {n for n in self.imports(path) if n == "ai" or n.startswith("ai.")}
-                # `from ai import router` reads as module "ai" plus a name.
-                if rel == "app.py":
-                    used |= {f"ai.{a.name}" for node in ast.walk(ast.parse(
-                        path.read_text(encoding="utf-8")))
-                        if isinstance(node, ast.ImportFrom) and node.module == "ai"
-                        for a in node.names}
+                # `from ai import router` reads as module "ai" plus a name:
+                # count it as ai.router, in every file.
+                used |= {f"ai.{a.name}" for node in ast.walk(ast.parse(
+                    path.read_text(encoding="utf-8")))
+                    if isinstance(node, ast.ImportFrom) and node.module == "ai"
+                    for a in node.names}
                 self.assertEqual(used, allowed.get(rel, set()))
 
 

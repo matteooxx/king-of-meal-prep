@@ -48,6 +48,7 @@
       <hr class="hr-dotted">
       ${macroStrip}
       ${nutritionTrust}
+      <div class="nutrition-ai" id="nutritionAi" hidden></div>
       ${preparedHTML}
       <div class="recipe-body">
         <div>
@@ -103,6 +104,8 @@
         </div>
       </div>
     `;
+    mountIngredientTrust(r);
+    mountNutritionAi(r);
     document.getElementById("favBtn").addEventListener("click", toggleFav);
     document.getElementById("deleteBtn").addEventListener("click", deleteRecipe);
     document.getElementById("editBtn").addEventListener("click", () => {
@@ -280,15 +283,18 @@
     </div>`;
   }
 
+  const STATUS_META = {
+    missing_amount: ["Amount needed", "Add an amount to count this ingredient"],
+    unknown_unit: ["Unit not supported", "Use grams or another supported unit"],
+    no_match: ["Match needed", "Choose the correct food match"],
+    no_nutrition: ["No nutrient data", "The selected source has no nutrient values"],
+  };
+  const STATUS_FALLBACK = ["Review needed", "Nutrition is incomplete"];
+
   function nutritionBadge(item, compact = false) {
     const status = item.nutrition_status;
     if (status && status !== "counted") {
-      const statusMeta = {
-        missing_amount: ["Amount needed", "Add an amount to count this ingredient"],
-        unknown_unit: ["Unit not supported", "Use grams or another supported unit"],
-        no_match: ["Match needed", "Choose the correct food match"],
-        no_nutrition: ["No nutrient data", "The selected source has no nutrient values"],
-      }[status] || ["Review needed", "Nutrition is incomplete"];
+      const statusMeta = STATUS_META[status] || STATUS_FALLBACK;
       return `<span class="confidence-badge confidence-low" ` +
         `title="${king.escapeHTML(statusMeta[1])}">${king.escapeHTML(statusMeta[0])}</span>`;
     }
@@ -348,10 +354,10 @@
 
   function renderIngredients(r) {
     if (!r.ingredients?.length) return '<p class="dim">No ingredients yet.</p>';
-    return r.ingredients.map((i) => renderIngredientLine(i)).join("");
+    return r.ingredients.map((i, index) => renderIngredientLine(i, index)).join("");
   }
 
-  function renderIngredientLine(i) {
+  function renderIngredientLine(i, index) {
     const qty = i.quantity != null ? formatQty(i.quantity) : "";
     const unit = i.unit || "";
     const en = i.display_name || "";
@@ -370,9 +376,140 @@
       <span class="ing-qty num">${king.escapeHTML(qty)}</span>
       <span class="ing-unit num dim">${king.escapeHTML(unit)}</span>
       <span class="ing-name">${label}</span>
-      <span class="ing-trust">${nutritionBadge(i, true)}</span>
+      <span class="ing-trust" data-ing-trust="${index}"></span>
     </div>`;
   }
+
+  // ---- Nutrition provenance and the AI pass (4.2.0) ----
+  // Built with el() (text through textContent only): ingredient and
+  // dataset names are data. The Recalculate button keeps focus while its
+  // request runs (as Generate, #62): a flag ignores a second press and
+  // aria-disabled says so; the outcome goes to a polite status region next
+  // to it (Modern Web Guidance: accessibility, live regions).
+  function el(tag, props = {}, children = []) {
+    const node = document.createElement(tag);
+    Object.entries(props).forEach(([k, v]) => {
+      if (k === "text") node.textContent = v;
+      else if (k === "className") node.className = v;
+      else node.setAttribute(k, v);
+    });
+    children.forEach((c) => node.appendChild(c));
+    return node;
+  }
+
+  const SOURCE_BADGES = { usda: "USDA", off: "Open Food Facts", ai: "AI estimate" };
+  const NUTRITION_VALUES = ["kcal", "protein_g", "carbs_g", "fat_g", "fiber_g"];
+  const AI_PENDING_NOTE = "Nutrition is being completed by AI.";
+  const AI_RETRYING_NOTE =
+    "Nutrition could not be completed by AI yet; it will be tried again.";
+  const AI_NOT_FILLED_HINT = "Not filled yet. Recalculate to complete it with AI.";
+  const RECALCULATE_LABEL = "Recalculate nutrition with AI";
+
+  // Owner-typed values: 'user', or 'manual' with a value. A 'manual' line
+  // with no values is an unmatched line, not the owner's.
+  function ownerTyped(item) {
+    const source = item.nutrition_source;
+    return source === "user" ||
+      (source === "manual" && NUTRITION_VALUES.some((k) => item[k] != null));
+  }
+
+  function sourceLabel(item) {
+    return SOURCE_BADGES[item.nutrition_source] || (ownerTyped(item) ? "Manual" : null);
+  }
+
+  function badge(level, text, title) {
+    return el("span", { className: `confidence-badge confidence-${level}`, title, text });
+  }
+
+  function ingredientBadges(item) {
+    const nodes = [];
+    const status = item.nutrition_status;
+    if (status && status !== "counted") {
+      const [text, title] = STATUS_META[status] || STATUS_FALLBACK;
+      nodes.push(badge("low", text, title));
+    } else {
+      const confidence = ["high", "medium", "low", "unknown"].includes(
+        item.nutrition_confidence
+      ) ? item.nutrition_confidence : "unknown";
+      const label = sourceLabel(item) || "No source";
+      const basis = (item.nutrition_basis || "unknown").replaceAll("_", " ");
+      nodes.push(badge(confidence, label, `${label}; ${confidence} confidence; ${basis}`));
+      if (item.nutrition_match_name) {
+        nodes.push(el("span", {
+          className: "ing-match dim", title: item.nutrition_match_name,
+          text: item.nutrition_match_name,
+        }));
+      }
+    }
+    if (item.grams_estimated && item.nutrition_grams != null) {
+      nodes.push(badge("low", `≈ ${Math.round(item.nutrition_grams)} g (estimate)`,
+        "Amount estimated for nutrition only"));
+    }
+    return nodes;
+  }
+
+  function mountIngredientTrust(r) {
+    root.querySelectorAll("[data-ing-trust]").forEach((slot) => {
+      const item = r.ingredients?.[Number(slot.dataset.ingTrust)];
+      if (item) slot.replaceChildren(...ingredientBadges(item));
+    });
+  }
+
+  // With no AI that could run, nothing is shown. The note claims a
+  // background pass only when a private provider can make it (the retries
+  // and the backlog never use a hosted one); after 3 failed passes it says
+  // the pass will be tried again. With a hosted provider only, the hint
+  // points to Recalculate, failed passes or not.
+  function mountNutritionAi(r) {
+    const box = document.getElementById("nutritionAi");
+    const ai = r.nutrition_ai || {};
+    const children = [];
+    if (ai.pending && ai.completes_in_background && ai.retrying) {
+      children.push(el("p", { className: "nutrition-ai-note", text: AI_RETRYING_NOTE }));
+    } else if (ai.pending && ai.completes_in_background) {
+      children.push(el("p", { className: "nutrition-ai-note", text: AI_PENDING_NOTE }));
+    } else if (ai.pending && ai.can_recalculate) {
+      children.push(el("p", { className: "nutrition-ai-note", text: AI_NOT_FILLED_HINT }));
+    }
+    if (ai.can_recalculate) {
+      const button = el("button", { className: "btn", type: "button", id: "recalcNutritionBtn" },
+        [el("i", { "data-lucide": "refresh-cw" })]);
+      button.append(RECALCULATE_LABEL);
+      const status = el("span", { className: "result", id: "recalcNutritionStatus",
+        role: "status" });
+      button.addEventListener("click", () => recalculate(button, status));
+      children.push(el("div", { className: "nutrition-ai-actions" }, [button, status]));
+    }
+    box.replaceChildren(...children);
+    box.hidden = !children.length;
+  }
+
+  let recalculating = false;
+  async function recalculate(button, status) {
+    if (recalculating) return;
+    recalculating = true;
+    button.setAttribute("aria-disabled", "true");
+    try {
+      const reply = await king.fetchJSON(`/api/recipes/${rid}/nutrition/recalculate`, {
+        method: "POST", body: "{}",
+      });
+      if (reply.ai_ready) {
+        status.className = "result ok";
+        status.textContent =
+          "Recalculation started. Reload the page in a moment to see the new values.";
+      } else {
+        status.className = "result";
+        status.textContent = "AI is not available right now. The recipe stays pending.";
+      }
+    } catch (e) {
+      status.className = "result err";
+      status.textContent = e.message;
+    } finally {
+      recalculating = false;
+      button.removeAttribute("aria-disabled");
+    }
+  }
+  // ---- end of nutrition provenance ----
 
   function formatQty(q) {
     // Show clean fractions for halves/quarters

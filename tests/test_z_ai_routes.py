@@ -61,7 +61,8 @@ from recipes import ai_import
 REPO = Path(__file__).resolve().parents[1]
 KEY = "AIzaTEST-routes-key-0123456789abcdef"  # fake fixture  gitleaks:allow
 UPSTREAM = "UPSTREAM-SENTINEL detailed provider text"
-TASKS = {"recipe_generate", "recipe_import_page", "translate_terms"}
+TASKS = {"recipe_generate", "recipe_import_page", "translate_terms",
+         "ingredient_normalize", "nutrition_estimate"}
 OK_PROBE = {"totalTokens": 1}
 
 

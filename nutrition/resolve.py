@@ -14,10 +14,14 @@ Public surface:
   parse_line("400 g chicken thigh") -> ParsedIngredient
   resolve(ParsedIngredient) -> dict with macros + ingredient_key (or no macros if miss)
   resolve_by_ean(ean) -> dict | None
+  known_grams(quantity, unit, name) -> float | None   grams without a guess
+  food_en_exact / food_en_candidates / food_en_off_exact / closest_food
+      the AI fill pass's dataset matching (nutrition/ai_fill.py)
 """
 from __future__ import annotations
 
 import logging
+import math
 import os
 import re
 import sqlite3
@@ -319,6 +323,244 @@ def _lookup_name(name: str) -> Optional[tuple[sqlite3.Row, str]]:
         pass
 
 
+# ---- AI fill pass: dataset matching for English base-food names ----------
+#
+# nutrition/ai_fill.py maps each ingredient line to an English base-food
+# name (food_en) and asks these functions for the dataset row whose numbers
+# to store. A read-only trial on the production dataset (2026-12-23) showed
+# that "shortest name holding the words" stores wrong foods under a USDA
+# label ("water" -> "Watermelon, raw", "almonds" -> "Oil, almond"), so:
+#   1. food_en_exact: a USDA row with the exact name is taken as it is;
+#   2. otherwise the fill pass asks the AI for an estimate per 100 g, and
+#      closest_food picks, among food_en_candidates (USDA rows holding every
+#      query word as a whole word, in a fixed heuristic order), the one
+#      closest to that estimate, when it is close enough;
+#   3. otherwise food_en_off_exact (an OFF row with the exact name), only
+#      when it is close enough to the estimate too.
+# A row counts only with kcal, protein, carbs and fat per 100 g (fiber may
+# be missing): many OFF rows hold a name and no numbers; a row whose numbers
+# are not finite and >= 0 (text kept by REAL affinity, a negative value) is
+# never close (usable_numbers in _close), and the fill pass takes an exact
+# USDA row only with usable numbers. These functions let sqlite3.Error
+# through (a missing, empty or broken nutrition.db): the fill pass must not
+# take "no match" for "could not read".
+# Known limit: the estimate drives the choice. Among rows numerically equal
+# to it the label can be a related product (real case: "pear" -> a canned
+# fruit cocktail with the same numbers), and a wrong estimate can pick a
+# related row or fall back to the labelled estimate. Irregular plurals
+# (leaf/leaves, half/halves) and fry/fries, dry/dries do not match: such a
+# food ends as the labelled estimate.
+
+_HAS_NUMBERS = ("kcal_100g IS NOT NULL AND protein_100g IS NOT NULL "
+                "AND carbs_100g IS NOT NULL AND fat_100g IS NOT NULL")
+# Word tokens: runs of letters or digits ("chicken breast, raw" -> chicken,
+# breast, raw), so no punctuation reaches a LIKE pattern.
+_WORD_RE = re.compile(r"[^\W_]+")
+# Query words shorter than this are not required in a candidate's name.
+FOOD_EN_TOKEN_MIN = 3
+# Name words that mark a different food than the query asked for, unless
+# the query names them: the noise words of _lookup_name plus these.
+FOOD_EN_NOISE = frozenset({
+    "skin", "fat", "feet", "neck", "gizzard", "liver", "heart", "gravy",
+    "broth", "spread",
+    "substitute", "imitation", "oil", "nonfat", "lowfat", "skim", "reduced",
+})
+# closest_food: a candidate is close enough to the estimate when
+#   |kcal diff| <= min(max(KCAL_TOLERANCE_MIN, KCAL_TOLERANCE_SHARE * kcal),
+#                      max(KCAL_TOLERANCE_LOW, kcal))
+#   (for a low estimate the tolerance is capped by the estimate itself:
+#   0 -> 10, 16 -> 16, 20 -> 20, 40 -> 30, 200 -> 50; a 0-kcal "ice" must
+#   not take a 21-kcal ice pop) and, for protein, carbs and fat each,
+#   |diff| <= max(MACRO_TOLERANCE_MIN_G, MACRO_TOLERANCE_SHARE * value);
+# its score is |kcal diff| / SCORE_KCAL_PER_GRAM + the three |diff|s,
+# rounded to SCORE_DECIMALS.
+KCAL_TOLERANCE_MIN = 30.0
+KCAL_TOLERANCE_SHARE = 0.25
+KCAL_TOLERANCE_LOW = 10.0
+MACRO_TOLERANCE_MIN_G = 6.0
+MACRO_TOLERANCE_SHARE = 0.35
+SCORE_KCAL_PER_GRAM = 9.0
+SCORE_DECIMALS = 1
+_CLOSE_MACROS = (("protein_100g", "protein_g"), ("carbs_100g", "carbs_g"),
+                 ("fat_100g", "fat_g"))
+
+
+def _food_text(name) -> str:
+    return " ".join(name.lower().split()) if isinstance(name, str) else ""
+
+
+def _words(text: str) -> list[str]:
+    return _WORD_RE.findall(text.lower())
+
+
+def _plural_of(singular: str, plural: str) -> bool:
+    """`plural` is `singular` + "s" or "es", or `singular` in "y" with
+    "ies" instead (cherry/cherries, anchovy/anchovies)."""
+    return (plural in (singular + "s", singular + "es")
+            or (singular.endswith("y") and plural == singular[:-1] + "ies"))
+
+
+def _word_matches(token: str, word: str) -> bool:
+    """Whole word, or a plural of it either way (onion/onions,
+    tomato/tomatoes, cherry/cherries), and only when the LIKE prefilter
+    (_stem) can find the word: so the prefilter is always a superset. That
+    leaves out a plural whose base keeps fewer than FOOD_EN_TOKEN_MIN
+    letters ("fry"/"fries", "gas"/"ga"): such a word matches itself only."""
+    return ((word == token or _plural_of(token, word) or _plural_of(word, token))
+            and _stem(token) in word)
+
+
+def _stem(token: str) -> str:
+    """The LIKE prefilter's text: a trailing "ies", "es", "s" or "y" (the
+    first that fits) dropped when at least FOOD_EN_TOKEN_MIN letters remain
+    (cherries -> cherr, cherry -> cherr, tomatoes -> tomato; "soy", "dry"
+    and "gas" stay whole)."""
+    for suffix in ("ies", "es", "s", "y"):
+        if token.endswith(suffix) and len(token) - len(suffix) >= FOOD_EN_TOKEN_MIN:
+            return token[:-len(suffix)]
+    return token
+
+
+def _finite(value) -> Optional[float]:
+    """A dataset number as a float when it is a finite number >= 0, else
+    None (REAL affinity keeps text such as 'abc'; a negative value)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    number = float(value)
+    return number if math.isfinite(number) and number >= 0 else None
+
+
+def usable_numbers(row) -> bool:
+    """Whether kcal, protein, carbs and fat per 100 g of `row` are all
+    finite numbers >= 0."""
+    return all(_finite(row[c]) is not None
+               for c in ("kcal_100g", "protein_100g", "carbs_100g", "fat_100g"))
+
+
+def _exact(name, source: str) -> Optional[sqlite3.Row]:
+    text = _food_text(name)
+    if not _WORD_RE.search(text):
+        return None
+    return _conn().execute(
+        "SELECT * FROM ingredients "
+        f"WHERE name = ? COLLATE NOCASE AND source = ? AND {_HAS_NUMBERS} "
+        "ORDER BY rowid LIMIT 1",
+        (text, source),
+    ).fetchone()
+
+
+def food_en_exact(name: str) -> Optional[sqlite3.Row]:
+    """The USDA row with numbers whose name is the lowercased,
+    whitespace-collapsed `name` (NOCASE), first by rowid; else None."""
+    return _exact(name, "usda")
+
+
+def food_en_off_exact(name: str) -> Optional[sqlite3.Row]:
+    """The same for an OFF row (OFF counts on an exact name only)."""
+    return _exact(name, "off")
+
+
+def _candidate_key(row, query_words: list[str], tokens: list[str]):
+    name = row["name"] or ""
+    words = _words(name)
+
+    def known(word: str) -> bool:
+        return any(_word_matches(q, word) for q in query_words)
+
+    head = _words(name.split(",", 1)[0])
+    head_unmatched = sum(1 for w in head if not known(w))
+    noise = 1 if any(w in FOOD_EN_NOISE and not known(w) for w in words) else 0
+    raw = 0 if "raw" in words else 1
+    pos = sum(next(i for i, w in enumerate(words) if _word_matches(t, w))
+              for t in tokens)
+    extra = sum(1 for w in words if not known(w))
+    return (head_unmatched, noise, raw, pos, extra, len(name), row["rowid"])
+
+
+def food_en_candidates(name: str) -> list[sqlite3.Row]:
+    """Every USDA row with numbers whose name holds every query word of
+    FOOD_EN_TOKEN_MIN+ letters as a whole word (_word_matches), in the
+    fixed order below (no cap: closest_food scores them all, and the order
+    only breaks equal scores; 868 candidates for "beef" cost 0.02 s on the
+    real rows). No such word: [].
+
+    One query reads the USDA rows of the (source, name) index with a LIKE
+    per word stem (a superset); the whole-word test runs here. Order key,
+    ascending: (words before the name's first comma that match no query
+    word; 1 when a FOOD_EN_NOISE word of the name matches no query word;
+    0 when "raw" is a name word, else 1; the sum over the query words of
+    the index of the first name word each matches; name words that match
+    no query word; name length; rowid). "Query word" in the key means every
+    word of the query, short ones included.
+    """
+    query_words = _words(_food_text(name))
+    tokens = [t for t in query_words if len(t) >= FOOD_EN_TOKEN_MIN]
+    if not tokens:
+        return []
+    # _WORD_RE already keeps %, _ and \\ out of every token: _like_pattern
+    # is belt and braces.
+    where = " AND ".join("name LIKE ? ESCAPE '\\'" for _ in tokens)
+    rows = _conn().execute(
+        f"SELECT rowid, * FROM ingredients WHERE {where} AND source = ? "
+        f"AND {_HAS_NUMBERS}",
+        [*(f"%{_like_pattern(_stem(t))}%" for t in tokens), "usda"],
+    ).fetchall()
+    found = []
+    for row in rows:
+        words = _words(row["name"] or "")
+        if all(any(_word_matches(t, w) for w in words) for t in tokens):
+            found.append(row)
+    found.sort(key=lambda r: _candidate_key(r, query_words, tokens))
+    return found
+
+
+def _close(row, estimate: dict) -> Optional[float]:
+    """The score of `row` against `estimate` when it is close enough,
+    else None (also for a row whose numbers are not usable)."""
+    if not usable_numbers(row):
+        return None
+    kcal = float(estimate["kcal"])
+    kcal_diff = abs(_finite(row["kcal_100g"]) - kcal)
+    tolerance = min(max(KCAL_TOLERANCE_MIN, KCAL_TOLERANCE_SHARE * kcal),
+                    max(KCAL_TOLERANCE_LOW, kcal))
+    if kcal_diff > tolerance:
+        return None
+    score = kcal_diff / SCORE_KCAL_PER_GRAM
+    for column, key in _CLOSE_MACROS:
+        diff = abs(_finite(row[column]) - float(estimate[key]))
+        if diff > max(MACRO_TOLERANCE_MIN_G, MACRO_TOLERANCE_SHARE * float(estimate[key])):
+            return None
+        score += diff
+    return round(score, SCORE_DECIMALS)
+
+
+def closest_food(candidates, estimate: dict):
+    """The candidate closest to `estimate` (nutrition_estimate's per-100 g
+    dict: kcal, protein_g, carbs_g, fat_g) among those close enough, the
+    first in candidate order on equal scores; None when none is close
+    enough."""
+    best, best_score = None, None
+    for row in candidates:
+        score = _close(row, estimate)
+        if score is not None and (best_score is None or score < best_score):
+            best, best_score = row, score
+    return best
+
+
+def dataset_ready() -> bool:
+    """Whether nutrition.db can be read now: a query that touches the
+    ingredients table and every column the fill pass reads. False on any
+    sqlite3.Error (missing, empty or not a database, no such table)."""
+    try:
+        _conn().execute(
+            "SELECT key, name, source, kcal_100g, protein_100g, carbs_100g, "
+            "fat_100g, fiber_100g FROM ingredients LIMIT 1"
+        ).fetchall()
+    except sqlite3.Error:
+        return False
+    return True
+
+
 def _typical_piece_grams(name_norm: str) -> Optional[float]:
     """Return a count estimate only when the name describes the whole food."""
     name_tokens = name_norm.split()
@@ -361,6 +603,45 @@ def _to_grams(qty: float, unit: Optional[str], name_norm: str) -> Optional[float
     if u in COUNT_UNITS:
         piece_grams = _typical_piece_grams(name_norm)
         return qty * piece_grams if piece_grams is not None else None
+    return None
+
+
+def _known_density(name_norm: str) -> Optional[float]:
+    """The DENSITY_G_PER_ML entry for the name (the first key found in it,
+    as _to_grams looks), or None: never the default 1.0."""
+    for k, d in DENSITY_G_PER_ML.items():
+        if k in name_norm:
+            return d
+    return None
+
+
+def known_grams(quantity, unit: Optional[str], display_name: Optional[str]) -> Optional[float]:
+    """The grams of an owner's amount when they follow without a guess, or
+    None (the AI fill pass then uses the model's grams):
+    - a mass unit;
+    - a volume unit when the name has a DENSITY_G_PER_ML entry (not the
+      default density 1.0 that _to_grams falls back to);
+    - a count (no unit, or a count unit) with a typical piece weight.
+    None for a missing, non-finite or non-positive quantity and any other
+    unit. _to_grams, resolve and scale_profile are unchanged."""
+    if quantity is None or isinstance(quantity, bool):
+        return None
+    try:
+        qty = float(quantity)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(qty) or qty <= 0:
+        return None
+    name_norm = _normalize_name(display_name or "")
+    u = (unit or "").strip().lower()
+    if not u or u in COUNT_UNITS:
+        piece = _typical_piece_grams(name_norm)
+        return qty * piece if piece is not None else None
+    if u in MASS_UNITS:
+        return qty * MASS_UNITS[u]
+    if u in VOLUME_UNITS:
+        density = _known_density(name_norm)
+        return qty * VOLUME_UNITS[u] * density if density is not None else None
     return None
 
 

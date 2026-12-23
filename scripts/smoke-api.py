@@ -167,7 +167,8 @@ def _ai_checks(client, headers) -> None:
     tasks = status.get_json()["tasks"]
     assert set(tasks) == {"recipe_generate", "recipe_import_page",
                           "translate_terms", "household_self_test",
-                          "recipe_generate_local"}, tasks
+                          "recipe_generate_local", "ingredient_normalize",
+                          "nutrition_estimate"}, tasks
     for name, task in tasks.items():
         # R3.4: a personal task needs a confirmed local server.
         reason = "local_ai_required" if task["privacy"] == "personal" else "not_configured"
@@ -280,7 +281,8 @@ def _no_ai_pass(client, headers) -> None:
     from recipes import ai_import
     tasks = client.get("/api/ai/status").get_json()["tasks"]
     assert set(tasks) == {"recipe_generate", "recipe_import_page", "translate_terms",
-                          "household_self_test", "recipe_generate_local"}
+                          "household_self_test", "recipe_generate_local",
+                          "ingredient_normalize", "nutrition_estimate"}
     for task_name, task in tasks.items():
         # R3.4: a personal task needs a confirmed local server.
         reason = "local_ai_required" if task["privacy"] == "personal" else "not_configured"
@@ -320,6 +322,15 @@ def _no_ai_pass(client, headers) -> None:
         assert not thread.is_alive()
     rid = recipe.get_json()["id"]
     assert translate.translate_many(["charred leek halves"]) is not None
+    # The AI nutrition pass (4.2.0): the save left the recipe pending; with
+    # no AI the worker's pass does nothing and counts nothing.
+    import db
+    from nutrition import ai_worker
+    assert ai_worker.run_once() is None
+    row = db._conn().execute(
+        "SELECT nutrition_ai_pending_at, nutrition_ai_attempts FROM recipes "
+        "WHERE id = ?", (rid,)).fetchone()
+    assert row["nutrition_ai_pending_at"] is not None and row["nutrition_ai_attempts"] == 0
     # The provider routes with nothing to show or order.
     assert client.post("/api/ai/providers/order", json={"ids": []},
                        headers=headers).get_json() == {"ok": True, "providers": []}
@@ -709,6 +720,11 @@ def main() -> int:
         _provider_crud_then_no_ai(client, ai_headers, root / "app.env")
         db.close_thread_conn()
 
+    # Nothing here starts the AI nutrition worker thread (gunicorn.conf.py
+    # does, in the serving process only).
+    import threading
+    from nutrition import ai_worker
+    assert not [t for t in threading.enumerate() if t.name == ai_worker.THREAD_NAME]
     print("API smoke test passed")
     return 0
 

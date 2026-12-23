@@ -150,6 +150,59 @@ _TRANSLATIONS_SQL = """CREATE TABLE IF NOT EXISTS translations (
   source TEXT NOT NULL CHECK (source IN ('static','ai'))
 )"""
 
+# Schema 10 objects, shared by SCHEMA and _migration_10 for the same reason.
+# recipe_ingredients: nutrition provenance for the AI nutrition pass.
+# - nutrition_key: the dataset entry the numbers came from (may be NULL);
+#   ingredient_key stays the pantry and shopping identity.
+# - nutrition_grams, grams_estimated: the grams the numbers were scaled by;
+#   1 when the AI estimated them for a line with no amount. Pantry and
+#   shopping keep reading quantity and unit.
+# - nutrition_picked: 1 when the owner picked the dataset entry; the AI
+#   pass never redoes such a line.
+# - nutrition_source 'ai': a labelled AI estimate (confidence 'low').
+_RECIPE_INGREDIENTS_SQL = """CREATE TABLE IF NOT EXISTS recipe_ingredients (
+  id INTEGER PRIMARY KEY,
+  recipe_id INTEGER NOT NULL REFERENCES recipes(id) ON DELETE CASCADE,
+  position INTEGER NOT NULL,
+  ingredient_key TEXT NOT NULL,
+  display_name TEXT NOT NULL,
+  display_name_it TEXT,
+  quantity REAL,
+  unit TEXT,
+  optional INTEGER NOT NULL DEFAULT 0,
+  kcal REAL,
+  protein_g REAL,
+  carbs_g REAL,
+  fat_g REAL,
+  fiber_g REAL,
+  nutrition_source TEXT NOT NULL DEFAULT 'unknown'
+    CHECK (nutrition_source IN ('usda','off','user','manual','unknown','ai')),
+  nutrition_confidence TEXT NOT NULL DEFAULT 'unknown'
+    CHECK (nutrition_confidence IN ('high','medium','low','unknown')),
+  nutrition_basis TEXT,
+  nutrition_key TEXT,
+  nutrition_grams REAL,
+  grams_estimated INTEGER NOT NULL DEFAULT 0 CHECK (grams_estimated IN (0,1)),
+  nutrition_picked INTEGER NOT NULL DEFAULT 0 CHECK (nutrition_picked IN (0,1))
+)"""
+_RECIPE_INGREDIENTS_INDEX_SQL = (
+    "CREATE INDEX IF NOT EXISTS idx_recipe_ingredients_recipe "
+    "ON recipe_ingredients(recipe_id, position)"
+)
+# recipes: the per-recipe marker that drives the AI nutrition pass. The
+# fresh DDL in SCHEMA lists the same columns.
+# - nutrition_ai_attempted_at, nutrition_ai_attempts: the worker's
+#   persisted back-off; nutrition_ai_error: why the AI could not fill the
+#   recipe (a short fixed token, never provider text).
+_RECIPES_AI_COLUMNS = (
+    "nutrition_ai_pending_at TEXT",
+    "nutrition_ai_done_at TEXT",
+    "nutrition_ai_attempted_at TEXT",
+    "nutrition_ai_attempts INTEGER NOT NULL DEFAULT 0 "
+    "CHECK (nutrition_ai_attempts >= 0)",
+    "nutrition_ai_error TEXT",
+)
+
 # The Gemini provider row. These model ids are the one source of truth (the
 # 3.1 client's MODEL_IDS, removed in 3.2): fresh installs and _migration_9
 # use them. Caps per role: a hand-set settings_kv gemini_daily_caps
@@ -214,32 +267,17 @@ CREATE TABLE IF NOT EXISTS recipes (
   cook_count INTEGER NOT NULL DEFAULT 0,
   archived_at TEXT,
   legacy_cook_count INTEGER NOT NULL DEFAULT 0,
-  legacy_last_cooked_at TEXT
+  legacy_last_cooked_at TEXT,
+  nutrition_ai_pending_at TEXT,
+  nutrition_ai_done_at TEXT,
+  nutrition_ai_attempted_at TEXT,
+  nutrition_ai_attempts INTEGER NOT NULL DEFAULT 0 CHECK (nutrition_ai_attempts >= 0),
+  nutrition_ai_error TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_recipes_last_cooked ON recipes(last_cooked_at);
 
-CREATE TABLE IF NOT EXISTS recipe_ingredients (
-  id INTEGER PRIMARY KEY,
-  recipe_id INTEGER NOT NULL REFERENCES recipes(id) ON DELETE CASCADE,
-  position INTEGER NOT NULL,
-  ingredient_key TEXT NOT NULL,
-  display_name TEXT NOT NULL,
-  display_name_it TEXT,
-  quantity REAL,
-  unit TEXT,
-  optional INTEGER NOT NULL DEFAULT 0,
-  kcal REAL,
-  protein_g REAL,
-  carbs_g REAL,
-  fat_g REAL,
-  fiber_g REAL,
-  nutrition_source TEXT NOT NULL DEFAULT 'unknown'
-    CHECK (nutrition_source IN ('usda','off','user','manual','unknown')),
-  nutrition_confidence TEXT NOT NULL DEFAULT 'unknown'
-    CHECK (nutrition_confidence IN ('high','medium','low','unknown')),
-  nutrition_basis TEXT
-);
-CREATE INDEX IF NOT EXISTS idx_recipe_ingredients_recipe ON recipe_ingredients(recipe_id, position);
+{_RECIPE_INGREDIENTS_SQL};
+{_RECIPE_INGREDIENTS_INDEX_SQL};
 
 CREATE TABLE IF NOT EXISTS recipe_feedback (
   recipe_id INTEGER PRIMARY KEY REFERENCES recipes(id) ON DELETE CASCADE,
@@ -543,7 +581,7 @@ CREATE TABLE IF NOT EXISTS migration_history (
 );
 """
 
-SCHEMA_VERSION = 9
+SCHEMA_VERSION = 10
 
 
 # Default values for the long tail of editable knobs. Inserted into
@@ -1206,6 +1244,49 @@ def _migration_9(c: sqlite3.Connection) -> None:
         c.execute("DROP TABLE translations_v8")
 
 
+def _migration_10(c: sqlite3.Connection) -> None:
+    """Nutrition provenance for the AI nutrition pass (4.2.0)."""
+    for definition in _RECIPES_AI_COLUMNS:
+        _add_column(c, "recipes", definition)
+
+    # Rebuild recipe_ingredients for the nutrition_source CHECK that gains
+    # 'ai'. As in _migration_9, the old table is renamed away so the new
+    # table's stored SQL matches SCHEMA exactly. Every old column is copied
+    # by name (rows, ids and values unchanged); the new columns take their
+    # defaults. A column the new table does not have stops the migration
+    # rather than being dropped.
+    old_columns = [
+        row["name"] for row in c.execute("PRAGMA table_info(recipe_ingredients)")
+    ]
+    c.execute("ALTER TABLE recipe_ingredients RENAME TO recipe_ingredients_v9")
+    # The index followed the rename; its name is needed for the new table.
+    c.execute("DROP INDEX IF EXISTS idx_recipe_ingredients_recipe")
+    c.execute(_RECIPE_INGREDIENTS_SQL)
+    unknown = [
+        name for name in old_columns
+        if name not in _column_names(c, "recipe_ingredients")
+    ]
+    if unknown:
+        raise RuntimeError(
+            "recipe_ingredients has columns schema 10 does not know: "
+            + ", ".join(sorted(unknown))
+        )
+    columns = ", ".join(f'"{name}"' for name in old_columns)
+    c.execute(
+        f"INSERT INTO recipe_ingredients ({columns}) "
+        f"SELECT {columns} FROM recipe_ingredients_v9"
+    )
+    c.execute("DROP TABLE recipe_ingredients_v9")
+    c.execute(_RECIPE_INGREDIENTS_INDEX_SQL)
+
+    # The one-off backfill: every recipe not archived waits for the AI pass.
+    c.execute(
+        "UPDATE recipes SET nutrition_ai_pending_at = ? "
+        "WHERE archived_at IS NULL",
+        (datetime.now(timezone.utc).isoformat(),),
+    )
+
+
 MIGRATIONS = {
     1: _migration_1,
     2: _migration_2,
@@ -1216,6 +1297,7 @@ MIGRATIONS = {
     7: _migration_7,
     8: _migration_8,
     9: _migration_9,
+    10: _migration_10,
 }
 
 

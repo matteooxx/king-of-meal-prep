@@ -28,6 +28,8 @@ import time and in the tests:
   excepted) or arrays lack `maxItems` (bounded output, review #6);
 - an input without `Spec.max` (or, for a list, without `Spec.item_max`),
   without a known origin, or of an unknown type;
+- an input with a name in RESERVED_INPUTS: `ai.run` takes those as its own
+  keyword options (`allow_hosted`), so such an input could never be given;
 - no `daily_cap` (a positive integer, or the explicit UNLIMITED);
 - a `cap_shared_with` that is not a tuple of other task names (no
   repeats), or that comes with an UNLIMITED daily_cap; a task whose
@@ -101,6 +103,7 @@ __all__ = [
     "PRIVACY_CLASSES",
     "RECIPE_CONTENT",
     "REGISTRY",
+    "RESERVED_INPUTS",
     "RESERVE_WAIT_S",
     "ROLES",
     "SEPARATOR",
@@ -168,6 +171,10 @@ NEEDS: Mapping[str, str | None] = MappingProxyType({
     "plan_week": "week_start",     # an ISO date, YYYY-MM-DD
     "receipt_text": "receipt_id",  # a receipt_imports id
 })
+
+# Keyword options of ai.run (ai/__init__.py, ai/router.py run): no task
+# input may carry one of these names (validate_task).
+RESERVED_INPUTS = frozenset({"allow_hosted"})
 
 # Input types: "text" is a str of at most `max` characters; "text_list" is a
 # list of at most `max` strs, each of at most `item_max` characters.
@@ -506,6 +513,8 @@ def validate_task(task: Any) -> None:
         at = f"{where}: input {field_name!r}"
         if not isinstance(field_name, str) or not _NAME_RE.match(field_name):
             raise RegistrationError(f"{at}: bad field name")
+        if field_name in RESERVED_INPUTS:
+            raise RegistrationError(f"{at}: reserved by ai.run as an option")
         if not isinstance(spec, Spec):
             raise RegistrationError(f"{at}: must be a Spec")
         if not isinstance(spec.type, str) or spec.type not in INPUT_TYPES:

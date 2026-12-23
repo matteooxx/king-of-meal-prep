@@ -1,0 +1,111 @@
+{
+  "task": "nutrition_estimate",
+  "samples": [
+    {
+      "id": "estimate-basic",
+      "inputs": {
+        "foods": [
+          "chicken breast, raw",
+          "olive oil",
+          "rice, white, long-grain, raw"
+        ]
+      },
+      "checks": {
+        "per_100g_range": {
+          "0": {
+            "kcal": [
+              90,
+              200
+            ],
+            "protein_g": [
+              18,
+              26
+            ]
+          },
+          "1": {
+            "kcal": [
+              800,
+              900
+            ],
+            "fat_g": [
+              90,
+              100
+            ]
+          },
+          "2": {
+            "kcal": [
+              300,
+              400
+            ],
+            "carbs_g": [
+              70,
+              90
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "estimate-mixed",
+      "inputs": {
+        "foods": [
+          "spinach, raw",
+          "lentils, red, raw",
+          "egg, whole, raw",
+          "sugar, granulated",
+          "chickpeas, canned, drained"
+        ]
+      },
+      "checks": {
+        "per_100g_range": {
+          "0": {
+            "kcal": [
+              10,
+              40
+            ]
+          },
+          "1": {
+            "kcal": [
+              300,
+              380
+            ],
+            "protein_g": [
+              20,
+              30
+            ]
+          },
+          "2": {
+            "kcal": [
+              120,
+              170
+            ],
+            "protein_g": [
+              10,
+              15
+            ]
+          },
+          "3": {
+            "kcal": [
+              370,
+              410
+            ],
+            "carbs_g": [
+              95,
+              100
+            ]
+          },
+          "4": {
+            "kcal": [
+              90,
+              190
+            ],
+            "protein_g": [
+              4,
+              10
+            ]
+          }
+        }
+      }
+    }
+  ]
+}

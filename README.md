@@ -47,7 +47,11 @@ in place, and the private vulnerability reporting process.
   AI provider (Gemini or an OpenAI-compatible server). AI is optional; the app
   works without it.
 - Reviews every recipe ingredient's amount, unit, food match, nutrient source,
-  and counted/not-counted state before saving.
+  and counted/not-counted state before saving. With an optional AI provider,
+  matches each ingredient to the nutrition index in the background, falls
+  back to a labelled AI estimate, and never overwrites values you typed or
+  entries you picked (picks made before 4.2.0 were not recorded; see the
+  changelog).
 - Creates a future-only shopping list, subtracts pantry and prepared stock,
   and preserves checked items across refreshes and temporary offline use.
 - Scans GTIN/UPC/EAN barcodes through saved products, a local nutrition index,
@@ -71,7 +75,8 @@ in place, and the private vulnerability reporting process.
 - Docker or Docker Compose for deployment
 - Local USDA/Open Food Facts nutrition index
 - Optional AI integration (Gemini or an OpenAI-compatible server) for recipe
-  generation, page import, and translation; nothing requires it
+  generation, page import, translation, and recipe nutrition matching;
+  nothing requires it
 
 The full architecture, data model, operations, and recovery procedures are in
 [`docs/HANDBOOK.md`](docs/HANDBOOK.md).

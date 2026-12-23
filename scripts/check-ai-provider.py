@@ -91,6 +91,34 @@ def _expect_any(expected, data, inputs):
         return "unexpected translation at index " + ", ".join(bad)
 
 
+def _food_en_any(expected, data, inputs):
+    bad = [i for i, subs in expected.items()
+           if not any(s in data[int(i)]["food_en"].lower() for s in subs)]
+    if bad:
+        return "unexpected food_en at index " + ", ".join(bad)
+
+
+def _grams_range(expected, data, inputs):
+    bad = [i for i, (low, high) in expected.items()
+           if not low <= data[int(i)]["grams"] <= high]
+    if bad:
+        return "grams out of range at index " + ", ".join(bad)
+
+
+def _grams_estimated(expected, data, inputs):
+    bad = [i for i, flag in expected.items() if data[int(i)]["grams_estimated"] is not flag]
+    if bad:
+        return "unexpected grams_estimated at index " + ", ".join(bad)
+
+
+def _per_100g_range(expected, data, inputs):
+    bad = [f"{i}.{key}" for i, ranges in expected.items()
+           for key, (low, high) in ranges.items()
+           if not low <= data[int(i)][key] <= high]
+    if bad:
+        return "per-100 g value out of range at " + ", ".join(bad)
+
+
 CHECKS = {
     "ingredients_min": _ingredients_min,
     "ingredients_max": _ingredients_max,
@@ -99,15 +127,24 @@ CHECKS = {
     "has_ingredient": _has_ingredient,
     "no_nulls": _no_nulls,
     "expect_any": _expect_any,
+    "food_en_any": _food_en_any,
+    "grams_range": _grams_range,
+    "grams_estimated": _grams_estimated,
+    "per_100g_range": _per_100g_range,
 }
+
+# The list input of each task whose result is one entry per input item, in
+# order: translate_terms, ingredient_normalize, nutrition_estimate.
+LIST_INPUTS = ("terms", "lines", "foods")
 
 
 def check_result(data, inputs, checks) -> list[str]:
     """The reasons `data` fails the sample's checks (empty: it passes)."""
     reasons = []
-    if "terms" in inputs:  # translate_terms: one entry per term, in order
-        if not isinstance(data, list) or len(data) != len(inputs["terms"]):
-            return ["result is not one entry per term"]
+    key = next((k for k in LIST_INPUTS if k in inputs), None)
+    if key is not None:  # one entry per input item, in order
+        if not isinstance(data, list) or len(data) != len(inputs[key]):
+            return [f"result is not one entry per item of {key}"]
     elif not isinstance(data, dict):
         return ["result is not an object"]
     for name, value in checks.items():

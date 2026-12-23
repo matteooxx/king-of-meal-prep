@@ -3,8 +3,10 @@ per-attempt address check, the structured-output ladder and the size check
 before sending (final plan §3.1, §3.2, §3.3, §3.4, §3.7; Release 1 step 6,
 Release 2 steps 3 and 5).
 
-    Router(...).run(task, inputs) -> AIResult       blocking, deadline-bound
-    Router(...).available(task) -> Availability     no network I/O
+    Router(...).run(task, inputs, allow_hosted=True) -> AIResult  blocking,
+                                                    deadline-bound
+    Router(...).available(task, allow_hosted=True) -> Availability
+                                                    no network I/O
     Router(...).reset_breaker(provider_id)          a manual Test passed
     Router(...).test_provider(provider_id, key=None) the manual Test (§3.2)
     Router(...).provider_state(provider)            breaker view for Settings
@@ -30,7 +32,13 @@ A run, in order:
    off; nothing to show), or for a personal task `local_ai_required` with
    a `refused` row. Every candidate is tried in turn (automatic
    fallback): a private server first and a hosted one second, or any
-   other order.
+   other order. A run with `allow_hosted=False` (ai.run's option: the AI
+   nutrition backfill and retries, which never use a hosted provider)
+   drops every candidate whose stored class is not private before
+   anything else, so a hosted provider is never sent to, reserved or
+   looked up; with none left the run ends `not_configured` without a
+   row, as when AI is off. (A private provider whose address drifts to a
+   global one is skipped by the attempt's address check, below.)
 4. Personal context (§3.3, Decision 3, pull-only): the household blocks
    a personal task declares in `needs` are built by ai.personal.build
    inside an attempt, only once THIS attempt's address check (below)
@@ -963,13 +971,17 @@ class Router:
 
     # -- public
 
-    def run(self, task_name: str, inputs: Mapping[str, Any]) -> AIResult:
-        return self._run_task(task_name, inputs)[0]
+    def run(self, task_name: str, inputs: Mapping[str, Any], *,
+            allow_hosted: bool = True) -> AIResult:
+        return self._run_task(task_name, inputs, allow_hosted=allow_hosted)[0]
 
     def _run_task(self, task_name: str, inputs: Mapping[str, Any], *,
-                  only: int | None = None) -> tuple[AIResult, _Run]:
+                  only: int | None = None,
+                  allow_hosted: bool = True) -> tuple[AIResult, _Run]:
         """run(), and the run's bookkeeping; `only`: the one provider id
-        the run may try (self_test), None for every candidate."""
+        the run may try (self_test), None for every candidate;
+        `allow_hosted` False: private providers only (module docstring,
+        step 3)."""
         if store.in_transaction():
             raise RuntimeError("ai.run must not be called inside a db transaction")
         task = self._get_task(task_name)
@@ -986,7 +998,7 @@ class Router:
         # it: no __context__ (nor __cause__) ties it to the exception, whose
         # text may come from the model and whose frames hold the key.
         try:
-            return self._run(run, only), run
+            return self._run(run, only, allow_hosted=allow_hosted), run
         except AIUnavailable:
             raise
         except Exception as exc:
@@ -995,11 +1007,14 @@ class Router:
                   run.run_id, task.name, failed)
         raise AIUnavailable("all_failed")
 
-    def _run(self, run: _Run, only: int | None = None) -> AIResult:
+    def _run(self, run: _Run, only: int | None = None, *,
+             allow_hosted: bool = True) -> AIResult:
         task = run.task
         candidates = self._candidates(task)
         if only is not None:
             candidates = [c for c in candidates if c.id == only]
+        if allow_hosted is not True:
+            candidates = [c for c in candidates if c.private]
         if not candidates:
             if task.privacy == PERSONAL:
                 self._refuse(run, "local_ai_required")
@@ -1026,7 +1041,7 @@ class Router:
         log.info("ai run %s task %s ended %s", run.run_id, task.name, reason)
         raise AIUnavailable(reason)
 
-    def available(self, task_name: str) -> Availability:
+    def available(self, task_name: str, *, allow_hosted: bool = True) -> Availability:
         """From configuration, stored class, breaker and today's counts
         only: no network I/O (§3.4). `provider_label` (the "Sent to:"
         line, Decision 1) names the provider a run would really try first:
@@ -1035,9 +1050,13 @@ class Router:
         is `offline` / `cap_reached`, as is every admitted candidate being
         over its cap; otherwise, with none to try, the run's offline
         reason. (A run's size check depends on its inputs and is not
-        foreseen here.)"""
+        foreseen here.) `allow_hosted` not True: the candidates a run with
+        that option would have (step 3: private providers only), so with
+        none left the answer is the one for no candidate."""
         task = self._get_task(task_name)
         candidates = self._candidates(task)
+        if allow_hosted is not True:
+            candidates = [c for c in candidates if c.private]
         if not candidates:
             return Availability("off", "local_ai_required" if task.privacy == PERSONAL
                                 else "not_configured")
@@ -1887,11 +1906,13 @@ def configure(*, key_source: KeySource) -> None:
         _key_source = key_source
 
 
-def run(task: str, /, **inputs: Any) -> AIResult:
-    """Run registered task `task` with its declared inputs (§3.1)."""
-    return default_router().run(task, inputs)
+def run(task: str, /, *, allow_hosted: bool = True, **inputs: Any) -> AIResult:
+    """Run registered task `task` with its declared inputs (§3.1);
+    `allow_hosted=False`: private providers only (module docstring, step 3)."""
+    return default_router().run(task, inputs, allow_hosted=allow_hosted)
 
 
-def available(task: str) -> Availability:
-    """Whether `task` can be tried now, without network I/O (§3.4)."""
-    return default_router().available(task)
+def available(task: str, *, allow_hosted: bool = True) -> Availability:
+    """Whether `task` can be tried now, without network I/O (§3.4);
+    `allow_hosted=False`: on a private provider (module docstring, step 3)."""
+    return default_router().available(task, allow_hosted=allow_hosted)

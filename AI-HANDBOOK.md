@@ -57,7 +57,11 @@ proxy: the app itself has no sign-in.
 - `meal_service.py`: idempotent cooking and undo transitions
 - `planner/`: proposal and scoring behavior
 - `pantry/`, `prepared.py`: stock and portion ledgers
-- `nutrition/`: matching and local index bootstrap
+- `nutrition/`: matching, local index bootstrap, the AI nutrition fill pass
+  (`ai_fill.py`) and its background worker (`ai_worker.py`)
+- `ai/`: the AI layer and its tasks (see AI Layer Boundary)
+- `gunicorn.conf.py`: starts the AI nutrition worker thread in the Gunicorn
+  worker process only (never on import, so tests start no thread)
 - `barcodes/`, `recognition.py`, `receipts.py`: capture/review paths
 - `data_portability.py`: exports and encrypted backup validation
 - `tests/`: correctness and security regressions
@@ -69,6 +73,23 @@ proxy: the app itself has no sign-in.
 - Recipe yield and meal-plan servings remain distinct concepts.
 - Pantry identity uses canonical keys and units.
 - Missing nutrition remains missing, never silently zero.
+- A recipe save keeps the nutrition of a line the owner did not change
+  (`nutrition.ai_fill.keep_provenance`): an AI-filled, owner-picked or
+  owner-typed line re-sent unchanged (same name, amount, unit and key, with
+  the resolver's own values or the stored ones) keeps its values and
+  provenance; a picked line is also kept by name, amount and unit when the
+  line sends no key, as the edit form's raw-text view does. The edit form
+  re-sends lines bare, so it never empties owner-typed values; explicit
+  different values replace them.
+- The AI nutrition pass never writes a line with owner-typed values
+  (`user`, or `manual` with values) or a picked line (`nutrition_picked`),
+  never writes `quantity`, `unit` or `ingredient_key`, and writes nothing
+  when the recipe's lines or servings changed during the pass. An AI
+  estimate is always stored as source `ai`, confidence `low`.
+- The backfill and the retries of the AI nutrition pass use private
+  providers only (`allow_hosted=False`); only the pass right after a save
+  or a Recalculate may use a hosted provider. AI stays optional: with no
+  provider, recipes stay pending and nothing fails.
 - Planner proposals retain optimistic version checks.
 - Schema changes include migration, rollback notes, and tests.
 
@@ -136,10 +157,10 @@ schema version in the database, the health answer and the log. CI runs it after
 building the image.
 
 Expected: `Listening at: http://0.0.0.0:5002` and
-`db init complete: /data/runtime/data.db (schema v9)` in the log; `/` returns
+`db init complete: /data/runtime/data.db (schema v10)` in the log; `/` returns
 `302` to `/setup` on a fresh runtime (to `/today` once setup is done); `/health`
 returns `503` with
-`{"checks":{"database":true,"nutrition":false},"schema_version":9,"status":"degraded"}`.
+`{"checks":{"database":true,"nutrition":false},"schema_version":10,"status":"degraded"}`.
 
 `degraded` with `database=true` is the correct state for a fresh runtime, not a
 build defect: `nutrition=false` only means `nutrition.bootstrap` has not built
@@ -176,7 +197,7 @@ docker run --rm -v "$PWD":/src:ro -w /work --tmpfs /work:rw,exec,size=2g \
   '
 ```
 
-Expected: `Ran 1375 tests`, `OK`, then `API smoke test passed`, exit `0`.
+Expected: `Ran 1620 tests`, `OK`, then `API smoke test passed`, exit `0`.
 `compileall` is silent.
 
 The two `apt-get` lines are the whole reason this path works, and they belong

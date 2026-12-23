@@ -48,6 +48,8 @@ from recipes import scrape as recipes_scrape
 from recipes import ai_import as recipes_ai_import
 from recipes import text_import as recipes_text_import
 from nutrition import resolve as nutrition_resolve
+from nutrition import ai_fill as nutrition_ai_fill
+from nutrition import ai_worker as nutrition_ai_worker
 from i18n import translate as i18n_translate
 from pantry import dao as pantry_dao
 from pantry.units import (
@@ -1580,12 +1582,17 @@ def _resolve_ingredient_for_save(line_or_obj) -> dict:
         return r
     if not isinstance(line_or_obj, dict):
         raise ValidationError("ingredient must be text or an object")
+    # nutrition_key, nutrition_grams and grams_estimated are accepted and
+    # ignored: the preview with a recipe_id returns them (the carry-over,
+    # nutrition.ai_fill.keep_provenance), so the edit form can send its
+    # items back; only the carry-over stores them. nutrition_picked: below.
     reject_unknown(line_or_obj, {
         "display_name", "raw", "quantity", "unit", "ingredient_key",
         "kcal", "protein_g", "carbs_g", "fat_g", "fiber_g", "optional",
         "nutrition_source", "nutrition_confidence", "nutrition_basis",
         "display_name_it", "grams", "source", "resolved",
-        "nutrition_status",
+        "nutrition_status", "nutrition_picked", "nutrition_key",
+        "nutrition_grams", "grams_estimated",
     })
     if (
         not line_or_obj.get("display_name")
@@ -1647,14 +1654,16 @@ def _resolve_ingredient_for_save(line_or_obj) -> dict:
                 if proposed_confidence in {"high", "medium", "low", "unknown"}
                 else "low"
             )
-            base["nutrition_basis"] = (
-                text(
-                    line_or_obj.get("nutrition_basis"),
-                    "ingredient.nutrition_basis",
-                    max_length=120,
-                )
-                or "imported_profile"
+            proposed_basis = text(
+                line_or_obj.get("nutrition_basis"),
+                "ingredient.nutrition_basis",
+                max_length=120,
             )
+            # An ai_* basis marks a line filled by the AI pass: only the
+            # carry-over (keep_provenance) may store one, never a payload.
+            if proposed_basis and proposed_basis.strip().lower().startswith("ai_"):
+                proposed_basis = None
+            base["nutrition_basis"] = proposed_basis or "imported_profile"
         else:
             base["nutrition_source"] = "user"
             base["nutrition_confidence"] = "low"
@@ -1663,6 +1672,13 @@ def _resolve_ingredient_for_save(line_or_obj) -> dict:
         base["resolved"] = True
     if "optional" in line_or_obj and not isinstance(line_or_obj["optional"], bool):
         raise ValidationError("must be true or false", field="ingredient.optional")
+    # The owner picked this dataset entry in the review now (4.2.0): only a
+    # real true. Any other value (the 0/1 a stored line carries back through
+    # the preview or GET) is no new pick: the carry-over keeps a stored one.
+    # It stays true (not 1) in the preview's items, so the PATCH that sends
+    # them back sees the same new pick.
+    if line_or_obj.get("nutrition_picked") is True:
+        base["nutrition_picked"] = True
     base["ingredient_key"] = canonical_key(
         base["display_name"], base.get("ingredient_key")
     )
@@ -1775,6 +1791,21 @@ def _translate_recipe_in_background(rid: int) -> None:
     threading.Thread(target=_worker, daemon=True).start()
 
 
+def _nutrition_ai_after_save(rid: int) -> None:
+    """After a save that wrote recipe `rid`'s lines (committed): the recipe
+    waits for the AI nutrition pass, and the worker is woken with it first
+    (nutrition/ai_worker.py; that pass may use a hosted provider). Nothing
+    here calls the AI or waits for it; with no AI configured the recipe
+    just stays pending. A failure here never fails the save, which is
+    already committed."""
+    try:
+        nutrition_ai_worker.mark_pending(rid)
+    except Exception as e:
+        log.warning("ai nutrition: recipe %s not marked pending (%s)",
+                    rid, type(e).__name__)
+    nutrition_ai_worker.kick(rid)
+
+
 def _coerce_int(value, default=None, min_val=None, max_val=None):
     """Lenient int coercion for JSON bodies. None on bad input."""
     if value is None or value == "":
@@ -1840,6 +1871,52 @@ def list_recipes():
     return jsonify({"items": items})
 
 
+def _nutrition_ai_ready(*, allow_hosted: bool) -> bool:
+    """Whether the AI nutrition pass could run now (allow_hosted=False: on
+    a private provider, as the worker's retries and backlog). From
+    configuration only (ai.available: no network). A failure reads as not
+    ready and is logged by its type only: a recipe page never fails here."""
+    try:
+        return ai.available(
+            "ingredient_normalize", allow_hosted=allow_hosted
+        ).state == "ready"
+    except Exception as e:
+        log.warning("ai nutrition: availability unknown (%s)", type(e).__name__)
+        return False
+
+
+# Failed AI passes after which the recipe page says the AI pass will be
+# tried again instead of "being completed" (4.2.0 plan, Task 3).
+_NUTRITION_AI_RETRYING_AFTER = 3
+RECALCULATE_UNAVAILABLE = (
+    "Nutrition cannot be recalculated right now. Try again in a moment."
+)
+
+
+def _nutrition_ai_retrying(recipe: dict) -> bool:
+    """Pending and failed at least _NUTRITION_AI_RETRYING_AFTER times, the
+    attempts read as the worker reads them (any stored value, no raise)."""
+    return (recipe.get("nutrition_ai_pending_at") is not None
+            and nutrition_ai_worker.attempts_of(recipe.get("nutrition_ai_attempts"))
+            >= _NUTRITION_AI_RETRYING_AFTER)
+
+
+def _dataset_names(keys) -> dict:
+    """nutrition.db row name per dataset key, read-only; a key with no row,
+    or a dataset that cannot be read, has no name (never an error)."""
+    names = {}
+    for key in keys:
+        if key in names:
+            continue
+        try:
+            row = nutrition_resolve.by_key(key)
+        except sqlite3.Error as e:
+            log.warning("nutrition.db unreadable (%s)", type(e).__name__)
+            row = None
+        names[key] = row["display_name"] if row else None
+    return names
+
+
 @app.route("/api/recipes/<int:rid>", methods=["GET"])
 def get_recipe(rid: int):
     r = recipes_dao.get(rid)
@@ -1848,13 +1925,55 @@ def get_recipe(rid: int):
     r["favorite"] = recipes_dao.is_favorite(rid)
     r["prepared_portions"] = prepared.available(rid)
     r["nutrition_summary"] = _nutrition_summary(r.get("ingredients") or [])
+    # 4.2.0: the dataset row an AI-mapped line took its numbers from, and
+    # what the page may say about the AI pass (no provider is named).
+    lines = r.get("ingredients") or []
+    names = _dataset_names([i["nutrition_key"] for i in lines if i.get("nutrition_key")])
+    for item in lines:
+        item["nutrition_match_name"] = names.get(item.get("nutrition_key"))
+    r["nutrition_ai"] = {
+        "pending": r.get("nutrition_ai_pending_at") is not None,
+        "retrying": _nutrition_ai_retrying(r),
+        "completes_in_background": _nutrition_ai_ready(allow_hosted=False),
+        "can_recalculate": _nutrition_ai_ready(allow_hosted=True),
+    }
     return jsonify(r)
+
+
+@app.route("/api/recipes/<int:rid>/nutrition/recalculate", methods=["POST"])
+@limiter.limit("10 per hour")
+def recalculate_recipe_nutrition(rid: int):
+    """Recalculate nutrition with AI (4.2.0): the recipe waits for a pass
+    that sends every line the AI may fill (force: manual and picked lines
+    stay as they are, ai_fill.eligible) and the worker is woken with it
+    first (that pass may use a hosted provider). Answers at once, never
+    waiting for the AI: 202 {"pending": true, "ai_ready": <any AI could
+    run it now>}; with no AI the recipe just stays pending. The marker
+    cannot be written (a locked database): 503 RECALCULATE_UNAVAILABLE,
+    nothing kicked."""
+    if not recipes_dao.get(rid):
+        return jsonify({"error": "not found"}), 404
+    try:
+        nutrition_ai_worker.mark_pending(rid, force=True)
+    except sqlite3.Error as e:
+        log.warning("ai nutrition: recipe %s not marked for recalculation (%s)",
+                    rid, type(e).__name__)
+        return jsonify({"error": RECALCULATE_UNAVAILABLE}), 503
+    nutrition_ai_worker.kick(rid)
+    return jsonify({
+        "pending": True,
+        "ai_ready": _nutrition_ai_ready(allow_hosted=True),
+    }), 202
 
 
 @app.route("/api/nutrition/ingredients/preview", methods=["POST"])
 def preview_ingredient_nutrition():
+    """Resolve the review's lines. `recipe_id` (the recipe being edited, an
+    integer): the lines the owner did not change show what that recipe
+    stores (nutrition.ai_fill.keep_provenance, as its PATCH will keep
+    them); 404 when it is missing or archived."""
     body = object_body(request)
-    reject_unknown(body, {"ingredients"})
+    reject_unknown(body, {"ingredients", "recipe_id"})
     ingredients = body.get("ingredients")
     if not isinstance(ingredients, list):
         raise ValidationError("must be a list", field="ingredients")
@@ -1862,7 +1981,19 @@ def preview_ingredient_nutrition():
         raise ValidationError(
             "must have at most 200 items", field="ingredients"
         )
+    current = None
+    recipe_id = body.get("recipe_id")
+    if recipe_id is not None:
+        if not isinstance(recipe_id, int) or isinstance(recipe_id, bool) \
+                or recipe_id < 1:
+            raise ValidationError("must be a recipe id", field="recipe_id")
+        current = recipes_dao.get(recipe_id)
+        if not current:
+            return jsonify({"error": "not found"}), 404
     resolved = [_resolve_ingredient_for_save(item) for item in ingredients]
+    if current is not None:
+        resolved = nutrition_ai_fill.keep_provenance(
+            current["ingredients"], ingredients, resolved)
     return jsonify({
         "items": resolved,
         "summary": _nutrition_summary(resolved),
@@ -1981,13 +2112,15 @@ def create_recipe():
     args = _recipe_payload_to_create_args(body)
     rid = recipes_dao.create(**args)
     _translate_recipe_in_background(rid)
+    _nutrition_ai_after_save(rid)
     return jsonify({"ok": True, "id": rid}), 201
 
 
 @app.route("/api/recipes/<int:rid>", methods=["PATCH"])
 def update_recipe(rid: int):
     body = object_body(request)
-    if not recipes_dao.get(rid):
+    current = recipes_dao.get(rid)
+    if not current:
         return jsonify({"error": "not found"}), 404
     allowed = {
         "name", "name_it", "servings", "total_time_min", "active_time_min",
@@ -2042,6 +2175,10 @@ def update_recipe(rid: int):
                 "must be a list with at most 200 items", field="ingredients"
             )
         ingredients = [_resolve_ingredient_for_save(x) for x in body["ingredients"]]
+        # A line the owner did not change keeps its AI or picked provenance
+        # (4.2.0); before the summary, so a kept AI value counts.
+        ingredients = nutrition_ai_fill.keep_provenance(
+            current["ingredients"], body["ingredients"], ingredients)
         accept_incomplete = body.get("accept_incomplete_nutrition", False)
         if not isinstance(accept_incomplete, bool):
             raise ValidationError(
@@ -2064,6 +2201,7 @@ def update_recipe(rid: int):
     recipes_dao.update(rid, fields=fields, ingredients=ingredients)
     if ingredients is not None:
         _translate_recipe_in_background(rid)
+        _nutrition_ai_after_save(rid)
     return jsonify({"ok": True, "recipe": recipes_dao.get(rid)})
 
 

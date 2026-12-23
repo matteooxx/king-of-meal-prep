@@ -315,13 +315,17 @@
     return [...$("ingredientReviewList").querySelectorAll("[data-ingredient-row]")]
       .map((row) => {
         const quantityValue = row.querySelector("[data-ingredient-quantity]").value;
-        return {
+        const item = {
           display_name: row.querySelector("[data-ingredient-name]").value.trim(),
           quantity: quantityValue === "" ? null : Number.parseFloat(quantityValue),
           unit: row.querySelector("[data-ingredient-unit]").value.trim() || null,
           ingredient_key: row.dataset.ingredientKey || null,
           optional: row.querySelector("[data-ingredient-optional]").checked,
         };
+        // A dataset entry the owner picked in this review (4.2.0): never
+        // filled by the AI. Sent only for a pick made now.
+        if (row.dataset.nutritionPicked === "true") item.nutrition_picked = true;
+        return item;
       })
       .filter((item) => item.display_name);
   }
@@ -371,13 +375,18 @@
             item.fat_g != null ? `${king.formatNumber(item.fat_g)}g F` : null,
           ].filter(Boolean).join(" · ")
         : "";
-      const source = {
+      const hasValues = ["kcal", "protein_g", "carbs_g", "fat_g", "fiber_g"]
+        .some((key) => item[key] != null);
+      const source = (item.nutrition_source === "manual" && hasValues ? "Manual" : {
         usda: "USDA",
         off: "Open Food Facts",
+        ai: "AI estimate",
         user: "Manual",
         manual: "Unmatched",
         unknown: "Unmatched",
-      }[item.nutrition_source] || "Unmatched";
+      }[item.nutrition_source] || "Unmatched") + (
+        item.grams_estimated && item.nutrition_grams != null
+          ? ` · ≈ ${Math.round(item.nutrition_grams)} g (estimate)` : "");
       return `<article class="ingredient-review-row nutrition-${statusClass}"
                        data-ingredient-row="${index}"
                        data-ingredient-key="${king.escapeHTML(item.ingredient_key || "")}">
@@ -425,6 +434,8 @@
 
   function bindIngredientReview() {
     $("ingredientReviewList").querySelectorAll("[data-ingredient-row]").forEach((row) => {
+      const index = Number(row.dataset.ingredientRow);
+      if (ingredientDrafts[index]?.nutrition_picked === true) row.dataset.nutritionPicked = "true";
       row.querySelectorAll("input").forEach((input) => {
         input.addEventListener("input", () => markNutritionChanged(row));
       });
@@ -472,6 +483,7 @@
           allowIncompleteNutrition = false;
           $("formSaveBtn").textContent = "Save";
           row.dataset.ingredientKey = option.dataset.matchKey;
+          row.dataset.nutritionPicked = "true";
           await reviewIngredients(collectIngredientRows());
         });
       });
@@ -494,9 +506,13 @@
     reviewing = true;
     button.setAttribute("aria-disabled", "true");
     try {
+      // Editing: lines the owner did not change show what the recipe stores
+      // (AI values, owner-typed values, picked entries), as Save keeps them.
+      const body = { ingredients };
+      if (editingRid) body.recipe_id = editingRid;
       const result = await king.fetchJSON("/api/nutrition/ingredients/preview", {
         method: "POST",
-        body: JSON.stringify({ ingredients }),
+        body: JSON.stringify(body),
       });
       ingredientDrafts = result.items || [];
       ingredientSummary = result.summary;

@@ -20,6 +20,37 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+_INSERT_LINE = (
+    "INSERT INTO recipe_ingredients "
+    "(recipe_id, position, ingredient_key, display_name, display_name_it, "
+    " quantity, unit, optional, kcal, protein_g, carbs_g, fat_g, fiber_g, "
+    " nutrition_source, nutrition_confidence, nutrition_basis, "
+    " nutrition_key, nutrition_grams, grams_estimated, nutrition_picked) "
+    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+)
+
+
+def _line_values(rid: int, pos: int, ing: dict) -> tuple:
+    """One line's row. The 4.2.0 provenance columns (nutrition_key,
+    nutrition_grams, grams_estimated, nutrition_picked) are written when
+    the line carries them (the save's carry-over, nutrition.ai_fill.
+    keep_provenance), NULL, NULL, 0, 0 otherwise."""
+    return (
+        rid, pos, canonical_key(ing["display_name"], ing.get("ingredient_key")),
+        ing["display_name"], ing.get("display_name_it"),
+        ing.get("quantity"), ing.get("unit"),
+        1 if ing.get("optional") else 0,
+        ing.get("kcal"), ing.get("protein_g"), ing.get("carbs_g"),
+        ing.get("fat_g"), ing.get("fiber_g"),
+        ing.get("nutrition_source") or "unknown",
+        ing.get("nutrition_confidence") or "unknown",
+        ing.get("nutrition_basis"),
+        ing.get("nutrition_key"), ing.get("nutrition_grams"),
+        1 if ing.get("grams_estimated") else 0,
+        1 if ing.get("nutrition_picked") else 0,
+    )
+
+
 # ---- create / update -------------------------------------------------------
 
 def create(*, name: str, name_it: Optional[str], source: str,
@@ -29,7 +60,7 @@ def create(*, name: str, name_it: Optional[str], source: str,
            steps: list[str], notes: Optional[str], ingredients: list[dict]) -> int:
     """ingredients: each dict has keys ingredient_key, display_name,
     display_name_it (opt), quantity, unit, optional, kcal, protein_g,
-    carbs_g, fat_g, fiber_g, and nutrition provenance."""
+    carbs_g, fat_g, fiber_g, and nutrition provenance (_line_values)."""
     with db.tx() as c:
         cur = c.execute(
             "INSERT INTO recipes "
@@ -44,24 +75,7 @@ def create(*, name: str, name_it: Optional[str], source: str,
         )
         rid = cur.lastrowid
         for pos, ing in enumerate(ingredients):
-            c.execute(
-                "INSERT INTO recipe_ingredients "
-                "(recipe_id, position, ingredient_key, display_name, display_name_it, "
-                " quantity, unit, optional, kcal, protein_g, carbs_g, fat_g, fiber_g, "
-                " nutrition_source, nutrition_confidence, nutrition_basis) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (rid, pos, canonical_key(
-                    ing["display_name"], ing.get("ingredient_key")
-                ),
-                 ing["display_name"], ing.get("display_name_it"),
-                 ing.get("quantity"), ing.get("unit"),
-                 1 if ing.get("optional") else 0,
-                 ing.get("kcal"), ing.get("protein_g"), ing.get("carbs_g"),
-                 ing.get("fat_g"), ing.get("fiber_g"),
-                 ing.get("nutrition_source") or "unknown",
-                 ing.get("nutrition_confidence") or "unknown",
-                 ing.get("nutrition_basis")),
-            )
+            c.execute(_INSERT_LINE, _line_values(rid, pos, ing))
         # Compute per-serving totals from ingredient macros
         compute_totals(rid, ingredients, servings)
         return rid
@@ -102,24 +116,7 @@ def update(rid: int, *, fields: dict, ingredients: Optional[list[dict]] = None) 
         if ingredients is not None:
             c.execute("DELETE FROM recipe_ingredients WHERE recipe_id = ?", (rid,))
             for pos, ing in enumerate(ingredients):
-                c.execute(
-                    "INSERT INTO recipe_ingredients "
-                    "(recipe_id, position, ingredient_key, display_name, display_name_it, "
-                    " quantity, unit, optional, kcal, protein_g, carbs_g, fat_g, fiber_g, "
-                    " nutrition_source, nutrition_confidence, nutrition_basis) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    (rid, pos, canonical_key(
-                        ing["display_name"], ing.get("ingredient_key")
-                    ),
-                     ing["display_name"], ing.get("display_name_it"),
-                     ing.get("quantity"), ing.get("unit"),
-                     1 if ing.get("optional") else 0,
-                     ing.get("kcal"), ing.get("protein_g"), ing.get("carbs_g"),
-                     ing.get("fat_g"), ing.get("fiber_g"),
-                     ing.get("nutrition_source") or "unknown",
-                     ing.get("nutrition_confidence") or "unknown",
-                     ing.get("nutrition_basis")),
-                )
+                c.execute(_INSERT_LINE, _line_values(rid, pos, ing))
             r = c.execute("SELECT servings FROM recipes WHERE id = ?", (rid,)).fetchone()
             servings = (r["servings"] if r else 1) or 1
             compute_totals(rid, ingredients, servings)

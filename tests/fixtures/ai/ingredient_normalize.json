@@ -1,0 +1,166 @@
+{
+  "task": "ingredient_normalize",
+  "samples": [
+    {
+      "id": "normalize-basic",
+      "inputs": {
+        "servings": "2",
+        "lines": [
+          "200 g petto di pollo",
+          "riso basmati",
+          "sale q.b.",
+          "2 uova"
+        ]
+      },
+      "checks": {
+        "food_en_any": {
+          "0": [
+            "chicken"
+          ],
+          "1": [
+            "rice"
+          ],
+          "2": [
+            "salt"
+          ],
+          "3": [
+            "egg"
+          ]
+        },
+        "grams_range": {
+          "0": [
+            190,
+            210
+          ],
+          "1": [
+            110,
+            400
+          ],
+          "2": [
+            0.1,
+            20
+          ],
+          "3": [
+            70,
+            140
+          ]
+        },
+        "grams_estimated": {
+          "0": false,
+          "1": true,
+          "2": true,
+          "3": false
+        }
+      }
+    },
+    {
+      "id": "normalize-no-amounts",
+      "inputs": {
+        "servings": "4",
+        "lines": [
+          "1 cipolla",
+          "olio extravergine d'oliva q.b.",
+          "pomodori pelati 400 g",
+          "basilico a piacere",
+          "spaghetti 320 g",
+          "purè di patate 300 g",
+          "parmigiano grattugiato",
+          "400 g ceci lessati",
+          "ceci in barattolo 400 g",
+          "100-150 g burro",
+          "2-3 carote"
+        ]
+      },
+      "checks": {
+        "food_en_any": {
+          "0": [
+            "onion"
+          ],
+          "1": [
+            "oil"
+          ],
+          "2": [
+            "tomato"
+          ],
+          "3": [
+            "basil"
+          ],
+          "4": [
+            "spaghetti",
+            "pasta"
+          ],
+          "5": [
+            "mashed"
+          ],
+          "6": [
+            "parmesan",
+            "cheese"
+          ],
+          "7": [
+            "cooked",
+            "boiled",
+            "canned"
+          ],
+          "8": [
+            "canned",
+            "cooked",
+            "boiled"
+          ],
+          "9": [
+            "butter"
+          ],
+          "10": [
+            "carrot"
+          ]
+        },
+        "grams_range": {
+          "0": [
+            50,
+            250
+          ],
+          "1": [
+            20,
+            80
+          ],
+          "2": [
+            380,
+            420
+          ],
+          "4": [
+            300,
+            340
+          ],
+          "5": [
+            280,
+            320
+          ],
+          "7": [
+            380,
+            420
+          ],
+          "8": [
+            230,
+            420
+          ],
+          "9": [
+            115,
+            135
+          ],
+          "10": [
+            100,
+            280
+          ]
+        },
+        "grams_estimated": {
+          "1": true,
+          "2": false,
+          "3": true,
+          "4": false,
+          "6": true,
+          "7": false,
+          "8": false
+        }
+      }
+    }
+  ]
+}

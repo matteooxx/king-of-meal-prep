@@ -3,7 +3,11 @@
 Public surface (§3.1), for feature code:
 
     ai.run(task, **inputs) -> AIResult       blocking, deadline-bound
+    ai.run(task, allow_hosted=False, **inputs)  the same, private providers
+                                             only (no hosted provider is
+                                             sent to or reserved)
     ai.available(task) -> Availability       no network I/O
+    ai.available(task, allow_hosted=False)   the same, private providers only
     ai.registered_tasks() -> tuple[Task, ...]  the registered tasks
     ai.configure(key_source=fn)              where provider keys come from
                                              (fn: Provider -> key or None)
@@ -34,16 +38,21 @@ __all__ = ["AIResult", "AIUnavailable", "Availability", "available",
 _LAZY = frozenset({"AIResult", "AIUnavailable", "Availability"})
 
 
-def run(task: str, /, **inputs: Any):
-    """Run registered task `task` with its declared inputs (§3.1)."""
+def run(task: str, /, *, allow_hosted: bool = True, **inputs: Any):
+    """Run registered task `task` with its declared inputs (§3.1).
+    `allow_hosted=False` drops every hosted provider from the candidates
+    (ai/router.py, step 3); no task input may be called `allow_hosted`
+    (ai.registry.RESERVED_INPUTS)."""
     from ai import router
-    return router.run(task, **inputs)
+    return router.run(task, allow_hosted=allow_hosted, **inputs)
 
 
-def available(task: str):
-    """Whether `task` can be tried now (§3.4): `ready`, `offline` or `off`."""
+def available(task: str, *, allow_hosted: bool = True):
+    """Whether `task` can be tried now (§3.4): `ready`, `offline` or `off`.
+    `allow_hosted=False`: whether it can be tried on a private provider,
+    the candidates `run(..., allow_hosted=False)` would have."""
     from ai import router
-    return router.available(task)
+    return router.available(task, allow_hosted=allow_hosted)
 
 
 def registered_tasks():

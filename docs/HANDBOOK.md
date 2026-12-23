@@ -37,6 +37,7 @@ Gunicorn (one process, eight gthread threads)
         +-- SQLite application database (read/write)
         +-- SQLite nutrition index (read-only)
         +-- AI layer (ai/), optional AI providers (Gemini, OpenAI-compatible servers)
+        +-- AI nutrition worker (one background thread, nutrition/ai_worker.py)
 ```
 
 The reference container runs as UID/GID `1000:1000`, drops all capabilities,
@@ -61,7 +62,8 @@ directory and temporary filesystem are writable.
 | `receipts.py` | receipt parsing, reconciliation, pantry commit, price history |
 | `image_processing.py` | bounded image decoding and metadata-free JPEG storage |
 | `data_portability.py` | portable exports and encrypted backup validation |
-| `nutrition/` | nutrition resolution and dataset bootstrap |
+| `nutrition/` | nutrition resolution, dataset bootstrap, the AI nutrition fill pass (`ai_fill.py`) and its background worker (`ai_worker.py`) |
+| `gunicorn.conf.py` | Gunicorn hooks: start and stop the AI nutrition worker in the serving process |
 | `i18n/` | English-to-Italian static dictionary and optional AI translation |
 | `settings.py` | secret environment persistence and runtime settings |
 | `static/`, `templates/` | browser UI and PWA assets |
@@ -92,7 +94,33 @@ commit, CI artifact, issue, or screenshot.
 
 ### Application Schema
 
-The SQLite schema version is `9`. Version `9` adds `ai_providers` and
+The SQLite schema version is `10`. Version `10` (4.2.0) adds the nutrition
+provenance of the AI nutrition pass (see Nutrition Provenance and AI).
+`recipe_ingredients` gains `nutrition_key` (the dataset entry the numbers
+came from, or NULL; `ingredient_key` stays the pantry and shopping
+identity), `nutrition_grams` (the grams the numbers were scaled by),
+`grams_estimated` (`0` or `1`: those grams were estimated, for nutrition
+only) and `nutrition_picked` (`0` or `1`: the owner picked the dataset
+entry), and its `nutrition_source` check accepts `ai`. `recipes` gains
+`nutrition_ai_pending_at` (the recipe waits for a pass),
+`nutrition_ai_done_at`, `nutrition_ai_attempted_at`, `nutrition_ai_attempts`
+(consecutive passes that failed: the AI or the nutrition index could not be
+used, or the pass raised an error; never below `0`) and `nutrition_ai_error`
+(`unavailable` or `invalid_answer`, NULL after a pass that writes). The
+migration from `9` runs on the first start, after the usual
+`data.db.pre-v9-to-v10.<timestamp>` backup: it rebuilds `recipe_ingredients`
+with every row, id and value unchanged (the new columns take their defaults)
+and marks every recipe that is not archived as pending, which is the one-off
+backfill. 4.1.x did not record picks: a dataset entry picked before 4.2.0 is
+stored with basis `user_selected`, as every matched line saved from the
+review was, so the migration leaves `nutrition_picked = 0` and the AI pass
+may replace that entry; picking it again protects it. Owner-typed values are
+not affected. Rollback: 4.1.x refuses a version `10` database ("database
+schema v10 is newer than application v9"), so going back to it needs the
+stopped backup taken before the deploy (Safe Sequence, step 2); anything
+written after the deploy is lost with it.
+
+Version `9` adds `ai_providers` and
 `ai_calls`, replaces `llm_calls` (its rows become `ai_calls` rows, status
 unchanged), moves a hand-set `gemini_daily_caps` setting onto the Gemini
 provider row and renames the translation source `gemini` to `ai`. Version `8` removes what only the former
@@ -308,10 +336,13 @@ own "previous price" comparison.
 
 Recipe ingredients, receipt lines, and recognition items store:
 
-- `nutrition_source`: `usda`, `off`, `user`, `manual`, or `unknown`;
+- `nutrition_source`: `usda`, `off`, `user`, `manual`, or `unknown`, and for
+  recipe ingredients also `ai` (an AI estimate);
 - `nutrition_confidence`: `high`, `medium`, `low`, or `unknown`;
 - `nutrition_basis`: the exact, prefix, all-words, substring, barcode,
-  user-selection, manual-entry, migration, or no-match reason.
+  user-selection, manual-entry, migration, or no-match reason, and for a
+  recipe line filled by the AI pass `ai_mapped_exact_name`,
+  `ai_mapped_checked` or `ai_estimate`.
 
 Exact USDA matches with convertible amounts are normally high confidence.
 Fuzzy USDA and complete Open Food Facts matches are medium; broader,
@@ -319,6 +350,50 @@ incomplete, or manually overridden estimates are low. An unconvertible amount
 or missing dataset match is unknown. Recipe detail uses the lowest ingredient
 confidence as its aggregate and reports how many ingredients are sourced.
 Confidence describes traceability and match quality, not medical accuracy.
+
+Recipe ingredients also carry the 4.2.0 provenance columns (Application
+Schema). The recipe page shows one badge per line: "USDA", "Open Food
+Facts", "AI estimate" (source `ai`), or "Manual" for owner-typed values
+(`user`, or `manual` with at least one value). A `manual` line with no
+values is what a save stores for an ingredient it could not match; it gets
+no "Manual" badge and the AI pass may fill it. A line whose numbers come
+from a dataset entry matched by the AI pass shows that entry's name next
+to the badge, so a wrong match can be seen and corrected with the picker.
+When `grams_estimated` is set the page adds "≈ N g (estimate)": the AI
+estimated the amount for nutrition only, and `quantity` and `unit` stay as
+the owner wrote them, so pantry deduction and the shopping list never use
+it. A dataset entry the owner picks in the ingredient review is sent as
+`nutrition_picked: true` and stored as `nutrition_picked = 1`; the AI pass
+never fills a picked line or an owner-typed one.
+
+A recipe save keeps what the owner did not change
+(`nutrition.ai_fill.keep_provenance`, run before the save's nutrition
+summary, and by the ingredient preview when it is given a `recipe_id`). A
+saved line is a stored line when that stored line, not yet matched, has the
+same display name, amount, unit and ingredient key (each stored line matches
+one saved line, in position order). It says nothing new when its values,
+source and basis are what the resolver gives now (what the edit form sends:
+it resolves its rows again through the preview), or when its values and
+source are the stored ones (as a GET returned them). Such a line keeps the
+stored values and every provenance column when the stored line was filled by
+the AI pass, is picked, or holds owner-typed values. So an unchanged re-send
+keeps owner-typed values, AI-filled lines and picks; explicit different
+values replace them, and any other line is resolved as before and loses the
+AI columns and the pick (changing a picked line's name, amount or unit is
+the usual way a pick is dropped), so the next pass treats it as new. A pick also
+survives the edit form's raw-text view: a line that sends no ingredient key
+and matched no stored line by its full identity is matched to a picked
+stored line with the same name, amount and unit, and keeps the pick and its
+key when it says nothing new. A line picked anew in the same save is stored
+as the new pick.
+
+A request cannot store its own values under an AI label. A payload
+`nutrition_basis` that starts with `ai_` is replaced (`imported_profile`
+for a line sent with values and source `usda` or `off`), and a line sent
+with values and any source other than `usda` or `off`, `ai` included, is
+stored as `user` / `user_entered`. Only the carry-over above keeps an `ai`
+source or an `ai_*` basis, and a new recipe never has one before its first
+AI pass.
 
 ### Planner
 
@@ -536,6 +611,28 @@ API groups:
 - `POST /api/ai/providers/<id>/self-test` (10 an hour, 20 a day): "Test with
   household data", for a provider confirmed as local only (`409` otherwise)
 - `/api/recipes/generate` (10 an hour), `/api/recipes/from-url` (30 an hour)
+- `GET /api/recipes/<id>` also returns, per ingredient, the 4.2.0 provenance
+  columns and `nutrition_match_name` (the nutrition index name of the
+  line's `nutrition_key`, `null` when there is none or the index cannot be
+  read), the recipe's `nutrition_ai_*` columns, and `nutrition_ai`:
+  `pending` (the recipe waits for an AI pass), `retrying` (pending after 3
+  or more failed passes), `completes_in_background` (the pass can run now
+  on a private provider) and `can_recalculate` (it can run now on any
+  provider). Both readiness flags come from configuration only, without
+  network access, and are `false` when availability cannot be determined
+- `POST /api/recipes/<id>/nutrition/recalculate` (10 an hour): marks the
+  recipe pending with a forced pass (every line the AI may fill, owner-typed
+  and picked lines excepted) and wakes the worker with it first; that pass
+  may use a hosted provider. It never waits for the AI: `202`
+  `{"pending": true, "ai_ready": <bool>}`, where `ai_ready` says whether
+  any provider could run the pass now (`false` with no AI; the recipe then
+  stays pending). `404` for a missing or archived recipe; `503` with
+  "Nutrition cannot be recalculated right now. Try again in a moment." when
+  the pending mark cannot be written, and nothing is woken
+- `POST /api/nutrition/ingredients/preview` takes an optional `recipe_id`
+  (a positive integer, `422` otherwise; `404` for a missing or archived
+  recipe): the lines the owner did not change come back as that recipe
+  stores them, as its next `PATCH` will keep them (Nutrition Provenance)
 - Removed in 4.0.0: `GET /api/llm/budget` (use `/api/ai/usage`),
   `POST /api/settings/test/gemini` (use `/api/ai/providers/<id>/test`),
   `PATCH /api/settings/secrets` (use `PATCH /api/ai/providers/<id>`) and the
@@ -668,10 +765,13 @@ task builders import only the standard library and
 that household data never reaches a hosted request). A provider is Gemini or an
 OpenAI-compatible server (for example Ollama), added, ordered and deleted in
 Settings; keys live in `app.env` as `GEMINI_API_KEY` and
-`AI_PROVIDER_<n>_API_KEY`, bound to the provider id. Three general tasks exist: `recipe_generate`
+`AI_PROVIDER_<n>_API_KEY`, bound to the provider id. Five general tasks exist: `recipe_generate`
 (5 runs a day), `recipe_import_page` (100 pages a day sent to AI import,
 a valid "not a recipe" answer included; pages recipe-scrapers parses never
-count) and `translate_terms` (no task cap). Each attempt is logged in
+count), `translate_terms`, `ingredient_normalize` (a recipe's servings and
+ingredient lines to English base foods and grams) and `nutrition_estimate`
+(English base-food names to values per 100 g); the last three have no task
+cap. Each attempt is logged in
 `ai_calls` before the request is sent. A task cap counts runs with an attempt
 started or succeeded; the provider's cap for a model role counts attempts
 started or succeeded, and a failed attempt stops counting once closed
@@ -685,7 +785,7 @@ with a context figure (4096 for a private one unless set) is sent a request
 only if the prompt and a useful answer fit; otherwise it is skipped, and when
 that is the only obstacle the task answers `too_long`.
 
-*Household data.* The three tasks above are general: they send no profile
+*Household data.* The five tasks above are general: they send no profile
 measurements, pantry inventory, meal history or credentials. A personal task
 is the only way household data leaves the database, and only to a provider
 confirmed as local. The owner confirms a private provider in Settings
@@ -726,6 +826,104 @@ locality and whether anything was handed to a provider. A try that started or
 failed counts as sent; a try stopped by the connection checks is labelled as
 such, and a pair the code cannot write is shown first as unexpected.
 
+*Nutrition matching (4.2.0).* The AI nutrition pass
+(`nutrition/ai_fill.py`) fills the nutrition of recipe ingredient lines
+through two general tasks, both of the fast role, with no task cap (bounded
+by the provider's fast cap), a 60-second attempt and a 90-second total
+deadline:
+
+- `ingredient_normalize` receives the recipe's servings and its lines, each
+  rebuilt as "quantity unit name" from the stored values, at most 12 lines
+  a call, and returns per line an English base-food name (`food_en`), the
+  line's grams for the whole recipe (above 0, at most 20000) and
+  `grams_estimated`;
+- `nutrition_estimate` receives the English names that have no exact USDA
+  entry (step 1 below), at most 10 a call,
+  and returns per 100 g kcal (0 to 910), protein, carbohydrate, fat and
+  fiber (0 to 100 each), with consistency checks between them.
+
+A reply of the wrong length, out of order or out of range fails the whole
+call. Any failed call fails the pass: nothing is written and the recipe
+stays pending.
+
+The pass sends only the lines it may fill: not picked, not owner-typed,
+and, unless it is forced by Recalculate, not already filled by an earlier
+pass. A recipe with no such line has its pending mark cleared without an
+AI call. Grams are the owner's amount when it converts without a guess (a
+mass, a volume whose food has a known density, a count with a typical piece
+weight), otherwise the AI's; a line whose stored quantity is empty always
+has `grams_estimated = 1`. The AI's English names are compared without
+case, and each distinct food is looked up once per pass:
+
+1. a USDA entry with exactly that name (case and spacing ignored) and kcal,
+   protein, carbohydrate and fat values is taken as it is (basis
+   `ai_mapped_exact_name`);
+2. every other food gets an AI estimate per 100 g;
+3. the candidates are the USDA entries with those four values whose name
+   holds every word of 3 or more letters or digits of the food as a whole
+   word (a plural in "s", "es" or "y"/"ies" counts, either way); the
+   candidate closest to the estimate is taken when it is close enough: kcal
+   within
+   min(max(30, 25% of the estimate), max(10, the estimate)), and protein,
+   carbohydrate and fat each within max(6 g, 35% of the estimate). Its
+   score is the kcal difference divided by 9 plus the three gram
+   differences, rounded to 0.1; the lowest score wins, and on equal scores
+   a fixed candidate order decides (`resolve._candidate_key`: fewest
+   unmatched words before the name's first comma first)
+   (basis `ai_mapped_checked`, confidence `medium`);
+4. else an Open Food Facts entry with exactly that name, if it passes the
+   same closeness test (basis `ai_mapped_exact_name`);
+5. else the estimate itself: source `ai`, basis `ai_estimate`, confidence
+   `low`, no `nutrition_key`.
+
+Dataset numbers are scaled by the grams and keep the dataset's source; a
+dataset match scaled by estimated grams has confidence `low`. The pass
+writes only the five values and the provenance columns, never `quantity`,
+`unit`, `ingredient_key` or the name, then recomputes the recipe totals. It
+reads the recipe before the AI calls and writes only if the lines and the
+servings are still the same; if the owner saved meanwhile it writes
+nothing and the recipe stays pending.
+
+*When it runs.* Every recipe save that writes ingredient lines (a new
+recipe, or an edit that sends its ingredient list) and every Recalculate
+marks the recipe pending and wakes the worker with it first. That one pass
+may use any provider, hosted ones included, as a general task does. The
+schema 10 migration marked every recipe that was not archived as pending:
+that backfill, and every retry, uses private providers only
+(`ai.run(..., allow_hosted=False)`), and with no private provider ready
+no recipe is touched and no attempt is counted. If no provider at all is
+ready when the worker takes a kicked recipe, the hosted permission is
+dropped and the recipe waits, pending, for the private-only loop or the
+next save.
+
+The worker (`nutrition/ai_worker.py`) is one daemon thread, started by
+`gunicorn.conf.py` in the Gunicorn worker process only (the image runs one
+worker process); importing `app.py`, the tests and `scripts/smoke-api.py`
+start none, so without Gunicorn recipes stay pending. Each start logs "ai
+nutrition: worker started" once; a successful pass logs nothing, and a
+failed AI call logs "ai fill: <task> ended <reason>". The backlog is the
+number of recipes that are not archived with `nutrition_ai_pending_at` set.
+It processes one recipe at a time: kicked recipes first, in order, then the
+pending recipes that are not archived and whose back-off has passed, fewest
+failed attempts first, then oldest mark. A pass that ends without writing
+because the AI or the nutrition index could not be used counts a failed
+attempt (`nutrition_ai_attempts`, and `nutrition_ai_error` `unavailable`, or
+`invalid_answer` when a reply failed validation), and the recipe waits 60 s
+× 2^(attempts − 1), at most 6 hours, before the next one. There is no limit
+on the number of attempts; a save that marks the recipe pending again, or
+Recalculate, resets the count. After a pass that ends pending, or stale
+because the recipe changed, the thread waits 60 seconds, and 300 seconds
+with nothing to do, unless a save wakes it.
+
+While a recipe is pending and a private provider is ready, the recipe page
+shows "Nutrition is being completed by AI.", or after 3 failed passes
+"Nutrition could not be completed by AI yet; it will be tried again." With
+only a hosted provider ready it shows "Not filled yet. Recalculate to
+complete it with AI.", since only a save or Recalculate can fill it then.
+"Recalculate nutrition with AI" is offered whenever any provider is ready.
+With no AI set up the page shows no AI note and offers no button, Save is
+unchanged, and recipes stay pending without an error.
+
 Page text is fenced as untrusted, and
 the reply must match the task's schema. The Test of a Gemini key uses a free
 `countTokens` request; an OpenAI-compatible server gets `GET {base}/models`. Log lines that carry an AI key or key header are
@@ -760,7 +958,7 @@ Every test module also fences its own database (`tests/_db_guard.py`).
 Neither the guard nor the Makefile clears `GEMINI_API_KEY`: a test run with it exported
 could reach Google through background translations, so unset it first.
 
-Expected tail: `Ran 1375 tests`, `OK`, `API smoke test passed`, exit `0`.
+Expected tail: `Ran 1620 tests`, `OK`, `API smoke test passed`, exit `0`.
 `AI-HANDBOOK.md` records the two disposable container paths that validate a
 published snapshot.
 
@@ -1086,6 +1284,35 @@ detected item lines remains available for inspection or discard.
 - Validation does not repair a backup. Retain the failed file for diagnosis and
   create a fresh backup from a healthy runtime.
 
+### Recipe nutrition stays pending
+
+- No AI set up: expected. Nothing fails, the recipe page shows no AI note,
+  and `POST /api/recipes/<id>/nutrition/recalculate` answers
+  `"ai_ready": false`. Once a private provider is ready the worker fills
+  them; with only a hosted one, see the next point.
+- Only a hosted provider: the backfill of existing recipes and the retries
+  never use one, so existing recipes stay pending until they are saved with
+  their ingredients or recalculated. Use Recalculate, or add a private
+  provider.
+- `"retrying": true` in `GET /api/recipes/<id>`: 3 or more passes failed.
+  `nutrition_ai_error` says `unavailable` (no provider could take or
+  answer the call: off, busy, over a cap, too long, failed; or the nutrition
+  index could not be read) or `invalid_answer`
+  (a reply failed validation); the worker retries with a growing pause, at
+  most 6 hours. AI activity in Settings lists the calls of both tasks.
+- Not running under Gunicorn: the worker thread starts only from
+  `gunicorn.conf.py`. The container log must show "ai nutrition: worker
+  started" once after each start; with no such line the hooks did not run.
+
+### The recipe page looks like the previous release after an update
+
+The service worker serves `/static/` from its cache first, so the first page
+load after a deploy can still run the previous release's JavaScript; the new
+worker then replaces the cache and a reload shows the new page. The 4.1.1
+edit form is harmless against a 4.2.0 server: its review may list
+AI-filled lines as not counted and ask for "Save with gaps", but the save
+is accepted and keeps those lines' AI values (Nutrition Provenance).
+
 ### Restore staging refuses the destination
 
 The destination must be empty by design. Choose a new mode-`0700` directory;
@@ -1132,4 +1359,29 @@ unsafe Git history remain.
   --runs 5` (invented data, temporary database, prints timings, not run by the
   test suite)
 - AI features need a configured provider (Gemini, or an OpenAI-compatible
-  server); with none, they are off and the rest of the app works
+  server); with none, they are off and the rest of the app works. AI
+  nutrition then leaves recipes pending and nothing fails
+- AI nutrition matching follows the AI's estimate. Among dataset entries
+  with numbers close to it, the one chosen can be a related product with
+  similar numbers (a canned fruit mix for a fruit), and a wrong estimate
+  can pick a related entry or end as the labelled AI estimate. The page
+  shows the matched entry's name so it can be corrected with the picker
+- Only regular English plurals are folded when matching names ("s", "es",
+  "y"/"ies"); irregular ones such as leaf/leaves or half/halves, and
+  fry/fries or dry/dries, do not match, so a dataset entry written in the
+  other form is not a candidate and such a food can end as the labelled AI
+  estimate
+- Picks made before 4.2.0 are not protected from the AI pass (Application
+  Schema): the stored data cannot tell them from automatic matches. The
+  values before the upgrade are in the `data.db.pre-v9-to-v10.<timestamp>`
+  backup
+- A pick belongs to its line as written: changing a picked line's name,
+  amount or unit stores it as a new line without the pick, and the next AI
+  pass may choose another entry. Pick the entry again after such a change
+- A picked line with no amount has no grams and no values: the AI pass
+  never touches a picked line, so it never estimates that amount. Give the
+  line an amount
+- With only a hosted provider, existing recipes stay pending until a save
+  with their ingredients or a Recalculate
+- An AI estimate and an AI-estimated amount are labelled but not verified;
+  correct them by typing values or picking an entry

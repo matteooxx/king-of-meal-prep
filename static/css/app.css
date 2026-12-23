@@ -2785,6 +2785,32 @@ textarea {
 .ingredient-line .ing-trust {
   align-self: center;
   justify-self: end;
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+}
+/* 4.2.0: the dataset row an AI-mapped line took its numbers from. */
+.ingredient-line .ing-match {
+  max-width: 22ch;
+  font-size: 10px;
+  overflow-wrap: anywhere;
+}
+/* 4.2.0: the AI pass note and the Recalculate button. */
+.nutrition-ai {
+  margin: calc(-1 * var(--sp-3)) 0 var(--sp-5);
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  flex-wrap: wrap;
+}
+.nutrition-ai-note { margin: 0; color: var(--text-dim); }
+.nutrition-ai-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  flex-wrap: wrap;
 }
 
 @media (max-width: 920px) {

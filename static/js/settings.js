@@ -310,6 +310,8 @@
     recipe_import_page: "URL import",
     translate_terms: "Translations",
     household_self_test: "Household data test",
+    ingredient_normalize: "Ingredient matching",
+    nutrition_estimate: "Nutrition estimates",
   };
   const AI_ROLES = ["fast", "quality", "vision"];
   const AI_KIND_LABELS = {

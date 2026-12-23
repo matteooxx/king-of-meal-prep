@@ -126,9 +126,11 @@ Each task is general or personal. A general task can go to any eligible
 provider. It receives the task's fixed instructions, the model name, and only
 the task's declared input: the text typed into the AI recipe request, the text
 of a recipe page fetched from a URL you give when recipe-scrapers cannot read
-it, or the English names of a saved recipe and its ingredients that neither
+it, the English names of a saved recipe and its ingredients that neither
 the translation cache nor the built-in dictionary knows (sent in the
-background after the save). No general task takes household data. A personal
+background after the save), or, for AI nutrition, a recipe's servings and
+ingredient lines and the English food names the AI returned for them (see
+AI Nutrition). No general task takes household data. A personal
 task goes only to a provider confirmed as local (see Household Data). The key
 travels in a header (`x-goog-api-key` for Gemini, `Authorization: Bearer` when
 an OpenAI-compatible provider has one), never in the URL. Keys are stored
@@ -196,6 +198,34 @@ Provider keys stay out of new backups (see Secret Handling), but a full
 backup holds the database, including the provider list (labels, base URLs,
 models, caps, local confirmations) and the AI activity log; portable exports
 leave both out.
+
+### AI Nutrition
+
+The AI nutrition pass (4.2.0) fills the nutrition of recipe ingredient lines
+through two general tasks. `ingredient_normalize` receives the recipe's
+servings as a number and the ingredient lines it may fill, each as "quantity
+unit name" built from the stored line; `nutrition_estimate` receives the
+English base-food names that the first task returned. Nothing else is sent:
+not the recipe name, its steps, notes or the translated (Italian) names the
+app stores, not lines with values you typed or with an entry you picked, and
+no household data. Picks made before 4.2.0 were not recorded, so those lines
+are sent like any other until you pick again. Answers are validated before
+anything is stored, and an AI estimate is stored labelled as one.
+
+Upgrading to schema 10 marks every recipe that is not archived as waiting
+for this pass. That backfill, and every retry after a failed pass, runs only
+on private providers: hosted ones, Gemini included, are dropped from the
+candidates before anything is sent or reserved, and with no private provider
+nothing is sent and the recipes stay waiting. A hosted provider can receive
+recipe lines only in the single pass right after a save that includes the
+ingredients (a new recipe, or an edit that sends its ingredient list) or
+after "Recalculate nutrition with AI", and only if it is enabled and
+reached in the provider order. To keep recipe lines off hosted providers,
+disable every hosted provider. Private means the address only: a private
+provider that forwards requests, such as a gateway in front of an internet
+model, passes the lines on, and King cannot see behind it (see Confirmed
+Local Providers). No AI is required: with none, nothing is
+sent, saving works as before, and recipes stay waiting without an error.
 
 ### Confirmed Local Providers
 

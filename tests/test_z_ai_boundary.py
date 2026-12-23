@@ -38,7 +38,8 @@
   a number 7300-7499, the text as bytes in a BLOB, a JSON list in *_json),
   unless it is generic recipe content (GENERIC_COLUMNS, §3.3 data classes:
   title, ingredient lines, steps, cuisine, times carry GENERIC_MARKER,
-  which may reach any provider), a row id or reference, or listed in
+  which may reach any provider; servings too since 4.2.0, which the AI
+  nutrition pass sends), a row id or reference, or listed in
   NO_SENTINEL with its value and reason (enums, flags, dates, lifecycle
   NULLs). A column added later gets its sentinel by its type; one that
   cannot hold it fails the seed until NO_SENTINEL gives it a reason.
@@ -120,6 +121,9 @@ from ai.registry import (FETCHED_PAGE, GENERIC, HOUSEHOLD, NEEDS, PERSONAL,
                          RECIPE_CONTENT, TYPED, UNLIMITED, Prompt, Spec, Task)
 from app import app as flask_app
 from extensions import limiter
+from nutrition import ai_worker
+from nutrition import bootstrap
+from nutrition import resolve
 from recipes import ai_import
 
 from test_z_ai_pinning import (  # noqa: E402  (the fake network)
@@ -482,19 +486,33 @@ def fence(root: Path, *, key_name_allow=None, ai_outside=None) -> list[Violation
 # module a gateway. scripts/smoke-api.py imports ai.router itself (REASONS,
 # to check the fixed sentences) and defines no routes. scripts/check-ai-provider.py
 # (manual, R2.7) calls ai.run, ai.available and ai.AIUnavailable only.
+# nutrition.ai_fill (4.2.0) runs the two AI nutrition tasks through ai.run;
+# nutrition.ai_worker (4.2.0, Task 4) decides when (ai.available) and calls
+# ai_fill: app's recipe POST and PATCH mark the recipe pending and kick it,
+# and the canary drives the pass right after those routes (run_once).
+# gunicorn.conf (4.2.0, Task 4) is the gunicorn settings file: its worker
+# hooks start and stop the ai_worker thread in the serving process; it
+# defines no route and sends nothing itself.
 # Because app is the root, a module that imports app to reach the AI layer
 # (e.g. a future jobs.py calling _translate_recipe_in_background) is not
 # listed here: such an entry point outside the app needs its own review,
 # since the canary covers registered tasks and app routes and hooks only.
 AI_GATEWAYS = frozenset({"app", "recipes.ai_import", "i18n.translate",
-                         "scripts.smoke-api", "scripts.check-ai-provider"})
+                         "scripts.smoke-api", "scripts.check-ai-provider",
+                         "nutrition.ai_fill", "nutrition.ai_worker", "gunicorn.conf"})
 
 # Every app.py route that reaches the AI layer; the canary drives each.
 DRIVEN_ROUTES = frozenset({
     ("POST", "/api/recipes/generate"),
     ("POST", "/api/recipes/from-url"),
-    ("POST", "/api/recipes"),                       # background translation
-    ("PATCH", "/api/recipes/<int:rid>"),            # background translation
+    ("POST", "/api/recipes"),                       # background translation,
+    ("PATCH", "/api/recipes/<int:rid>"),            # AI nutrition pass (4.2.0)
+    # 4.2.0, Task 5: the recipe page asks ai.available (sends nothing); the
+    # edit review applies the save's carry-over (nutrition.ai_fill, sends
+    # nothing); Recalculate marks the recipe pending and kicks its pass.
+    ("GET", "/api/recipes/<int:rid>"),
+    ("POST", "/api/nutrition/ingredients/preview"),
+    ("POST", "/api/recipes/<int:rid>/nutrition/recalculate"),
     ("GET", "/api/ai/status"),
     ("GET", "/api/ai/usage"),
     ("GET", "/api/ai/providers"),
@@ -521,6 +539,7 @@ SENDING_ROUTES = frozenset({
     ("POST", "/api/recipes/from-url"),
     ("POST", "/api/recipes"),
     ("PATCH", "/api/recipes/<int:rid>"),
+    ("POST", "/api/recipes/<int:rid>/nutrition/recalculate"),
     ("POST", "/api/ai/providers/<int:provider_id>/test"),
 })
 
@@ -1193,6 +1212,14 @@ GENERIC_MANIFEST = {
     "recipe_generate": {"role": "quality",
                         "inputs": {"request": TYPED},
                         "needs": (), "daily_cap": 5},
+    # 4.2.0, AI nutrition matching: recipe content only.
+    "ingredient_normalize": {"role": "fast",
+                             "inputs": {"servings": RECIPE_CONTENT,
+                                        "lines": RECIPE_CONTENT},
+                             "needs": (), "daily_cap": UNLIMITED},
+    "nutrition_estimate": {"role": "fast",
+                           "inputs": {"foods": RECIPE_CONTENT},
+                           "needs": (), "daily_cap": UNLIMITED},
 }
 
 
@@ -1248,10 +1275,16 @@ HOUSEHOLD_TABLES = frozenset({
 # "recipe content: title, ingredient lines, steps, cuisine, times" may go to
 # any eligible provider). These columns carry GENERIC_MARKER, which may
 # reach a hosted provider. Every other column of these tables (notes,
-# servings, equipment, cook counts, dates, nutrition, source URL) is
-# household and carries its own sentinel (review #22b: servings,
-# equipment_json and nutrition are classed household, conservatively).
-# Never move `recipes` wholesale to NON_HOUSEHOLD_TABLES.
+# equipment, cook counts, dates, nutrition, source URL) is household and
+# carries its own sentinel (review #22b: equipment_json and nutrition are
+# classed household, conservatively). Never move `recipes` wholesale to
+# NON_HOUSEHOLD_TABLES.
+# recipes.servings was household under review #22b only because no generic
+# task sent it. Since 4.2.0 it is recipe content: how many portions the
+# recipe's ingredient lines make, part of the recipe as written (owner-
+# approved AI nutrition design, 2026-12-22), and ingredient_normalize sends
+# it with the lines (nutrition/ai_fill.py). Its value here is a plain
+# number, not a sentinel.
 GENERIC_MARKER = "zqplainrecipe"
 GENERIC_COLUMNS = {
     "recipes": {
@@ -1260,6 +1293,7 @@ GENERIC_COLUMNS = {
         "cuisine": GENERIC_MARKER,
         "total_time_min": 25,
         "active_time_min": 10,
+        "servings": 2,  # recipe content since 4.2.0 (the reason above)
     },
     "recipe_ingredients": {  # one ingredient line: quantity, unit, name
         "display_name": f"{GENERIC_MARKER} squash",
@@ -1308,6 +1342,8 @@ NO_SENTINEL = {
     ("recipe_ingredients", "optional"): (0, _FLAG),
     ("recipe_ingredients", "nutrition_source"): ("manual", _ENUM),
     ("recipe_ingredients", "nutrition_confidence"): ("high", _ENUM),
+    ("recipe_ingredients", "grams_estimated"): (0, _FLAG),
+    ("recipe_ingredients", "nutrition_picked"): (0, _FLAG),
     ("recipe_feedback", "rating"): (4, _ENUM),
     ("recipe_feedback", "preference"): ("make_again", _ENUM),
     ("recipe_feedback", "updated_at"): (DAY, _DATE),
@@ -1699,6 +1735,37 @@ def translated(user: str) -> list[str]:
     return [f"voce {i}" for i in range(len(terms))]
 
 
+def listed(user: str) -> list:
+    """The JSON array on the last line of a list task's user text (the
+    numbered ingredient lines, the numbered foods)."""
+    return json.loads(user.rsplit("\n", 1)[1])
+
+
+def normalized(user: str) -> list[dict]:
+    """A valid ingredient_normalize reply: one item per line, numbered."""
+    return [{"line": entry["line"], "food_en": "chickpeas, mature seeds, raw",
+             "grams": 100, "grams_estimated": False} for entry in listed(user)]
+
+
+def estimated(user: str) -> list[dict]:
+    """A valid nutrition_estimate reply: one item per food, numbered."""
+    return [{"item": entry["item"], "kcal": 120, "protein_g": 7, "carbs_g": 20,
+             "fat_g": 2, "fiber_g": 6} for entry in listed(user)]
+
+
+# The generic tasks whose reply is a root array (wrapped as {"result": ...}
+# on an OpenAI-compatible json_schema rung), with their fake replies.
+ARRAY_REPLIES = {"translate_terms": translated, "ingredient_normalize": normalized,
+                 "nutrition_estimate": estimated}
+
+
+def array_task(schema: dict) -> str:
+    """Which list task a Gemini responseSchema (type ARRAY) belongs to."""
+    props = schema["items"].get("properties", {})
+    return ("ingredient_normalize" if "food_en" in props
+            else "nutrition_estimate" if "kcal" in props else "translate_terms")
+
+
 class HostedGemini:
     """A hosted stand-in: records every request (URL, headers, body) and
     answers a valid reply for each task, as Gemini (countTokens: a pass) or,
@@ -1723,8 +1790,9 @@ class HostedGemini:
         if request.url.path.endswith("/chat/completions"):
             return self.chat(json.loads(body))
         payload = json.loads(body)
-        if payload["generationConfig"]["responseSchema"]["type"] == "ARRAY":
-            value = translated(payload["contents"][0]["parts"][0]["text"])
+        schema = payload["generationConfig"]["responseSchema"]
+        if schema["type"] == "ARRAY":
+            value = ARRAY_REPLIES[array_task(schema)](payload["contents"][0]["parts"][0]["text"])
         else:
             value = GENERATED
         return streamed(200, {
@@ -1737,8 +1805,8 @@ class HostedGemini:
     @staticmethod
     def chat(payload: dict) -> httpx.Response:
         schema = payload["response_format"]["json_schema"]
-        if schema["name"] == "translate_terms":  # its root array is wrapped
-            value = {"result": translated(payload["messages"][-1]["content"])}
+        if schema["name"] in ARRAY_REPLIES:  # its root array is wrapped
+            value = {"result": ARRAY_REPLIES[schema["name"]](payload["messages"][-1]["content"])}
         else:
             value = GENERATED
         return streamed(200, {
@@ -1763,6 +1831,9 @@ SAMPLE_INPUTS = {
     "recipe_import_page": {"page_text": "Chickpea stew\nServes 2\n400 g chickpeas\n"
                                        "200 g baby spinach\nSimmer for 20 minutes."},
     "translate_terms": {"terms": ["chickpea stew", "baby spinach leaves"]},
+    "ingredient_normalize": {"servings": "2",
+                             "lines": ["400 g ceci lessati", "spinaci novelli q.b."]},
+    "nutrition_estimate": {"foods": ["chickpeas, mature seeds, raw", "spinach, raw"]},
 }
 
 
@@ -1772,10 +1843,13 @@ class RouteDriver:
     `client`, `headers`, `requests_made()` and `label(name)` (a context
     manager naming the requests a route makes)."""
 
-    def drive(self, method: str, path: str, body=None, expect: int = 200):
+    def drive(self, method: str, path: str, body=None, expect: int = 200,
+              worker: bool = False):
         """One request through the test client; background threads it
-        starts are joined; the requests it caused are counted against its
-        route in self.driven."""
+        starts are joined; `worker`: then the AI nutrition worker's next
+        pass (ai_worker.run_once: the recipe the save kicked), as the
+        serving process's worker thread would run it; the requests all of
+        this caused are counted against its route in self.driven."""
         rule, _ = self.url_adapter.match(path, method=method, return_rule=True)
         before = self.requests_made()
         _JoinedThread.started = []
@@ -1786,6 +1860,17 @@ class RouteDriver:
             for t in _JoinedThread.started:
                 t.join(timeout=30)
                 self.assertFalse(t.is_alive())
+            if worker:
+                self.worker_results.append(ai_worker.run_once())
+        # A route that kicks the AI nutrition worker must be driven with
+        # worker=True, so its pass is sent (and checked) under its label.
+        # (Not run_once after every route: in LocalCanary the normal loop
+        # would then process the seeded pending recipes under whatever
+        # route came first, and the counts of the routes that send nothing
+        # would no longer be zero.)
+        self.assertFalse(ai_worker._front,
+                         f"{method} {rule.rule} kicked the AI nutrition worker: "
+                         "drive it with worker=True")
         self.assertEqual(response.status_code, expect,
                          f"{method} {path}: {response.get_data(as_text=True)[:300]}")
         key = (method, rule.rule)
@@ -1801,6 +1886,7 @@ class RouteDriver:
         `test_id` is the provider whose manual Test is run."""
         self.url_adapter = flask_app.url_map.bind("localhost")
         self.driven: dict[tuple[str, str], int] = {}
+        self.worker_results: list = []
         # Generation (recipe_generate).
         proposal = self.drive("POST", "/api/recipes/generate",
                               {"prompt": SAMPLE_INPUTS["recipe_generate"]["request"]})["proposal"]
@@ -1815,17 +1901,30 @@ class RouteDriver:
         # The translation path (translate_terms), in a background thread:
         # a new recipe, and an ingredient change of the seeded one, whose
         # untranslated title (generic, §3.3) is sent while its notes and
-        # other household columns are not.
+        # other household columns are not. Each save is followed by the AI
+        # nutrition pass it kicked (ingredient_normalize, then
+        # nutrition_estimate: no line has an exact name in the canary's
+        # dataset), sending the lines and the servings (recipe content);
+        # the seeded recipe's counters hold sentinels until the save resets
+        # them.
         self.drive("POST", "/api/recipes", {
             "name": "Charred kabocha bowl",
             "ingredients": ["300 g charred kabocha wedges"],
             "steps": ["Roast the squash."],
             "accept_incomplete_nutrition": True,
-        }, expect=201)
+        }, expect=201, worker=True)
         self.drive("PATCH", "/api/recipes/1", {
             "ingredients": ["2 roasted leek halves"],
             "accept_incomplete_nutrition": True,
-        })
+        }, worker=True)
+        # The recipe page and the edit review send nothing (4.2.0, Task 5);
+        # Recalculate is followed by its forced pass, which sends the lines
+        # again.
+        self.drive("GET", "/api/recipes/1")
+        self.drive("POST", "/api/nutrition/ingredients/preview", {
+            "ingredients": ["2 roasted leek halves"], "recipe_id": 1})
+        self.drive("POST", "/api/recipes/1/nutrition/recalculate", {},
+                   expect=202, worker=True)
         # Status, activity, providers, a provider change, the manual tests.
         for path in ("/api/ai/status", "/api/ai/usage", "/api/ai/providers"):
             self.drive("GET", path)
@@ -1861,6 +1960,41 @@ class RouteDriver:
                     self.assertEqual(self.driven[route], 0)
 
 
+# The canary's nutrition dataset (the bootstrap schema): no row has the
+# exact name the canary's ingredient_normalize answers ("chickpeas, mature
+# seeds, raw", HostedGemini), so the pass also runs nutrition_estimate.
+# Invented rows.
+CANARY_DATASET = (
+    ("usda:leeks", "Leeks, raw", 61.0, 1.5, 14.2, 0.3, 1.8, "usda"),
+    ("usda:chickpeas-canned", "Chickpeas, canned, drained", 139.0, 7.0, 22.5, 2.6,
+     6.4, "usda"),
+)
+
+
+def use_canary_dataset(case: unittest.TestCase) -> None:
+    """A nutrition.db for the case, and a clean AI nutrition worker."""
+    directory = tempfile.TemporaryDirectory()
+    case.addCleanup(directory.cleanup)
+    path = Path(directory.name) / "nutrition.db"
+    connection = sqlite3.connect(path)
+    try:
+        connection.executescript(bootstrap.SCHEMA)
+        connection.executemany(
+            "INSERT INTO ingredients (key, name, category, kcal_100g, protein_100g, "
+            "carbs_100g, fat_100g, fiber_100g, source) "
+            "VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?)", CANARY_DATASET)
+        connection.commit()
+    finally:
+        connection.close()
+    resolve.close_thread_conn()
+    case.addCleanup(resolve.close_thread_conn)
+    patcher = mock.patch.object(config, "NUTRITION_DB", str(path))
+    patcher.start()
+    case.addCleanup(patcher.stop)
+    ai_worker.reset()
+    case.addCleanup(ai_worker.reset)
+
+
 class Canary(RouteDriver, unittest.TestCase):
     """A database with sentinels in every household column, Gemini keyed
     and reachable only through `self.hosted` (every httpx client of the
@@ -1868,6 +2002,7 @@ class Canary(RouteDriver, unittest.TestCase):
 
     def setUp(self):
         reset_database()
+        use_canary_dataset(self)
         self.addCleanup(db.close_thread_conn)
         app_settings.set_env({"GEMINI_API_KEY": KEY})
         self.addCleanup(app_settings.set_env, {"GEMINI_API_KEY": ""})
@@ -2025,7 +2160,13 @@ class Canary(RouteDriver, unittest.TestCase):
     def test_ai_routes_send_no_household_data(self):
         gemini = next(p for p in store.providers(enabled_only=False) if p.kind == "gemini")
         self.drive_every_ai_route(gemini.id)
+        # Every generic task ran through a route, the nutrition pass of
+        # both saves and of Recalculate included.
         self.assertEqual(self.ok_tasks(), self.generic_tasks())
+        self.assertEqual(self.worker_results, ["done", "done", "done"])
+        self.assertEqual([tuple(r) for r in db._conn().execute(
+            "SELECT nutrition_source, nutrition_basis FROM recipe_ingredients "
+            "WHERE recipe_id = 1")], [("ai", "ai_estimate")])
         bodies = "\n".join(s.text() for s in self.hosted.sent)
         self.assertIn("Charred kabocha bowl", bodies)  # the recorder saw them
         self.assertIn(f"{GENERIC_MARKER} squash soup", bodies)  # generic: allowed
@@ -2054,6 +2195,7 @@ class Canary(RouteDriver, unittest.TestCase):
                                  ("openai_compat", "hosted"))
         self.url_adapter = flask_app.url_map.bind("localhost")
         self.driven = {}
+        self.worker_results = []
         proposal = self.drive("POST", "/api/recipes/generate",
                               {"prompt": SAMPLE_INPUTS["recipe_generate"]["request"]})["proposal"]
         self.assertEqual(proposal["name"], GENERATED["name"])
@@ -2064,9 +2206,14 @@ class Canary(RouteDriver, unittest.TestCase):
                                        {"url": "https://recipes.example/chickpea-stew"})["used_llm"])
         self.drive("POST", "/api/recipes", {
             "name": "Charred kabocha bowl", "ingredients": ["300 g charred kabocha wedges"],
-            "steps": ["Roast the squash."], "accept_incomplete_nutrition": True}, expect=201)
+            "steps": ["Roast the squash."], "accept_incomplete_nutrition": True},
+            expect=201, worker=True)
         self.drive("PATCH", "/api/recipes/1", {
-            "ingredients": ["2 roasted leek halves"], "accept_incomplete_nutrition": True})
+            "ingredients": ["2 roasted leek halves"], "accept_incomplete_nutrition": True},
+            worker=True)
+        self.drive("POST", "/api/recipes/1/nutrition/recalculate", {},
+                   expect=202, worker=True)
+        self.assertEqual(self.worker_results, ["done", "done", "done"])
         self.assertTrue(self.drive("POST", f"/api/ai/providers/{compat.id}/test", {})["ok"])
         for route in SENDING_ROUTES:
             with self.subTest(route=route):
@@ -2173,8 +2320,8 @@ def pantry_rows(user: str) -> int:
 def canary_value(name: str | None, user: str):
     """A valid reply for the task named `name` (None: a recipe). The
     household self-test (R3.4) gets the true count of its pantry list."""
-    if name == "translate_terms":
-        return translated(user)
+    if name in ARRAY_REPLIES:
+        return ARRAY_REPLIES[name](user)
     if name == CANARY_TASK:
         return CANARY_ANSWER
     if name == R.SELF_TEST_TASK:
@@ -2196,11 +2343,11 @@ def canary_answer(written: bytes) -> bytes:
     if path.endswith("/chat/completions"):
         name = ((payload.get("response_format") or {}).get("json_schema") or {}).get("name")
         value = canary_value(name, payload["messages"][-1]["content"])
-        if name == "translate_terms":
+        if name in ARRAY_REPLIES:
             value = {"result": value}  # a root array is wrapped
         return http_reply(200, chat(json.dumps(value)))
     schema = payload["generationConfig"]["responseSchema"]
-    name = ("translate_terms" if schema["type"] == "ARRAY"
+    name = (array_task(schema) if schema["type"] == "ARRAY"
             else CANARY_TASK if "answer" in schema.get("properties", {})
             else R.SELF_TEST_TASK if "count" in schema.get("properties", {}) else None)
     return http_reply(200, gem(json.dumps(canary_value(
@@ -2287,6 +2434,7 @@ class LocalCanary(RouteDriver, unittest.TestCase):
 
     def setUp(self):
         reset_database()
+        use_canary_dataset(self)
         self.addCleanup(db.close_thread_conn)
         limiter.reset()
         self.addCleanup(limiter.reset)
@@ -2537,6 +2685,9 @@ class LocalCanary(RouteDriver, unittest.TestCase):
                 self.assertEqual(ai.run(task.name, **SAMPLE_INPUTS[task.name]).privacy,
                                  GENERIC)
         self.drive_every_ai_route(ids["gemini"])
+        self.assertEqual(self.worker_results, ["done", "done", "done"],
+                         "the worker passes after POST, PATCH and Recalculate sent "
+                         "nothing: vacuous")
 
         generic_streams = self.streams(GENERIC)
         self.assertTrue(generic_streams, "the canary sent nothing: vacuous")

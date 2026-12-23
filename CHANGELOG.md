@@ -3,6 +3,142 @@
 All notable changes are documented here. The project follows semantic
 versioning from the first public release.
 
+## 4.2.0 - 2026-12-23
+
+### Added
+
+- **AI nutrition for recipe ingredients.** After a recipe is saved, an AI
+  pass in the background fills the nutrition of its ingredient lines, every
+  line except those you typed or picked (see Changed). The AI names each
+  ingredient's base food in English and its grams, and the numbers come
+  from the nutrition index whenever an entry fits: a USDA entry with exactly
+  that name, else the USDA entry closest to the AI's own estimate, else an
+  Open Food Facts entry with exactly that name that is also close to it.
+  Only when no entry is close enough are the AI's own values stored,
+  labelled "AI estimate" with low confidence. Save answers at once and
+  never waits for the AI. Reopen the recipe to see the values.
+- **Missing amounts are estimated for nutrition only.** A line with no
+  amount ("salt to taste", "q.b.", or just a name) gets a typical amount for
+  the recipe's servings, shown as "≈ 110 g (estimate)". The line's quantity
+  and unit stay as you wrote them, so the pantry and the shopping list never
+  use an estimated amount.
+- **Every existing recipe is filled once.** The upgrade marks every recipe
+  that is not archived as waiting for the AI pass. That backlog, and every
+  retry, runs only on a private provider (an AI server at a private
+  address), never on an internet provider (see Security). The totals shown
+  for planned and cooked meals and for prepared batches follow a recipe's
+  new values, as they already did after an edit.
+- **Where each number came from.** Each ingredient on the recipe page shows
+  "USDA", "Open Food Facts", "AI estimate" or "Manual", the name of the
+  dataset entry the AI pass matched (so a wrong match can be seen and
+  corrected with the picker), and the estimated amount when there is one.
+- **Recalculate nutrition with AI.** A button on the recipe page, and
+  `POST /api/recipes/<id>/nutrition/recalculate` (10 an hour), run the pass
+  again over every line it may fill. It answers `202` at once with
+  `{"pending": true, "ai_ready": ...}`.
+- **Status on the recipe page.** While a recipe waits and an AI server on
+  your network can complete it, the page says "Nutrition is being completed
+  by AI."; after 3 failed passes it says the pass will be tried again. With
+  only an internet provider it shows "Not filled yet. Recalculate to
+  complete it with AI." instead.
+- Two general AI tasks, `ingredient_normalize` ("Ingredient matching" in
+  Settings) and `nutrition_estimate` ("Nutrition estimates"). They send
+  recipe content only: the servings, the ingredient lines and the English
+  food names. Neither has a task cap; each is bounded by the provider's cap
+  for the fast model.
+
+### Changed
+
+- **Values you type and entries you pick are kept.** The AI pass never
+  touches a line with values you typed (`user`, or `manual` with values) or
+  a line whose dataset entry you picked in the ingredient review. A pick is
+  now stored (`nutrition_picked`) and survives every save that leaves its
+  line unchanged, the raw-text view of the edit form included. Changing
+  that line's name, amount or unit makes it a new line and drops the pick,
+  so pick the entry again after such a change. Picks made before 4.2.0 were
+  not recorded: 4.1.x stored a picked entry exactly like an automatic
+  match, so the first pass after the upgrade treats those lines like any
+  other and may replace the entry. Values you typed are kept. Pick the
+  entry again where the new match is wrong; a pick made in 4.2.0 is
+  recorded.
+- **An unchanged save keeps what the AI filled.** Saving the edit form
+  without changing a line keeps that line's AI values, its pick or your
+  typed values. A line you change is resolved as before and filled again by
+  the next pass.
+- **Ingredient badges show the source.** On the recipe page the badge of
+  each counted ingredient is now the source alone ("USDA", "Open Food
+  Facts", "AI estimate", "Manual", or "No source"); the confidence stays in
+  the badge's colour and tooltip. Values you typed, shown as "Reviewed"
+  before, are now "Manual". In the edit form's review a `manual` line with
+  values is "Manual" instead of "Unmatched". This applies with or without
+  AI.
+- The edit form's ingredient review shows the stored values and badges of
+  the lines you did not change, so lines the AI already filled are counted
+  and do not ask for "Save with gaps".
+- `GET /api/recipes/<id>` adds `nutrition_ai` (`pending`, `retrying`,
+  `completes_in_background`, `can_recalculate`) and, per ingredient,
+  `nutrition_match_name` and the new provenance columns.
+  `POST /api/nutrition/ingredients/preview` takes an optional `recipe_id`.
+- A request can no longer store its own values labelled as filled by the
+  AI: a `nutrition_basis` starting with `ai_` is replaced, and
+  `nutrition_source: "ai"` with values is stored as `user`, as any source
+  other than `usda` or `off` was. Only an unchanged line keeps an AI label
+  it already had.
+- The service worker cache moves to `king-static-v18`.
+
+### Fixed
+
+- **An unchanged save no longer clears typed nutrition values.** The edit
+  form resolves its lines again before saving, so a line with values you
+  had typed came back with the dataset's values, or none, even when you
+  had not changed it. This was wrong before 4.2.0 too. The values are now
+  kept unless you send different ones.
+
+### Security
+
+- SECURITY.md "AI Provider Privacy" lists what the two nutrition tasks send:
+  a recipe's servings and ingredient lines, and the English food names the
+  AI returned; never the recipe name, its steps or household data. An
+  internet provider can receive them only in the pass right after a save
+  that includes the ingredients (a new recipe, or an edit that sends its
+  ingredient list) or after Recalculate, and only if it is enabled. The
+  backlog and the retries use only private providers. To keep recipe lines
+  off internet providers, disable them. Private means the address only: a
+  private provider that forwards requests, such as a gateway in front of an
+  internet model, passes the lines on.
+- AI stays optional. With no AI set up nothing fails: Save is unchanged,
+  recipes simply stay waiting, and the recipe page shows no AI note or
+  button.
+
+### Developer-facing
+
+- `ai.run(task, allow_hosted=False, ...)` and
+  `ai.available(task, allow_hosted=False)` drop every hosted provider from
+  the candidates; with none left the run ends `not_configured` and sends
+  nothing. No task input may be named `allow_hosted`.
+- `nutrition/ai_fill.py` is the fill pass and the save's carry-over
+  (`keep_provenance`); `nutrition/ai_worker.py` is the background worker.
+  `gunicorn.conf.py` starts the worker thread in the Gunicorn worker
+  process only, so the tests and `scripts/smoke-api.py` run no thread.
+- `scripts/check-ai-provider.py` has golden samples for both tasks, with
+  Italian ingredient lines.
+- The suite has 1620 tests.
+
+### Migration
+
+- SQLite schema version `10`. `recipe_ingredients` gains `nutrition_key`,
+  `nutrition_grams`, `grams_estimated` and `nutrition_picked`, and its
+  `nutrition_source` check accepts `ai`; the table is rebuilt with every
+  row, id and value unchanged. `recipes` gains `nutrition_ai_pending_at`,
+  `nutrition_ai_done_at`, `nutrition_ai_attempted_at`,
+  `nutrition_ai_attempts` and `nutrition_ai_error`, and every recipe that
+  is not archived is marked pending. The usual
+  `data.db.pre-v9-to-v10.<timestamp>` backup is written before it runs.
+- Rollback: 4.1.x refuses a version 10 database, so going back needs the
+  stopped backup taken before the deploy.
+- The first page load after the upgrade may still run the previous
+  release's cached JavaScript; reload once.
+
 ## 4.1.1 - 2026-12-22
 
 ### Fixed
