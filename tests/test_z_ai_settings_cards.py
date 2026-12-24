@@ -576,8 +576,15 @@ class PagesAndScriptsTests(unittest.TestCase):
         self.assertIn("king.NETWORK_ERROR", app_js)
         self.assertNotRegex(app_js, r"new Error\([^)]*`HTTP \$\{")
 
+    def test_the_card_has_the_nutrition_model_field(self):
+        js = source("static/js/settings.js")
+        self.assertIn('dataset: { field: "nutrition_model" }', js)
+        self.assertIn("payload.nutrition_model = nutritionModel.value.trim() || null;", js)
+        self.assertIn('p.kind !== "gemini" && p.locality !== "hosted"', js)
+        self.assertRegex(js, r'AI_NUTRITION_MODEL_HINT =\s*"[^;]*Press Test after changing it')
+
     def test_the_service_worker_cache_is_bumped(self):
-        self.assertRegex(source("static/sw.js"), r'^const CACHE = "king-static-v18";')
+        self.assertRegex(source("static/sw.js"), r'^const CACHE = "king-static-v19";')
 
 
 if __name__ == "__main__":

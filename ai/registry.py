@@ -18,6 +18,7 @@ and passes declared inputs. A task is declared once, in `ai/tasks/*.py`:
         daily_cap=5,                           # or UNLIMITED; no default
         cap_shared_with=("recipe_generate_local",),  # one count, optional
         interactive=True,
+        model_setting=None,                    # or "nutrition" (role fast only)
     ))
 
 Registration rejects (RegistrationError), so a bad declaration fails at
@@ -40,6 +41,9 @@ import time and in the tests:
   Decision 3); a need not in NEEDS, or one with a parameter whose "text"
   input the task does not declare;
 - a declaration that carries a `context` (set per attempt only);
+- a `model_setting` other than None or a member of MODEL_SETTINGS, or
+  "nutrition" on a task whose role is not "fast" (the provider's nutrition
+  model replaces its fast model only, 4.3.0);
 - a missing builder, role, token limit or timeouts outside the 90 s total
   budget (Decision 11); a duplicate name.
 The declaration is first copied read-only (each mapping read once); that
@@ -97,6 +101,7 @@ __all__ = [
     "MAX_TOTAL_TIMEOUT_S",
     "MIN_ATTEMPT_S",
     "MIN_TOTAL_TIMEOUT_S",
+    "MODEL_SETTINGS",
     "NEEDS",
     "ORIGINS",
     "PERSONAL",
@@ -133,6 +138,11 @@ PERSONAL = "personal"  # confirmed local providers only (§3.3)
 PRIVACY_CLASSES = frozenset({GENERIC, PERSONAL})
 
 ROLES = frozenset({"fast", "quality", "vision"})
+
+# The provider settings a task may ask the router to use in place of its
+# role's model (Task.model_setting, 4.3.0): "nutrition" is a private
+# provider's optional nutrition model, used instead of its fast model.
+MODEL_SETTINGS = frozenset({"nutrition"})
 
 # Decision 11 / Step 0: no task's total budget exceeds 90 s.
 MAX_TOTAL_TIMEOUT_S = 90
@@ -240,6 +250,7 @@ CHECK_REASONS = frozenset({
     "markup",             # '<' or '>' in a value that is never markup
     "incomplete",         # a required part (ingredients, steps) is empty
     "too_long",           # longer than the task's limit once normalised
+    "too_few_answers",    # nutrition_pick: fewer than half of the foods answered
 })
 
 
@@ -321,6 +332,11 @@ class Task:
     # and has the same daily_cap (Registry.register).
     cap_shared_with: tuple[str, ...] = ()
     interactive: bool = True
+    # None, or a member of MODEL_SETTINGS: "nutrition" asks the router for
+    # the provider's nutrition model in place of its fast model (role
+    # "fast" only), when the provider is private and has one set; there is
+    # no fallback from that model to the fast one.
+    model_setting: str | None = None
 
     @property
     def cap_tasks(self) -> tuple[str, ...]:
@@ -608,6 +624,12 @@ def validate_task(task: Any) -> None:
         raise RegistrationError(f"{where}: a shared count needs a daily_cap")
     if type(task.interactive) is not bool:
         raise RegistrationError(f"{where}: interactive must be True or False")
+    if task.model_setting is not None:
+        if not isinstance(task.model_setting, str) or task.model_setting not in MODEL_SETTINGS:
+            raise RegistrationError(
+                f"{where}: model_setting must be None or one of {sorted(MODEL_SETTINGS)}")
+        if task.model_setting == "nutrition" and task.role != "fast":
+            raise RegistrationError(f'{where}: model_setting "nutrition" needs role "fast"')
 
 
 # ------------------------------------------------------------------ registry

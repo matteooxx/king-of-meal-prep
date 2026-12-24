@@ -3,6 +3,114 @@
 All notable changes are documented here. The project follows semantic
 versioning from the first public release.
 
+## 4.3.0 - 2026-12-24
+
+### Added
+
+- **A nutrition model per private provider.** A provider at a private
+  address can have one optional "nutrition model" (Settings > AI providers,
+  `nutrition_model` in the provider API). The three nutrition tasks
+  (`ingredient_normalize`, `nutrition_pick`, `nutrition_estimate`) use it in
+  place of that provider's fast model; every other task keeps using the
+  fast model. Empty: the fast model, as before. There is no fallback from
+  the nutrition model to the fast model, and a provider with no fast model
+  is still not offered the nutrition tasks. A hosted provider (Gemini
+  included) cannot have one: the store refuses it, and refuses moving a
+  provider that has one to a hosted address. The provider Test probes the
+  nutrition model with the other models. The name is kept in `settings_kv`
+  (`ai_provider_<id>_nutrition_model`), is part of a full backup and is left
+  out of the portable export, like the provider's context figure.
+- **A third nutrition task, `nutrition_pick` ("Food table matching" in
+  Settings).** For each food that has no USDA entry of exactly that name,
+  the app builds a numbered list of up to 15 USDA entries by name and state
+  and the AI answers one entry number per food (0: none of them). It sends
+  recipe content only: the English food names the AI returned and the names
+  of the entries of the public USDA table (each cut to 80 characters), at
+  most 5 foods a call. It is a general task of the fast role with no task
+  cap, like the other two. A reply is read by the food number it names; a
+  food it does not answer clearly goes to the estimate; a reply that
+  answers fewer than half of the foods is invalid (`check_too_few_answers`
+  in AI activity) and the pass fails and is retried like any failed pass.
+
+### Changed
+
+- **Matching order of the AI nutrition pass.** After the AI names each line:
+  (1) a USDA entry with exactly that name is taken as it is (basis
+  `ai_mapped_exact_name`); (2) every other food with an option list goes to
+  `nutrition_pick`, and the entry picked is taken (basis
+  `ai_mapped_by_name`, confidence `medium`, `low` when the grams are
+  estimated); (3) only the foods left (entry 0, no clear answer, or no
+  options) get an AI estimate, then an Open Food Facts entry with exactly
+  that name when it is close to the estimate, else the estimate itself,
+  labelled "AI estimate" with low confidence. The estimate is no longer
+  used to check a pick, and `ai_mapped_checked` is no longer written. A
+  line that 4.2.0 stored with that basis keeps it and is shown as before;
+  "Recalculate nutrition with AI" redoes it in the new order.
+- **Spoons, glasses and cups of a food with a known density.** When a line's
+  unit (or, with no unit, the first word of its name) is a household measure
+  (cucchiaio, cucchiaino, bicchiere, tazza, glass, tsp, tbsp, cup and their
+  plurals) and the English name has a known density (olive oil, sugar,
+  flour, milk, honey, ...), the grams are computed in code (quantity x
+  millilitres x density) and stored unrounded, instead of the AI's guess;
+  they count as known grams. A spoon of a food without a known density
+  still uses the AI's grams.
+- **Batch sizes.** `ingredient_normalize` takes 6 lines a call (was 12),
+  `nutrition_estimate` 6 foods (was 10), `nutrition_pick` 5 foods.
+- **Three sentences in the `ingredient_normalize` prompt**: a grain, pasta,
+  rice, couscous, flour or dried legume with no word that implies a state
+  is the dry, uncooked product; a pasta shape is named "pasta" ("pasta,
+  dry", or "pasta, cooked" when the line says cooked); for a count of
+  pieces the AI gives the typical weight of that many pieces, never the
+  count. The longer prompt raises the smallest context window a hosted
+  Gemini provider may declare from 2821 to 2875 tokens; the floor for an
+  OpenAI-compatible server (1520) and a private provider's 4096 default are
+  unchanged. Upgrading: a Gemini provider saved with a context figure from
+  2821 to 2874 has to raise or clear it before its card saves again (the
+  error names the minimum).
+- Settings: the card of a private provider has the nutrition model field,
+  and the task list shows "Food table matching". The service worker cache
+  moves to `king-static-v19`.
+
+### Upgrade
+
+- The schema stays 10: no migration. From 4.1.1 the 9 to 10 migration of
+  4.2.0 applies, as described there.
+- Rollback needs the stopped backup taken before the upgrade: 4.1.1
+  refuses schema 10.
+
+### Security
+
+- SECURITY.md "AI Nutrition" lists what `nutrition_pick` sends (the English
+  food names the AI returned and names of entries of the public USDA table)
+  and where the nutrition model is kept. The nutrition model exists only on
+  a private provider.
+- AI stays optional. With no AI set up nothing fails and nothing is
+  written.
+
+### Known limits
+
+- A food the USDA table lacks (speck, prosciutto crudo) gets the nearest
+  relative or the AI's estimate; the same for a food stored under a
+  spelling the word search misses (soy milk against "Soymilk").
+- The AI can pick a wrong entry while a right one is on the list; the pick
+  is stored with medium confidence and nothing compares it with an
+  estimate.
+- An invented or unknown food is "translated" by the AI into something
+  plausible and matched with medium confidence.
+- Grams of pieces ("2 carote") and of a spoon of a food with no known
+  density are the AI's guess. A known density can still be wrong for a
+  processed form (whipped cream, cooked pasta by the cup, powdered sugar).
+- The same line can end on another entry when its recipe has other lines:
+  the AI answers several foods per call and its answers move with their
+  neighbours.
+- Without a nutrition model the three tasks run on the provider's fast
+  model, which with a small model is clearly less accurate.
+- A mistyped nutrition model that is saved and not tested stops every AI
+  feature on that provider at the first nutrition call, until it is
+  corrected or a Test passes. Press Test after changing it.
+- While a nutrition pass runs, other AI features on the same gateway may
+  answer "busy": the nutrition model shares the gateway's request slot.
+
 ## 4.2.0 - 2026-12-23
 
 ### Added

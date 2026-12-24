@@ -17,6 +17,9 @@ Public surface:
   known_grams(quantity, unit, name) -> float | None   grams without a guess
   food_en_exact / food_en_candidates / food_en_off_exact / closest_food
       the AI fill pass's dataset matching (nutrition/ai_fill.py)
+  food_en_options(name) -> list[Row]   the numbered option list the AI picks from
+  household_grams(quantity, unit, name, food_en) -> float | None
+      spoon/glass/cup grams with a known density (HOUSEHOLD_ML, food_en_density)
 """
 from __future__ import annotations
 
@@ -26,6 +29,8 @@ import os
 import re
 import sqlite3
 from dataclasses import dataclass, field
+from itertools import combinations
+from types import MappingProxyType
 from typing import Optional
 
 import config
@@ -350,6 +355,11 @@ def _lookup_name(name: str) -> Optional[tuple[sqlite3.Row, str]]:
 # related row or fall back to the labelled estimate. Irregular plurals
 # (leaf/leaves, half/halves) and fry/fries, dry/dries do not match: such a
 # food ends as the labelled estimate.
+# food_en_options builds the list the pick task shows the model: the entries
+# of the largest word subset that finds any, then up to FOOD_EN_EXTRA_MAX
+# entries named after the food from smaller subsets (in the state the name
+# says), usable numbers only; the caller cuts it to 15. It lets sqlite3.Error
+# through like food_en_candidates.
 
 _HAS_NUMBERS = ("kcal_100g IS NOT NULL AND protein_100g IS NOT NULL "
                 "AND carbs_100g IS NOT NULL AND fat_100g IS NOT NULL")
@@ -514,6 +524,122 @@ def food_en_candidates(name: str) -> list[sqlite3.Row]:
     return found
 
 
+# Option list (the pick task). The rules below were fixed by measurement on a
+# prototype (evaluation round 6): changing one needs a new measurement.
+FOOD_EN_PROCESSED = frozenset({
+    "cooked", "boiled", "roasted", "baked", "fried", "grilled", "steamed", "stewed",
+    "braised", "broiled", "microwaved", "toasted", "prepared", "heated", "simmered",
+    "canned", "drained", "mashed", "smoked", "pickled", "frozen", "dehydrated",
+    "sauteed", "rotisserie", "poached", "scrambled", "breaded", "juice", "powder",
+    "infant", "babyfood", "restaurant", "fast", "mix"})
+FOOD_EN_RAWISH = frozenset({"raw", "dry", "uncooked", "fresh", "unprepared", "dried"})
+FOOD_EN_SPECIAL = frozenset({
+    "diet", "low", "reduced", "light", "lite", "free", "imitation", "substitute",
+    "fortified", "flavored", "flavoured", "sweetened", "meatless", "nonfat", "lowfat",
+    "skim", "cholesterol"})
+# Words that say nothing about which food it is: never searched for.
+FOOD_EN_STOP = frozenset({"with", "without", "and", "the", "for", "from", "not", "type",
+                          "style", "added"})
+FOOD_EN_WORDS_MAX = 6
+FOOD_EN_EXTRA_MAX = 5
+
+
+def _food_en_subsets(words: list[str], primary: set):
+    """(size, [subset, ...]) for the subsets that hold a primary word, larger first."""
+    n = len(words)
+    for size in range(n, 0, -1):
+        found = [[words[i] for i in keep] for keep in combinations(range(n), size)]
+        found = [s for s in found if set(s) & primary]
+        if found:
+            yield size, found
+
+
+def _named_after(row, primary: set, qwords: list[str]) -> bool:
+    """The entry is named after the food: every word of its first comma segment is a
+    word of the name, or every word of its second is, one of them a primary word
+    ("Nuts, almonds", "Spices, pepper, black": USDA puts a category first)."""
+    parts = (row["name"] or "").split(",")
+    for part in parts[:2]:
+        words = _words(part)
+        if (words and all(any(_word_matches(q, w) for q in qwords) for w in words)
+                and any(any(_word_matches(q, w) for q in primary) for w in words)):
+            return True
+    return False
+
+
+def food_en_options(name: str) -> list[sqlite3.Row]:
+    """Entries for `name` in the order the model is shown them (the caller cuts the
+    list to the first 15). Search words: the words of `name` of FOOD_EN_TOKEN_MIN+
+    letters, raw-ish and stop words aside, at most FOOD_EN_WORDS_MAX. Primary words:
+    those before the name's first comma. Main list: the entries holding every word of
+    some subset of the largest size that finds any, among subsets with a primary word.
+    Extra: up to FOOD_EN_EXTRA_MAX entries named after the food from smaller subsets,
+    in the state the name says. Without a processing word in `name`, processed entries
+    are left out of the main list when others remain. Order: entries named after the
+    food, the extra ones, the others; an entry with a diet/special word the name lacks
+    goes last. Rows without usable numbers are never offered."""
+    text = _food_text(name)
+    qwords = _words(text)
+
+    def searchable(words):
+        return [w for w in words if w not in FOOD_EN_RAWISH and w not in FOOD_EN_STOP
+                and len(w) >= FOOD_EN_TOKEN_MIN]
+
+    core = list(dict.fromkeys(searchable(qwords)))[:FOOD_EN_WORDS_MAX]
+    primary = set(searchable(_words(text.split(",", 1)[0]))) & set(core)
+    said = set(qwords) & FOOD_EN_PROCESSED
+    keep_processed = bool(said)
+
+    def state(rows):
+        if keep_processed:
+            return rows
+        kept = [r for r in rows
+                if not (set(_words(r["name"] or "")) & FOOD_EN_PROCESSED)]
+        return kept or rows
+
+    def same_state(r):
+        """For the extra entries, which come from fewer words: the same state as the
+        name says, or none said on either side."""
+        words = set(_words(r["name"] or ""))
+        return bool(words & said) if said else not (words & FOOD_EN_PROCESSED)
+
+    def special(r):
+        return 1 if (set(_words(r["name"] or "")) & FOOD_EN_SPECIAL) - set(qwords) else 0
+
+    def key(r):
+        return _candidate_key(r, core + ["raw"], [])
+
+    def strong(r):
+        return _named_after(r, primary, qwords)
+
+    main, extra, seen = [], [], set()
+    for _size, subsets in _food_en_subsets(core, primary):
+        found = []
+        for subset in subsets:
+            for r in food_en_candidates(" ".join(subset)):
+                if not usable_numbers(r):
+                    continue
+                if r["rowid"] not in seen:
+                    seen.add(r["rowid"])
+                    found.append(r)
+        if not found:
+            continue
+        found = sorted(state(found), key=key)
+        if not main:
+            main = found
+            continue
+        for r in found:
+            if len(extra) >= FOOD_EN_EXTRA_MAX:
+                break
+            if strong(r) and not special(r) and same_state(r):
+                extra.append(r)
+        if len(extra) >= FOOD_EN_EXTRA_MAX:
+            break
+    plain = [r for r in main if not special(r)]
+    return ([r for r in plain if strong(r)] + extra + [r for r in plain if not strong(r)]
+            + [r for r in main if special(r)])
+
+
 def _close(row, estimate: dict) -> Optional[float]:
     """The score of `row` against `estimate` when it is close enough,
     else None (also for a row whose numbers are not usable)."""
@@ -643,6 +769,56 @@ def known_grams(quantity, unit: Optional[str], display_name: Optional[str]) -> O
         density = _known_density(name_norm)
         return qty * VOLUME_UNITS[u] * density if density is not None else None
     return None
+
+
+# Household measures in millilitres (Italian and English), used by the AI
+# fill pass for a spoon, glass or cup written as the unit or as the first
+# word of the name when the food has a density.
+HOUSEHOLD_ML = MappingProxyType({
+    "cucchiaio": 15, "cucchiai": 15, "cucchiaino": 5, "cucchiaini": 5,
+    "bicchiere": 200, "bicchieri": 200, "tazza": 240, "tazze": 240,
+    "glass": 200, "glasses": 200, "tsp": 5, "teaspoon": 5, "teaspoons": 5,
+    "tbsp": 15, "tablespoon": 15, "tablespoons": 15, "cup": 240, "cups": 240,
+})
+
+
+def food_en_density(food_en: Optional[str]) -> Optional[float]:
+    """A DENSITY_G_PER_ML entry for the English food name, or None. The key
+    is the whole first comma segment of the name or its last word(s)
+    ("olive oil, extra virgin", "oil, sunflower", "vegetable oil", "sugar,
+    white"); multi-word keys first, then the table's order. Not
+    _known_density, which matches substrings: "potatoes, boiled" contains
+    "oil". Ported from the measured prototype (evaluation round 6)."""
+    words = _words(_food_text((food_en or "").split(",")[0]))
+    for key, d in sorted(DENSITY_G_PER_ML.items(), key=lambda kv: -len(kv[0].split())):
+        k = key.split()
+        if len(k) <= len(words) and words[len(words) - len(k):] == k:
+            return d
+    return None
+
+
+def household_grams(quantity, unit: Optional[str], display_name: Optional[str],
+                    food_en: Optional[str]) -> Optional[float]:
+    """Grams of a household measure (quantity x millilitres x density), or
+    None. The measure is the first word of the unit, or, when there is no
+    unit, the first word of the name; a unit that is not in HOUSEHOLD_ML
+    never falls back to the name. None without a density for the food and
+    for a missing, boolean, non-finite or non-positive quantity (the checks
+    of known_grams). The product is not rounded."""
+    if quantity is None or isinstance(quantity, bool):
+        return None
+    try:
+        qty = float(quantity)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(qty) or qty <= 0:
+        return None
+    first = ((unit or "").lower().split() or (display_name or "").lower().split() or [""])[0]
+    ml = HOUSEHOLD_ML.get(first)
+    density = food_en_density(food_en)
+    if ml is None or density is None:
+        return None
+    return qty * ml * density
 
 
 def _nutrition_metadata(

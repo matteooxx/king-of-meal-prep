@@ -1220,6 +1220,10 @@ GENERIC_MANIFEST = {
     "nutrition_estimate": {"role": "fast",
                            "inputs": {"foods": RECIPE_CONTENT},
                            "needs": (), "daily_cap": UNLIMITED},
+    # 4.3.0: food names the model gave and names of the public USDA table.
+    "nutrition_pick": {"role": "fast",
+                       "inputs": {"foods": RECIPE_CONTENT, "options": RECIPE_CONTENT},
+                       "needs": (), "daily_cap": UNLIMITED},
 }
 
 
@@ -1753,17 +1757,25 @@ def estimated(user: str) -> list[dict]:
              "fat_g": 2, "fiber_g": 6} for entry in listed(user)]
 
 
+def picked(user: str) -> list[dict]:
+    """A valid nutrition_pick reply: entry 0 (none) for each "Food i:"
+    block, so a fill pass still runs the estimate after it."""
+    count = sum(1 for line in user.split("\n") if re.match(r"Food \d+: ", line))
+    return [{"food": i, "entry": 0} for i in range(1, count + 1)]
+
+
 # The generic tasks whose reply is a root array (wrapped as {"result": ...}
 # on an OpenAI-compatible json_schema rung), with their fake replies.
 ARRAY_REPLIES = {"translate_terms": translated, "ingredient_normalize": normalized,
-                 "nutrition_estimate": estimated}
+                 "nutrition_estimate": estimated, "nutrition_pick": picked}
 
 
 def array_task(schema: dict) -> str:
     """Which list task a Gemini responseSchema (type ARRAY) belongs to."""
     props = schema["items"].get("properties", {})
     return ("ingredient_normalize" if "food_en" in props
-            else "nutrition_estimate" if "kcal" in props else "translate_terms")
+            else "nutrition_estimate" if "kcal" in props
+            else "nutrition_pick" if "entry" in props else "translate_terms")
 
 
 class HostedGemini:
@@ -1834,6 +1846,10 @@ SAMPLE_INPUTS = {
     "ingredient_normalize": {"servings": "2",
                              "lines": ["400 g ceci lessati", "spinaci novelli q.b."]},
     "nutrition_estimate": {"foods": ["chickpeas, mature seeds, raw", "spinach, raw"]},
+    # One entry, no line break: the pick prompt numbers the entries one per
+    # line, so each sample item must still reach the request verbatim.
+    "nutrition_pick": {"foods": ["chickpeas, canned"],
+                       "options": ["Chickpeas, canned, drained"]},
 }
 
 
@@ -1902,9 +1918,10 @@ class RouteDriver:
         # a new recipe, and an ingredient change of the seeded one, whose
         # untranslated title (generic, §3.3) is sent while its notes and
         # other household columns are not. Each save is followed by the AI
-        # nutrition pass it kicked (ingredient_normalize, then
-        # nutrition_estimate: no line has an exact name in the canary's
-        # dataset), sending the lines and the servings (recipe content);
+        # nutrition pass it kicked (ingredient_normalize, nutrition_pick,
+        # then nutrition_estimate: no line has an exact name in the canary's
+        # dataset, its food has an entry, answered entry 0), sending the
+        # lines and the servings (recipe content);
         # the seeded recipe's counters hold sentinels until the save resets
         # them.
         self.drive("POST", "/api/recipes", {
@@ -1962,8 +1979,9 @@ class RouteDriver:
 
 # The canary's nutrition dataset (the bootstrap schema): no row has the
 # exact name the canary's ingredient_normalize answers ("chickpeas, mature
-# seeds, raw", HostedGemini), so the pass also runs nutrition_estimate.
-# Invented rows.
+# seeds, raw", HostedGemini), and "Chickpeas, canned, drained" is in its
+# option list, so the pass runs nutrition_pick (answered entry 0, picked)
+# and then nutrition_estimate. Invented rows.
 CANARY_DATASET = (
     ("usda:leeks", "Leeks, raw", 61.0, 1.5, 14.2, 0.3, 1.8, "usda"),
     ("usda:chickpeas-canned", "Chickpeas, canned, drained", 139.0, 7.0, 22.5, 2.6,
@@ -2161,7 +2179,8 @@ class Canary(RouteDriver, unittest.TestCase):
         gemini = next(p for p in store.providers(enabled_only=False) if p.kind == "gemini")
         self.drive_every_ai_route(gemini.id)
         # Every generic task ran through a route, the nutrition pass of
-        # both saves and of Recalculate included.
+        # both saves and of Recalculate included (nutrition_pick too: the
+        # canary's food has an entry in CANARY_DATASET, answered entry 0).
         self.assertEqual(self.ok_tasks(), self.generic_tasks())
         self.assertEqual(self.worker_results, ["done", "done", "done"])
         self.assertEqual([tuple(r) for r in db._conn().execute(

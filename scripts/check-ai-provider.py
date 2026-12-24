@@ -119,6 +119,12 @@ def _per_100g_range(expected, data, inputs):
         return "per-100 g value out of range at " + ", ".join(bad)
 
 
+def _entry_any(expected, data, inputs):
+    bad = [i for i, entries in expected.items() if data[int(i)] not in entries]
+    if bad:
+        return "unexpected entry at index " + ", ".join(bad)
+
+
 CHECKS = {
     "ingredients_min": _ingredients_min,
     "ingredients_max": _ingredients_max,
@@ -131,10 +137,12 @@ CHECKS = {
     "grams_range": _grams_range,
     "grams_estimated": _grams_estimated,
     "per_100g_range": _per_100g_range,
+    "entry_any": _entry_any,
 }
 
 # The list input of each task whose result is one entry per input item, in
-# order: translate_terms, ingredient_normalize, nutrition_estimate.
+# order: translate_terms, ingredient_normalize, nutrition_estimate and
+# nutrition_pick (one entry number per food).
 LIST_INPUTS = ("terms", "lines", "foods")
 
 

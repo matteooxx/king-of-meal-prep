@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import ast
 import contextlib
+import dataclasses
 import json
 import logging
 import os
@@ -1969,6 +1970,112 @@ class ReviewFix14bTests(RouterCase):
         self.assertNotIn("RuntimeError", text)
         self.assertIn('A source that raises is treated as "no key"',
                       " ".join(R.__doc__.split()))
+
+
+# ------------------------------------------- 4.3.0: the nutrition model
+
+
+class NutritionModelRoutingTests(RouterCase):
+    """Task.model_setting == "nutrition": a private provider's optional
+    nutrition model (settings_kv, store.nutrition_model_kv_key) replaces
+    its fast model for that task only, with no fallback to the fast model;
+    a provider without a fast model does not serve the task; a hosted
+    provider ignores a stored value."""
+
+    def tasks(self):
+        return (dataclasses.replace(fake_task("fake_nutrition"), model_setting="nutrition"),
+                fake_task("fake_plain"))
+
+    def home(self, **kw) -> int:
+        db._conn().execute("UPDATE ai_providers SET enabled = 0 WHERE kind = 'gemini'")
+        kw.setdefault("base_url", PRIVATE_URL)
+        kw.setdefault("address_class", "private")
+        return add_provider("Home", priority=1, **kw)
+
+    @staticmethod
+    def models_sent(send, host=None) -> list[str]:
+        return [json.loads(c["request"].body)["model"] for c in send.calls
+                if host is None or c["host"] == host]
+
+    @staticmethod
+    def row_models(task) -> list[str]:
+        return [r["model"] for r in rows("task = ?", (task,))]
+
+    def test_a_nutrition_task_uses_the_nutrition_model(self):
+        pid = self.home()
+        db.kv_set(store.nutrition_model_kv_key(pid), "big-model")
+        self.assertEqual(store.nutrition_model_kv_key(pid),
+                         f"ai_provider_{pid}_nutrition_model")
+        self.assertEqual(store.provider(pid).nutrition_model, "big-model")
+        send = FakeSend(**{"10": [compat(answer())]})
+        r = self.router(send, *self.tasks())
+        r.run("fake_nutrition", {"text": "x"})
+        self.assertEqual(self.models_sent(send), ["big-model"])
+        self.assertEqual(self.row_models("fake_nutrition"), ["big-model"])
+        r.run("fake_plain", {"text": "x"})
+        self.assertEqual(self.models_sent(send), ["big-model", "m-fast"])
+        self.assertEqual(self.row_models("fake_plain"), ["m-fast"])
+
+    def test_without_a_nutrition_model_the_fast_model(self):
+        pid = self.home()
+        self.assertIsNone(store.provider(pid).nutrition_model)
+        send = FakeSend(**{"10": [compat(answer())]})
+        r = self.router(send, *self.tasks())
+        r.run("fake_nutrition", {"text": "x"})
+        self.assertEqual(self.models_sent(send), ["m-fast"])
+        self.assertEqual(self.row_models("fake_nutrition"), ["m-fast"])
+
+    def test_no_fast_model_no_nutrition_task(self):
+        pid = self.home(models=(None, "m-quality", None))
+        db.kv_set(store.nutrition_model_kv_key(pid), "big-model")
+        send = FakeSend(**{"10": [compat(answer())]})
+        r = self.router(send, *self.tasks())
+        self.assertUnavailable("not_configured", r.run, "fake_nutrition", {"text": "x"})
+        self.assertEqual(send.calls, [])
+
+    def test_a_hosted_provider_ignores_a_stored_nutrition_model(self):
+        # Defence in depth: the store refuses the value on a hosted
+        # provider; a hand-written row is still never used.
+        pid = self.home(base_url=OTHER_URL, address_class="hosted")
+        db.kv_set(store.nutrition_model_kv_key(pid), "big-model")
+        send = FakeSend(llm_other=[compat(answer())])
+        r = self.router(send, *self.tasks())
+        r.run("fake_nutrition", {"text": "x"})
+        self.assertEqual(send.hosts(), ["llm_other"])
+        self.assertEqual(self.models_sent(send), ["m-fast"])
+        self.assertEqual(self.row_models("fake_nutrition"), ["m-fast"])
+
+    def test_a_hand_edited_value_is_ignored(self):
+        pid = self.home()
+        for value in ("a b", 5, ["m"]):
+            with self.subTest(value=value):
+                db.kv_set(store.nutrition_model_kv_key(pid), value)
+                self.assertIsNone(store.provider(pid).nutrition_model)
+                send = FakeSend(**{"10": [compat(answer())]})
+                r = self.router(send, *self.tasks())
+                r.run("fake_nutrition", {"text": "x"})
+                self.assertEqual(self.models_sent(send), ["m-fast"])
+
+    def test_no_fallback_to_the_fast_model(self):
+        pid = self.home()
+        db.kv_set(store.nutrition_model_kv_key(pid), "big-model")
+        add_provider("Other", base_url=OTHER_URL, priority=2,
+                     models=("other-fast", None, None))
+        send = FakeSend(**{"10": [ProviderError("misconfigured", http_status=404)],
+                           "llm_other": [compat(answer("other"))]})
+        r = self.router(send, *self.tasks())
+        result = r.run("fake_nutrition", {"text": "x"})
+        self.assertEqual(result.data["answer"], "other")
+        self.assertNotIn("m-fast", self.models_sent(send))
+        self.assertEqual(set(self.models_sent(send, "10")), {"big-model"})
+        self.assertEqual(self.models_sent(send, "llm_other"), ["other-fast"])
+        # The only provider: the run fails, still without the fast model.
+        db._conn().execute("DELETE FROM ai_providers WHERE label = 'Other'")
+        send = FakeSend(**{"10": [ProviderError("misconfigured", http_status=404)]})
+        r = self.router(send, *self.tasks())
+        with self.assertRaises(R.AIUnavailable):
+            r.run("fake_nutrition", {"text": "x"})
+        self.assertEqual(set(self.models_sent(send)), {"big-model"})
 
 
 class GeminiRefusalTokenTests(unittest.TestCase):

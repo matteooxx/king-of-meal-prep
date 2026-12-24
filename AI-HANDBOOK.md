@@ -57,8 +57,9 @@ proxy: the app itself has no sign-in.
 - `meal_service.py`: idempotent cooking and undo transitions
 - `planner/`: proposal and scoring behavior
 - `pantry/`, `prepared.py`: stock and portion ledgers
-- `nutrition/`: matching, local index bootstrap, the AI nutrition fill pass
-  (`ai_fill.py`) and its background worker (`ai_worker.py`)
+- `nutrition/`: matching and the numbered option list (`resolve.py`), local
+  index bootstrap, the AI nutrition fill pass (`ai_fill.py`: normalize, pick,
+  estimate) and its background worker (`ai_worker.py`)
 - `ai/`: the AI layer and its tasks (see AI Layer Boundary)
 - `gunicorn.conf.py`: starts the AI nutrition worker thread in the Gunicorn
   worker process only (never on import, so tests start no thread)
@@ -90,6 +91,15 @@ proxy: the app itself has no sign-in.
   providers only (`allow_hosted=False`); only the pass right after a save
   or a Recalculate may use a hosted provider. AI stays optional: with no
   provider, recipes stay pending and nothing fails.
+- The nutrition model (`ai_provider_<id>_nutrition_model` in `settings_kv`)
+  exists only on a private provider: the store refuses it on a hosted
+  address and refuses moving such a provider to one. Only a task with
+  `model_setting == "nutrition"` (`ingredient_normalize`, `nutrition_pick`,
+  `nutrition_estimate`) uses it, in place of the fast model, and there is no
+  fallback from it to the fast model. It stays out of the portable export.
+- The pass takes an entry from `nutrition_pick` as it is (basis
+  `ai_mapped_by_name`); an estimate never checks a pick, and
+  `ai_mapped_checked` is not written.
 - Planner proposals retain optimistic version checks.
 - Schema changes include migration, rollback notes, and tests.
 

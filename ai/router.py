@@ -28,7 +28,11 @@ A run, in order:
    none otherwise), a model for the task's role, no boundary violation;
    for a personal task only a provider confirmed as local for the URL it
    has (§3.3, point 1: no hosted or unconfirmed private provider is ever
-   in its chain). None: the run ends `not_configured` without a row (AI is
+   in its chain). A task with `model_setting` "nutrition" (4.3.0) is sent a
+   private provider's nutrition model (store.Provider.nutrition_model) in
+   place of its fast model when one is set, with no fallback to the fast
+   model; a hosted provider is sent its fast model whatever is stored.
+   None: the run ends `not_configured` without a row (AI is
    off; nothing to show), or for a personal task `local_ai_required` with
    a `refused` row. Every candidate is tried in turn (automatic
    fallback): a private server first and a hosted one second, or any
@@ -316,7 +320,8 @@ boundary.LOOKUP_TIMEOUT_S): Unresolvable -> `unresolvable`; drift ->
 `boundary_violation` (persisted as for an attempt) and no probe. Then it
 sends the adapter's probe (Gemini: countTokens for each distinct model the
 provider has, a fixed text; openai_compat: one GET {base}/models that must
-list every model the provider has) to that endpoint through the same transport
+list every model the provider has; a private provider's nutrition model,
+4.3.0, counts as one of them) to that endpoint through the same transport
 rules (pinned, `trust_env=False`, no redirects, bounded body, timeouts;
 TEST_TOTAL_S for the whole Test, the lookup included). A pass that
 computed the stored class clears the provider's `boundary_violation_at`
@@ -1217,6 +1222,12 @@ class Router:
             m = p.model(role)
             if m and m not in models:
                 models.append(m)
+        if (p.nutrition_model and p.nutrition_model not in models
+                and p.address_class == "private"):
+            # 4.3.0: the nutrition model is probed with the others; on a
+            # non-private provider the router never uses it, so it is not
+            # probed there.
+            models.append(p.nutrition_model)
         if not models:
             return TestOutcome("no_model")
         deadline = self._clock() + TEST_TOTAL_S
@@ -1303,6 +1314,14 @@ class Router:
             model = p.model(task.role)
             if not model:
                 continue
+            # 4.3.0: a task with model_setting "nutrition" gets a private
+            # provider's nutrition model in place of its fast model (a
+            # provider without a fast model does not serve it, above). No
+            # fallback to the fast model; a value on a hosted provider is
+            # ignored (the store refuses it there).
+            if (task.model_setting == "nutrition" and p.nutrition_model
+                    and p.address_class == "private"):
+                model = p.nutrition_model
             # Every kind gets its key when one is set; a kind that needs one
             # is not eligible without it.
             key = self._key_for(p)

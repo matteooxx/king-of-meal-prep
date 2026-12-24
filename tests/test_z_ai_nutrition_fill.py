@@ -1,7 +1,8 @@
-"""The AI nutrition fill pass (4.2.0, Task 3): nutrition/ai_fill.py, the
-dataset matching it uses (nutrition.resolve: food_en_exact,
-food_en_candidates, food_en_off_exact, closest_food, dataset_ready,
-known_grams) and the non-hosted run option of ai.run (allow_hosted).
+"""The AI nutrition fill pass (4.2.0, Task 3; 4.3.0: the pick over the
+option list): nutrition/ai_fill.py, the dataset matching it uses
+(nutrition.resolve: food_en_exact, food_en_candidates, food_en_options,
+food_en_off_exact, closest_food, dataset_ready, known_grams,
+household_grams) and the non-hosted run option of ai.run (allow_hosted).
 
 `ai.run` is replaced by FakeAI: it checks the inputs with the registered
 task, builds a numbered answer from a script, passes it through the task's
@@ -242,13 +243,19 @@ def resave(rid: int, specs: list[dict]) -> None:
 class FakeAI:
     """ai.run's signature. `normalize` maps a line text to (food_en, grams,
     grams_estimated); `estimate` maps a food (lower case) to its per-100 g
-    values (DEFAULT_ESTIMATE otherwise). `fail` maps a call number (1-based,
-    over all calls) to an AIUnavailable reason; `hooks` maps a call number to
-    a callable run before the answer is returned."""
+    values (DEFAULT_ESTIMATE otherwise); `pick` maps a food (lower case) to
+    its nutrition_pick entry (0, none, otherwise); `pick_reply(checked)`,
+    when given, returns the raw nutrition_pick answer list instead. `fail`
+    maps a call number (1-based, over all calls) to an AIUnavailable reason;
+    `hooks` maps a call number to a callable run before the answer is
+    returned."""
 
-    def __init__(self, normalize=None, estimate=None, *, fail=None, hooks=None):
+    def __init__(self, normalize=None, estimate=None, *, pick=None, pick_reply=None,
+                 fail=None, hooks=None):
         self.normalize = dict(normalize or {})
         self.estimate = dict(estimate or {})
+        self.pick = dict(pick or {})
+        self.pick_reply = pick_reply
         self.fail = dict(fail or {})
         self.hooks = dict(hooks or {})
         self.calls: list[tuple[str, dict, bool]] = []
@@ -259,6 +266,10 @@ class FakeAI:
 
     def inputs(self, task: str) -> list[dict]:
         return [c[1] for c in self.calls if c[0] == task]
+
+    def hosted(self) -> list[tuple[str, bool]]:
+        """(task, the allow_hosted it got) per call."""
+        return [(c[0], c[2]) for c in self.calls]
 
     def __call__(self, task, /, *, allow_hosted=True, **inputs):
         self.in_tx.append(store.in_transaction())
@@ -275,6 +286,10 @@ class FakeAI:
                     text, ("unscripted food", 100.0, False))
                 answer.append({"line": i, "food_en": food, "grams": grams,
                                "grams_estimated": estimated})
+        elif task == "nutrition_pick":
+            answer = (self.pick_reply(checked) if self.pick_reply is not None else
+                      [{"food": i, "entry": self.pick.get(food.lower(), 0)}
+                       for i, food in enumerate(checked["foods"], 1)])
         else:
             answer = [{"item": i, **self.estimate.get(food.lower(), DEFAULT_ESTIMATE)}
                       for i, food in enumerate(checked["foods"], 1)]
@@ -388,22 +403,34 @@ class DatasetMatchTests(FillCase):
                 self.assertEqual(None if found is None else found["key"], key)
 
     def test_matches_through_a_fill(self):
+        # 4.3.0: the entry is the model's pick from the option list, not the
+        # candidate closest to an estimate. Each expected key is in its
+        # food's list and is picked by its number: it is written as picked,
+        # with no estimate asked. A food without an expected key answers
+        # entry 0 (when it has a list at all) and gets its estimate.
         for food, est, key in MATCHES:
             with self.subTest(food=food):
                 rid = make_recipe([line("Cibo", 100, "g")])
-                fake = FakeAI({"100 g Cibo": (food, 100.0, False)}, {food: est})
+                options = [r["key"] for r in resolve.food_en_options(food)]
+                entry = options.index(key) + 1 if key is not None else 0
+                fake = FakeAI({"100 g Cibo": (food, 100.0, False)}, {food: est},
+                              pick={food: entry})
                 self.assertEqual(self.fill(fake, rid), "done")
-                self.assertEqual(fake.inputs("nutrition_estimate"), [{"foods": [food]}])
+                self.assertEqual(fake.inputs("nutrition_pick"),
+                                 [{"foods": [food], "options": [ai_fill._option_text(
+                                     resolve.food_en_options(food))]}] if options else [])
                 (row,) = lines_of(rid)
                 if key is None:
+                    self.assertEqual(fake.inputs("nutrition_estimate"), [{"foods": [food]}])
                     self.assertEqual((row["nutrition_source"], row["nutrition_basis"],
                                       row["nutrition_confidence"], row["nutrition_key"]),
                                      ("ai", "ai_estimate", "low", None))
                     self.assertEqual(row["kcal"], est["kcal"])
                 else:
+                    self.assertEqual(fake.inputs("nutrition_estimate"), [])
                     self.assertEqual((row["nutrition_key"], row["nutrition_source"],
                                       row["nutrition_basis"], row["nutrition_confidence"]),
-                                     (key, "usda", "ai_mapped_checked", "medium"))
+                                     (key, "usda", "ai_mapped_by_name", "medium"))
 
     def test_whole_words_only(self):
         found = self.keys(resolve.food_en_candidates("water"))
@@ -468,15 +495,18 @@ class DatasetMatchTests(FillCase):
         script = {"50 g Barretta": ("example bar", 50.0, False),
                   "50 g Mandorle": ("almonds", 50.0, False)}
         close = FakeAI(script, {"example bar": estimate(410, 11, 58, 15),
-                                "almonds": estimate(600, 20, 20, 52)})
+                                "almonds": estimate(600, 20, 20, 52)},
+                       pick={"almonds": 1})
         self.assertEqual(self.fill(close, rid), "done")
         bar, almonds = lines_of(rid)
         self.assertEqual((bar["nutrition_key"], bar["nutrition_source"],
                           bar["nutrition_basis"], bar["nutrition_confidence"]),
                          ("off:bar", "off", "ai_mapped_exact_name", "medium"))
-        # a close USDA candidate comes before a close OFF exact row
+        # 4.3.0: a pick comes before a close OFF exact row (almonds has
+        # one), and a picked food gets no estimate
         self.assertEqual((almonds["nutrition_key"], almonds["nutrition_basis"]),
-                         ("usda:almonds", "ai_mapped_checked"))
+                         ("usda:almonds", "ai_mapped_by_name"))
+        self.assertEqual(close.inputs("nutrition_estimate"), [{"foods": ["example bar"]}])
         rid = make_recipe([line("Barretta", 50, "g")])
         far = FakeAI(script, {"example bar": estimate(200, 10, 20, 5)})
         self.assertEqual(self.fill(far, rid), "done")
@@ -522,17 +552,23 @@ class DatasetMatchTests(FillCase):
 
     def test_low_estimate_ice_falls_back_and_water_still_maps(self):
         rid = make_recipe([line("Ghiaccio", 100, "g"), line("Acqua", 200, "g")])
+        # 4.3.0: the ice pop is offered for "ice" and the model answers
+        # entry 0 (none): the 0-kcal estimate is not replaced by an OFF or
+        # other row; water is picked by its entry number.
         fake = FakeAI({"100 g Ghiaccio": ("ice", 100.0, False),
                        "200 g Acqua": ("water", 200.0, False)},
-                      {"ice": estimate(0, 0, 0, 0), "water": estimate(0, 0, 0, 0)})
+                      {"ice": estimate(0, 0, 0, 0), "water": estimate(0, 0, 0, 0)},
+                      pick={"ice": 0, "water": 1})
         self.assertIn("usda:ice-pop", self.keys(resolve.food_en_candidates("ice")))
+        self.assertEqual(self.keys(resolve.food_en_options("ice")), ["usda:ice-pop"])
         self.assertEqual(self.fill(fake, rid), "done")
+        self.assertEqual(fake.inputs("nutrition_estimate"), [{"foods": ["ice"]}])
         ice, water = lines_of(rid)
         self.assertEqual((ice["nutrition_source"], ice["nutrition_basis"],
                           ice["nutrition_confidence"], ice["nutrition_key"], ice["kcal"]),
                          ("ai", "ai_estimate", "low", None, 0.0))
         self.assertEqual((water["nutrition_key"], water["nutrition_basis"]),
-                         ("usda:water-bottled", "ai_mapped_checked"))
+                         ("usda:water-bottled", "ai_mapped_by_name"))
 
     def test_y_and_ies_plurals(self):
         keys = lambda food: self.keys(resolve.food_en_candidates(food))  # noqa: E731
@@ -665,12 +701,16 @@ class DatasetMatchTests(FillCase):
 
     def test_garbage_fiber_in_a_close_row_is_no_fiber(self):
         rid = make_recipe([line("Cibo", 200, "g")])
+        # 4.3.0: reached through a pick (the row's four numbers are usable,
+        # its fiber is text).
         fake = FakeAI({"200 g Cibo": ("fiberless thing", 200.0, False)},
-                      {"fiberless thing": estimate(50, 2, 8, 0.5, 3)})
+                      {"fiberless thing": estimate(50, 2, 8, 0.5, 3)},
+                      pick={"fiberless thing": 1})
         self.assertEqual(self.fill(fake, rid), "done")
+        self.assertEqual(fake.tasks(), ["ingredient_normalize", "nutrition_pick"])
         (row,) = lines_of(rid)
         self.assertEqual((row["nutrition_key"], row["nutrition_basis"]),
-                         ("usda:junk-fiber", "ai_mapped_checked"))
+                         ("usda:junk-fiber", "ai_mapped_by_name"))
         self.assertEqual([row[k] for k in VALUES], [100.0, 4.0, 16.0, 1.0, None])
 
     def test_score_and_ties(self):
@@ -738,13 +778,20 @@ class DatasetMatchTests(FillCase):
         self.assertIsNone(resolve.food_en_off_exact("..."))
 
     def test_a_failed_estimate_for_a_food_with_candidates_fails_the_pass(self):
-        rid = make_recipe([line("Acqua", 100, "g")])
-        before = lines_of(rid)
-        fake = FakeAI({"100 g Acqua": ("water", 100.0, False)}, fail={2: "busy"})
-        self.assertEqual(self.fill(fake, rid), "pending")
-        self.assertEqual(fake.tasks(), ["ingredient_normalize", "nutrition_estimate"])
-        self.assertEqual(lines_of(rid), before)
-        self.assertEqual(recipe(rid)["nutrition_ai_attempts"], 1)
+        # 4.3.0: a food with options first goes to the pick; a failed pick
+        # fails the pass, and so does a failed estimate after an entry 0.
+        for fail, tasks in ((2, ["ingredient_normalize", "nutrition_pick"]),
+                            (3, ["ingredient_normalize", "nutrition_pick",
+                                 "nutrition_estimate"])):
+            with self.subTest(fail=fail):
+                rid = make_recipe([line("Acqua", 100, "g")])
+                before = lines_of(rid)
+                fake = FakeAI({"100 g Acqua": ("water", 100.0, False)},
+                              fail={fail: "busy"})
+                self.assertEqual(self.fill(fake, rid), "pending")
+                self.assertEqual(fake.tasks(), tasks)
+                self.assertEqual(lines_of(rid), before)
+                self.assertEqual(recipe(rid)["nutrition_ai_attempts"], 1)
 
     def test_dataset_matching_plans_use_indexes(self):
         statements: list[str] = []
@@ -831,9 +878,12 @@ class DatasetErrorTests(FillCase):
             return lambda sql, params: "name = ?" in sql and params[-1] == source
 
         # (function that raises, food reaching it, its query, AI calls made)
+        # 4.3.0: the candidate query is read by the option lookup
+        # (food_en_options), before the pick call, so only the normalize
+        # call is made.
         for function, food, fails, calls in (
                 ("food_en_exact", "honey", exact_of("usda"), 1),
-                ("food_en_candidates", "water", lambda sql, params: "LIKE" in sql, 2),
+                ("food_en_options", "water", lambda sql, params: "LIKE" in sql, 1),
                 ("food_en_off_exact", "example bar", exact_of("off"), 2)):
             with self.subTest(function=function):
                 rid = make_recipe([line("Cibo", 100, "g")])
@@ -882,18 +932,24 @@ class FillPassTests(FillCase):
         rid = make_recipe([line("Petto di pollo", 200, "g"), line("Cipolla", 1)])
         fake = FakeAI({"200 g Petto di pollo": ("chicken breast, raw", 210.0, False),
                        "1 Cipolla": ("onions, raw", 150.0, False)},
-                      {"chicken breast, raw": estimate(120, 22.5, 0, 2.6)})
+                      {"chicken breast, raw": estimate(120, 22.5, 0, 2.6)},
+                      pick={"chicken breast, raw": 1})
         self.assertEqual(self.fill(fake, rid), "done")
-        # "onions, raw" is an exact USDA name: no estimate asked for it
-        self.assertEqual(fake.tasks(), ["ingredient_normalize", "nutrition_estimate"])
+        # "onions, raw" is an exact USDA name: no pick asked for it; the
+        # chicken is picked, so no estimate is asked at all (4.3.0)
+        self.assertEqual(fake.tasks(), ["ingredient_normalize", "nutrition_pick"])
         self.assertEqual(fake.inputs("ingredient_normalize"),
                          [{"servings": "2", "lines": ["200 g Petto di pollo", "1 Cipolla"]}])
-        self.assertEqual(fake.inputs("nutrition_estimate"),
-                         [{"foods": ["chicken breast, raw"]}])
+        self.assertEqual(fake.inputs("nutrition_pick"),
+                         [{"foods": ["chicken breast, raw"],
+                           "options": ["Chicken, broiler or fryers, breast, skinless, "
+                                       "boneless, meat only, raw\n"
+                                       "Chicken, broilers or fryers, breast, meat and "
+                                       "skin, raw"]}])
         chicken, onion = lines_of(rid)
         self.assertEqual(chicken["nutrition_key"], "usda:chicken-skinless")
         self.assertEqual(chicken["nutrition_source"], "usda")
-        self.assertEqual(chicken["nutrition_basis"], "ai_mapped_checked")
+        self.assertEqual(chicken["nutrition_basis"], "ai_mapped_by_name")
         self.assertEqual(chicken["nutrition_confidence"], "medium")
         self.assertEqual(chicken["nutrition_grams"], 200.0)  # the owner's grams
         self.assertEqual(chicken["grams_estimated"], 0)
@@ -1046,7 +1102,8 @@ class FillPassTests(FillCase):
                        "1 cup Brodo vegetale": ("zzz broth", 230.0, False),
                        "1 cup Olive oil": ("oil, olive, salad or cooking", 999.0, False),
                        "2 Eggs": ("zzz egg", 999.0, False)},
-                      {"chicken breast, raw": estimate(120, 22.5, 0, 2.6)})
+                      {"chicken breast, raw": estimate(120, 22.5, 0, 2.6)},
+                      pick={"chicken breast, raw": 1})
         self.assertEqual(self.fill(fake, rid), "done")
         chicken, broth, oil, eggs = lines_of(rid)
         self.assertEqual((chicken["nutrition_grams"], chicken["grams_estimated"]),
@@ -1252,14 +1309,14 @@ class FillPassTests(FillCase):
 
     # -- chunking
 
-    def test_thirteen_lines_make_two_normalize_calls_in_order(self):
+    def test_thirteen_lines_make_three_normalize_calls_in_order(self):
         names = [f"Ingrediente {i:02d}" for i in range(13)]
         rid = make_recipe([line(n, 10, "g") for n in names])
         fake = FakeAI({f"10 g {n}": ("onions, raw", 10.0, False) for n in names})
         self.assertEqual(self.fill(fake, rid), "done")
         sent = fake.inputs("ingredient_normalize")
-        self.assertEqual([len(s["lines"]) for s in sent], [NORM.BATCH_MAX, 1])
-        self.assertEqual(sent[0]["lines"] + sent[1]["lines"], [f"10 g {n}" for n in names])
+        self.assertEqual([len(s["lines"]) for s in sent], [6, 6, 1])
+        self.assertEqual(sent[0]["lines"] + sent[1]["lines"] + sent[2]["lines"], [f"10 g {n}" for n in names])
         self.assertTrue(all(r["nutrition_key"] == "usda:onion" for r in lines_of(rid)))
 
     def test_eleven_foods_make_two_estimate_calls_and_duplicates_once(self):
@@ -1271,7 +1328,7 @@ class FillPassTests(FillCase):
         fake = FakeAI(script)
         self.assertEqual(self.fill(fake, rid), "done")
         estimated = fake.inputs("nutrition_estimate")
-        self.assertEqual([len(s["foods"]) for s in estimated], [EST.BATCH_MAX, 1])
+        self.assertEqual([len(s["foods"]) for s in estimated], [6, 5])
         foods = [f.lower() for s in estimated for f in s["foods"]]
         self.assertEqual(len(foods), len(set(foods)))
         self.assertEqual(len(foods), 11)
@@ -1300,10 +1357,12 @@ class FillPassTests(FillCase):
         script = {f"10 g {n}": (f"zzz spice {i:02d}", 10.0, False)
                   for i, n in enumerate(names)}
         script["100 g Riso"] = ("rice, white, long-grain, raw", 100.0, False)
-        fake = FakeAI(script, fail={3: "invalid_output"})
+        fake = FakeAI(script, fail={4: "invalid_output"})
         self.assertEqual(self.fill(fake, rid), "pending")
-        self.assertEqual(fake.tasks(), ["ingredient_normalize", "nutrition_estimate",
-                                        "nutrition_estimate"])
+        # 12 lines: two normalize calls (6 + 6); 11 foods: two estimate
+        # calls (6 + 5), the second one fails.
+        self.assertEqual(fake.tasks(), ["ingredient_normalize", "ingredient_normalize",
+                                        "nutrition_estimate", "nutrition_estimate"])
         self.assertEqual(lines_of(rid), before)
         self.assertEqual(recipe(rid)["nutrition_ai_error"], "invalid_answer")
 
@@ -1356,6 +1415,8 @@ class FillPassTests(FillCase):
         self.assertEqual(r["kcal"], round((365.0 + 90.0 + 10.0) / 2, 1))
 
     def test_ai_run_is_never_called_inside_a_transaction(self):
+        # 4.3.0: the second line's food has options and no exact name, so
+        # all three calls are made (the default pick answer is entry 0).
         rid = make_recipe([line("Riso", 100, "g"), line("Spezia", 10, "g")])
         seen = []
 
@@ -1363,13 +1424,258 @@ class FillPassTests(FillCase):
             seen.append((task, store.in_transaction(),
                          bool(getattr(db._local, "in_tx", False))))
             return FakeAI({"100 g Riso": ("rice, white, long-grain, raw", 100.0, False),
-                           "10 g Spezia": ("zzz spice", 10.0, False)})(
+                           "10 g Spezia": ("potatoes", 10.0, False)})(
                 task, allow_hosted=allow_hosted, **inputs)
 
         with mock.patch.object(ai, "run", run):
             self.assertEqual(ai_fill.fill_recipe(rid, allow_hosted=True), "done")
         self.assertEqual(seen, [("ingredient_normalize", False, False),
+                                ("nutrition_pick", False, False),
                                 ("nutrition_estimate", False, False)])
+
+
+# ------------------------------------------------- the 4.3.0 matching order
+
+
+class PickOrderTests(FillCase):
+    """Normalize, the exact USDA name, the pick over the option list, then
+    the estimate only for the foods left (nutrition/ai_fill.py)."""
+
+    FIVE = ("almonds", "water", "sugar", "potatoes", "zucchini")
+
+    def five_food_recipe(self) -> tuple[int, dict]:
+        names = [f"Cibo {i}" for i in range(5)]
+        rid = make_recipe([line(n, 100, "g") for n in names])
+        script = {f"100 g {n}": (food, 100.0, False) for n, food in zip(names, self.FIVE)}
+        return rid, script
+
+    def test_a_pick_is_taken_by_name(self):
+        rid = make_recipe([line("Patate", 100, "g")])
+        fake = FakeAI({"100 g Patate": ("potatoes", 100.0, False)}, pick={"potatoes": 2})
+        self.assertEqual(self.fill(fake, rid), "done")
+        self.assertEqual(fake.tasks(), ["ingredient_normalize", "nutrition_pick"])
+        self.assertEqual(fake.inputs("nutrition_pick"), [{
+            "foods": ["potatoes"],
+            "options": ["Potatoes, raw, skin\nPotatoes, flesh and skin, raw\n"
+                        "Sweet potato leaves, raw"]}])
+        (row,) = lines_of(rid)
+        self.assertEqual((row["nutrition_key"], row["nutrition_source"],
+                          row["nutrition_basis"], row["nutrition_confidence"], row["kcal"]),
+                         ("usda:potato", "usda", "ai_mapped_by_name", "medium", 77.0))
+
+    def test_estimated_grams_make_a_pick_low(self):
+        rid = make_recipe([line("Patate", None, None)])
+        fake = FakeAI({"Patate": ("potatoes", 150.0, True)}, pick={"potatoes": 2})
+        self.assertEqual(self.fill(fake, rid), "done")
+        self.assertEqual(fake.inputs("ingredient_normalize")[0]["lines"], ["Patate"])
+        (row,) = lines_of(rid)
+        self.assertEqual((row["nutrition_key"], row["nutrition_basis"],
+                          row["nutrition_confidence"], row["grams_estimated"]),
+                         ("usda:potato", "ai_mapped_by_name", "low", 1))
+        self.assertEqual((row["nutrition_grams"], row["kcal"]), (150.0, 115.5))
+
+    def test_entry_zero_and_no_options_go_to_the_estimate(self):
+        rid = make_recipe([line("Patate", 100, "g"), line("Pasta zorblax", 100, "g")])
+        fake = FakeAI({"100 g Patate": ("potatoes", 100.0, False),
+                       "100 g Pasta zorblax": ("zorblax paste", 100.0, False)},
+                      pick={"potatoes": 0})
+        self.assertEqual(self.fill(fake, rid), "done")
+        self.assertEqual(fake.tasks(), ["ingredient_normalize", "nutrition_pick",
+                                        "nutrition_estimate"])
+        self.assertEqual([i["foods"] for i in fake.inputs("nutrition_pick")],
+                         [["potatoes"]])
+        self.assertEqual(fake.inputs("nutrition_estimate"),
+                         [{"foods": ["potatoes", "zorblax paste"]}])
+        for row in lines_of(rid):
+            self.assertEqual((row["nutrition_source"], row["nutrition_basis"],
+                              row["nutrition_confidence"]), ("ai", "ai_estimate", "low"))
+
+    def test_no_options_means_no_pick_call(self):
+        rid = make_recipe([line("Pasta zorblax", 100, "g")])
+        fake = FakeAI({"100 g Pasta zorblax": ("zorblax paste", 100.0, False)})
+        self.assertEqual(self.fill(fake, rid), "done")
+        self.assertEqual(fake.tasks(), ["ingredient_normalize", "nutrition_estimate"])
+        self.assertEqual(lines_of(rid)[0]["nutrition_basis"], "ai_estimate")
+
+    def test_allow_hosted_reaches_every_call(self):
+        for allow in (False, True):
+            with self.subTest(allow_hosted=allow):
+                rid = make_recipe([line("Patate", 100, "g"),
+                                   line("Pasta zorblax", 100, "g")])
+                fake = FakeAI({"100 g Patate": ("potatoes", 100.0, False),
+                               "100 g Pasta zorblax": ("zorblax paste", 100.0, False)})
+                self.assertEqual(self.fill(fake, rid, allow_hosted=allow), "done")
+                self.assertEqual(fake.hosted(),
+                                 [("ingredient_normalize", allow),
+                                  ("nutrition_pick", allow),
+                                  ("nutrition_estimate", allow)])
+
+    def test_a_partial_reply_sends_the_unanswered_food_to_the_estimate(self):
+        # Round 6: food numbers 3, 2, 3, 4, 5 for five foods. Food 1 is not
+        # named: unanswered, so it gets the estimate; the others are taken.
+        rid, script = self.five_food_recipe()
+        reply = [{"food": 3, "entry": 1}, {"food": 2, "entry": 1}, {"food": 3, "entry": 1},
+                 {"food": 4, "entry": 2}, {"food": 5, "entry": 1}]
+        fake = FakeAI(script, pick_reply=lambda checked: reply)
+        self.assertEqual(self.fill(fake, rid), "done")
+        self.assertEqual(fake.inputs("nutrition_pick")[0]["foods"], list(self.FIVE))
+        self.assertEqual(fake.inputs("nutrition_estimate"), [{"foods": ["almonds"]}])
+        rows = lines_of(rid)
+        self.assertEqual([r["nutrition_key"] for r in rows],
+                         [None, "usda:water-bottled", "usda:sugar", "usda:potato",
+                          "usda:zucchini-raw"])
+        self.assertEqual([r["nutrition_basis"] for r in rows],
+                         ["ai_estimate"] + ["ai_mapped_by_name"] * 4)
+
+    def test_too_few_answers_fails_the_pass(self):
+        rid, script = self.five_food_recipe()
+        before = lines_of(rid)
+        reply = [{"food": 1, "entry": 1}, {"food": 2, "entry": 1}, {"food": 1, "entry": 1},
+                 {"food": 2, "entry": 1}, {"food": 1, "entry": 1}]
+        fake = FakeAI(script, pick_reply=lambda checked: reply)
+        self.assertEqual(self.fill(fake, rid), "pending")
+        self.assertEqual(fake.tasks(), ["ingredient_normalize", "nutrition_pick"])
+        self.assertEqual(recipe(rid)["nutrition_ai_error"], "invalid_answer")
+        self.assertEqual(lines_of(rid), before)
+
+    def test_off_exact_only_for_foods_left(self):
+        close = estimate(600, 20, 20, 52, 10)
+        rid = make_recipe([line("Mandorle", 50, "g")])
+        fake = FakeAI({"50 g Mandorle": ("almonds", 50.0, False)}, {"almonds": close},
+                      pick={"almonds": 0})
+        self.assertEqual(self.fill(fake, rid), "done")
+        (row,) = lines_of(rid)
+        self.assertEqual((row["nutrition_key"], row["nutrition_source"],
+                          row["nutrition_basis"], row["nutrition_confidence"]),
+                         ("off:almonds", "off", "ai_mapped_exact_name", "medium"))
+        rid = make_recipe([line("Mandorle", 50, "g")])
+        fake = FakeAI({"50 g Mandorle": ("almonds", 50.0, False)}, {"almonds": close},
+                      pick={"almonds": 1})
+        self.assertEqual(self.fill(fake, rid), "done")
+        self.assertEqual(fake.tasks(), ["ingredient_normalize", "nutrition_pick"])
+        (row,) = lines_of(rid)
+        self.assertEqual((row["nutrition_key"], row["nutrition_basis"]),
+                         ("usda:almonds", "ai_mapped_by_name"))
+
+    def test_household_rule_in_the_fill(self):
+        rid = make_recipe([line("olio extravergine di oliva", 1, "cucchiaio"),
+                           line("parmigiano grattugiato", 1, "cucchiaio"),
+                           line("cucchiaio olio", 1, None)])
+        fake = FakeAI({
+            "1 cucchiaio olio extravergine di oliva": ("olive oil, extra virgin", 1.0, False),
+            "1 cucchiaio parmigiano grattugiato": ("cheese, parmesan, grated", 5.0, True),
+            "1 cucchiaio olio": ("olive oil", 1.0, False)})
+        self.assertEqual(self.fill(fake, rid), "done")
+        oil, cheese, spoon_first = lines_of(rid)
+        self.assertAlmostEqual(oil["nutrition_grams"], 13.8)
+        self.assertEqual(oil["grams_estimated"], 0)
+        # no density for cheese: the model's grams and its flag
+        self.assertEqual((cheese["nutrition_grams"], cheese["grams_estimated"]), (5.0, 1))
+        # the spoon as the name's first word, no unit
+        self.assertAlmostEqual(spoon_first["nutrition_grams"], 13.8)
+        self.assertEqual(spoon_first["grams_estimated"], 0)
+
+    def test_batches_of_six_six_and_five(self):
+        foods = ("almonds", "water", "sugar", "potatoes", "zucchini", "lentils", "leek",
+                 "beet", "okra", "berries", "strawberries")
+        names = [f"Cibo {i:02d}" for i in range(len(foods))]
+        rid = make_recipe([line(n, 10, "g") for n in names])
+        fake = FakeAI({f"10 g {n}": (food, 10.0, False) for n, food in zip(names, foods)})
+        self.assertEqual(self.fill(fake, rid), "done")
+        self.assertEqual(fake.tasks(), ["ingredient_normalize", "ingredient_normalize",
+                                        "nutrition_pick", "nutrition_pick", "nutrition_pick",
+                                        "nutrition_estimate", "nutrition_estimate"])
+        self.assertEqual([len(i["foods"]) for i in fake.inputs("nutrition_pick")], [5, 5, 1])
+        self.assertEqual([len(i["foods"]) for i in fake.inputs("nutrition_estimate")], [6, 5])
+
+    def test_a_save_during_the_pick_call_is_stale(self):
+        rid = make_recipe([line("Patate", 100, "g")])
+        saved = [line("Patate", 250, "g")]
+        fake = FakeAI({"100 g Patate": ("potatoes", 100.0, False)}, pick={"potatoes": 2},
+                      hooks={2: lambda: resave(rid, saved)})
+        self.assertEqual(self.fill(fake, rid), "stale")
+        self.assertEqual(fake.tasks(), ["ingredient_normalize", "nutrition_pick"])
+        (row,) = lines_of(rid)
+        self.assertEqual((row["quantity"], row["kcal"], row["nutrition_key"]),
+                         (250.0, None, None))
+        self.assertIsNone(recipe(rid)["nutrition_ai_done_at"])
+
+    def unconfigured_router(self):
+        # The fresh database's Gemini row has no key: not_configured.
+        return mock.patch.object(R, "_default",
+                                 R.Router(keys=lambda p: None, resolver=FakeDns()))
+
+    def test_no_ai_configured_writes_nothing_and_logs_no_error(self):
+        # A regression guard: the real ai.run fails at the first call
+        # (ingredient_normalize, not_configured), before the pick and the
+        # household code.
+        rid = make_recipe([line("Patate", 100, "g"), line("Riso", 100, "g")])
+        before = lines_of(rid)
+        with self.unconfigured_router(), self.assertNoLogs(level="ERROR"):
+            self.assertEqual(ai_fill.fill_recipe(rid, allow_hosted=True), "pending")
+        self.assertEqual(lines_of(rid), before)
+        self.assertEqual(recipe(rid)["nutrition_ai_error"], "unavailable")
+
+    def test_no_pick_provider_writes_nothing_and_logs_no_error(self):
+        # ingredient_normalize answers; nutrition_pick reaches the real
+        # ai.run with no provider configured. The exact-name line is not
+        # written either: a pass writes all its lines or none.
+        real_run = ai.run
+
+        class NormalizeOnly(FakeAI):
+            def __call__(self, task, /, *, allow_hosted=True, **inputs):
+                if task == "ingredient_normalize":
+                    return super().__call__(task, allow_hosted=allow_hosted, **inputs)
+                self.calls.append((task, dict(inputs), allow_hosted))
+                return real_run(task, allow_hosted=allow_hosted, **inputs)
+
+        rid = make_recipe([line("Riso", 100, "g"), line("Patate", 100, "g")])
+        before = lines_of(rid)
+        fake = NormalizeOnly({"100 g Riso": ("rice, white, long-grain, raw", 100.0, False),
+                              "100 g Patate": ("potatoes", 100.0, False)})
+        with self.unconfigured_router(), self.assertNoLogs(level="ERROR"):
+            self.assertEqual(self.fill(fake, rid), "pending")
+        self.assertEqual(fake.tasks(), ["ingredient_normalize", "nutrition_pick"])
+        self.assertEqual(lines_of(rid), before)
+        self.assertEqual(recipe(rid)["nutrition_ai_error"], "unavailable")
+
+    def test_a_4_2_0_basis_is_done_and_refilled_on_recalculate(self):
+        rid = make_recipe([line("Patate", 100, "g", nutrition_source="usda",
+                                nutrition_confidence="medium",
+                                nutrition_basis="ai_mapped_checked",
+                                nutrition_key="usda:potato-skin", nutrition_grams=100.0,
+                                kcal=58.0, protein_g=2.6, carbs_g=12.4, fat_g=0.1,
+                                fiber_g=2.5)])
+        script = {"100 g Patate": ("potatoes", 100.0, False)}
+        fake = FakeAI(script, pick={"potatoes": 2})
+        self.assertEqual(self.fill(fake, rid), "nothing_to_do")
+        self.assertEqual(fake.calls, [])
+        fake = FakeAI(script, pick={"potatoes": 2})
+        self.assertEqual(self.fill(fake, rid, force=True), "done")
+        (row,) = lines_of(rid)
+        self.assertEqual((row["nutrition_key"], row["nutrition_basis"],
+                          row["nutrition_confidence"]),
+                         ("usda:potato", "ai_mapped_by_name", "medium"))
+
+    def test_a_dataset_error_in_the_option_lookup_keeps_pending(self):
+        rid = make_recipe([line("Patate", 100, "g")])
+        before = lines_of(rid)
+        fake = FakeAI({"100 g Patate": ("potatoes", 100.0, False)})
+        with mock.patch.object(resolve, "food_en_options",
+                               side_effect=sqlite3.OperationalError("disk I/O error")):
+            self.assertEqual(self.fill(fake, rid), "pending")
+        self.assertEqual(fake.tasks(), ["ingredient_normalize"])
+        self.assertEqual(lines_of(rid), before)
+        self.assertEqual(recipe(rid)["nutrition_ai_error"], "unavailable")
+
+    def test_ai_mapped_checked_is_never_written(self):
+        self.assertNotIn("ai_mapped_checked", Path(ai_fill.__file__).read_text())
+
+    def test_option_text(self):
+        rows = [{"name": "A" * 90}, {"name": "Two\nlines\rhere"}, {"name": None}]
+        self.assertEqual(ai_fill._option_text(rows),
+                         "A" * 80 + "\nTwo lines here\n")
+        self.assertEqual(ai_fill.PICKS_PER_CALL, 5)
 
 
 # ------------------------------------------------------------- staleness

@@ -220,6 +220,19 @@ class RegistrationRejects(unittest.TestCase):
         self.rejects("interactive", interactive=1)
         self.rejects("task name", name="Bad-Name")
 
+    def test_model_setting_is_validated(self):
+        # 4.3.0: a task may ask for the provider's nutrition model in place
+        # of its fast model (and only of its fast model).
+        from ai import registry
+        self.assertEqual(registry.MODEL_SETTINGS, frozenset({"nutrition"}))
+        self.assertIsNone(Registry().register(make(model_setting=None)).model_setting)
+        task = Registry().register(make(role="fast", model_setting="nutrition"))
+        self.assertEqual(task.model_setting, "nutrition")
+        self.rejects("model_setting", role="quality", model_setting="nutrition")
+        for bad in ("other", "", 1):
+            with self.subTest(bad=bad):
+                self.rejects("model_setting", model_setting=bad)
+
     def test_a_total_below_the_routers_budget_floor_is_refused(self):
         # Review #14c, 7: below RESERVE_WAIT_S + MIN_ATTEMPT_S (6 s) a task
         # could never send.
@@ -239,7 +252,7 @@ class RegistrationRejects(unittest.TestCase):
         self.assertEqual({t.name for t in registry.tasks()},
                          {"recipe_generate", "recipe_import_page", "translate_terms",
                           "household_self_test", "recipe_generate_local",
-                          "ingredient_normalize", "nutrition_estimate"})
+                          "ingredient_normalize", "nutrition_estimate", "nutrition_pick"})
 
     def test_duplicate_name(self):
         reg = Registry()
@@ -408,6 +421,9 @@ class ProjectionAndCheck(unittest.TestCase):
         self.assertEqual((e.reason, e.path, str(e)), ("markup", "$[0]", "markup at $[0]"))
         with self.assertRaises(Exception):
             CheckFailed("the reply said <x>")
+        # 4.3.0: a pick reply that answers fewer than half of the foods.
+        e = CheckFailed("too_few_answers")
+        self.assertEqual((e.reason, e.path), ("too_few_answers", "$"))
 
 
 class Inputs(unittest.TestCase):
@@ -872,7 +888,8 @@ class ImportHygiene(unittest.TestCase):
             "i18n/translate.py": {"ai", "ai.tasks.translate_terms"},
             # 4.2.0: the AI nutrition fill pass, with the tasks' batch limits
             "nutrition/ai_fill.py": {"ai", "ai.tasks.ingredient_normalize",
-                                     "ai.tasks.nutrition_estimate"},
+                                     "ai.tasks.nutrition_estimate",
+                                     "ai.tasks.nutrition_pick"},
             # 4.2.0 Task 4: the worker asks ai.available before a pass
             "nutrition/ai_worker.py": {"ai"},
         }

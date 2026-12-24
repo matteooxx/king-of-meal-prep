@@ -1000,6 +1000,8 @@ def _provider_view(p) -> dict:
     `context_tokens` is the figure in force (the owner's, else the class
     default), `context_tokens_set` the owner's (null: none),
     `context_tokens_default` the class default (null: none).
+    `nutrition_model`: the model the nutrition tasks use on this provider
+    in place of its fast model (4.3.0; null: none; private providers only).
     `rung`: the structured-output rung this worker would use next (R2.5
     ladder; null for a kind without one). `local_confirmed`: the owner
     confirmed it as local for the URL it has now (R3.1), with
@@ -1023,6 +1025,7 @@ def _provider_view(p) -> dict:
         "context_tokens": p.context_tokens,
         "context_tokens_set": p.context_tokens_set,
         "context_tokens_default": ai_store.default_context_tokens(p.address_class),
+        "nutrition_model": p.nutrition_model,
         "key": {"set": bool(key), "length": len(key)},
         "key_set": bool(key),
         "state": router.provider_state(p),
@@ -1120,10 +1123,10 @@ def ai_providers():
 AI_KEY_FIELD = "key"
 AI_CREATE_FIELDS = (
     "Only kind, label, base_url, enabled, priority, models, daily_caps, "
-    "context_tokens and key can be set here.")
+    "context_tokens, nutrition_model and key can be set here.")
 AI_EDIT_FIELDS = (
     "Only label, base_url, enabled, priority, models, daily_caps, "
-    "context_tokens and key can be changed here.")
+    "context_tokens, nutrition_model and key can be changed here.")
 AI_KEY_EMPTY = "The key is empty. To remove the key, send null."
 AI_KEY_NOT_SAVED = "The key could not be saved. Try again."
 AI_DELETE_NO_BODY = "Deleting takes no parameters."
@@ -1203,7 +1206,7 @@ class _KeyNotSaved(Exception):
 def ai_provider_create():
     """Add a provider (R2.4): {kind: gemini | openai_compat, label,
     base_url (openai_compat), enabled, priority, models, daily_caps,
-    context_tokens, key} (ai.store.create_provider; `key` optional). The
+    context_tokens, nutrition_model, key} (ai.store.create_provider; `key` optional). The
     base URL is classified before anything is stored: refused or
     unresolvable -> 400 with its sentence, nothing stored. The new id's key
     line is always written (empty without a key), inside the creating
@@ -1243,7 +1246,7 @@ def ai_provider_create():
 @limiter.limit("60 per hour")
 def ai_provider_patch(provider_id: int):
     """Edit a provider: label, base_url, enabled, priority, models,
-    daily_caps, context_tokens (ai.store.update_provider validates each;
+    daily_caps, context_tokens, nutrition_model (ai.store.update_provider validates each;
     a new base URL is re-classified, its local confirmation and boundary
     violation cleared) and `key`: a string sets it, null removes it (the
     line written empty), absent leaves it. The key is never echoed.

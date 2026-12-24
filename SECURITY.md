@@ -129,7 +129,8 @@ of a recipe page fetched from a URL you give when recipe-scrapers cannot read
 it, the English names of a saved recipe and its ingredients that neither
 the translation cache nor the built-in dictionary knows (sent in the
 background after the save), or, for AI nutrition, a recipe's servings and
-ingredient lines and the English food names the AI returned for them (see
+ingredient lines, the English food names the AI returned for them and the
+names of USDA entries (see
 AI Nutrition). No general task takes household data. A personal
 task goes only to a provider confirmed as local (see Household Data). The key
 travels in a header (`x-goog-api-key` for Gemini, `Authorization: Bearer` when
@@ -201,16 +202,27 @@ leave both out.
 
 ### AI Nutrition
 
-The AI nutrition pass (4.2.0) fills the nutrition of recipe ingredient lines
-through two general tasks. `ingredient_normalize` receives the recipe's
-servings as a number and the ingredient lines it may fill, each as "quantity
-unit name" built from the stored line; `nutrition_estimate` receives the
-English base-food names that the first task returned. Nothing else is sent:
-not the recipe name, its steps, notes or the translated (Italian) names the
-app stores, not lines with values you typed or with an entry you picked, and
-no household data. Picks made before 4.2.0 were not recorded, so those lines
+The AI nutrition pass (4.2.0, extended in 4.3.0) fills the nutrition of
+recipe ingredient lines through three general tasks. `ingredient_normalize`
+receives the recipe's servings as a number and the ingredient lines it may
+fill, each as "quantity unit name" built from the stored line;
+`nutrition_pick` receives the English base-food names that the first task
+returned and, for each, the names of up to 15 entries of the public USDA
+table (each cut to 80 characters); `nutrition_estimate` receives the English
+base-food names that are left after the pick. Nothing else is sent: not the
+recipe name, its steps, notes or the translated (Italian) names the app
+stores, not lines with values you typed or with an entry you picked, and no
+household data. Picks made before 4.2.0 were not recorded, so those lines
 are sent like any other until you pick again. Answers are validated before
 anything is stored, and an AI estimate is stored labelled as one.
+
+A provider at a private address can have a nutrition model, which the three
+nutrition tasks use in place of its fast model. It cannot be set on a hosted
+provider (Gemini included), and a provider that has one cannot be moved to a
+hosted address: a hosted provider needs a daily cap for every model it
+serves, and a second model under the fast cap would escape it. The name is
+kept in `settings_kv` (`ai_provider_<id>_nutrition_model`), so a full backup
+holds it and a portable export does not, like the provider's context figure.
 
 Upgrading to schema 10 marks every recipe that is not archived as waiting
 for this pass. That backfill, and every retry after a failed pass, runs only

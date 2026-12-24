@@ -16,10 +16,12 @@ household input, no needs: a generic task.
 The prompt numbers the foods 1..n and each answer item carries its food's
 number back (`item`), so a swapped, repeated or skipped answer is caught.
 A caller sends at most BATCH_MAX foods per call (Task 3 chunks): the
-reply's estimated size (min_output_tokens, 916 for BATCH_MAX foods) has a
+reply's estimated size (min_output_tokens, 556 for BATCH_MAX foods) has a
 margin over answers measured on a small model's tokenizer (gemma3:4b,
 2026-12-22: 30 foods pretty-printed took up to 2,452 tokens), but it is an
-estimate, not a guarantee.
+estimate, not a guarantee. BATCH_MAX is 6 since 4.3.0: in the measured
+prototype (evaluation round 6) a call of 10 foods ran into the attempt
+timeout on a slow local model, a call of 6 did not.
 
 Output, after `check`: a list with exactly one item per food, in the same
 order, each {"kcal", "protein_g", "carbs_g", "fat_g", "fiber_g"} per 100 g,
@@ -76,13 +78,13 @@ from ai.registry import (
 
 FOODS_MAX = 200   # one per ingredient line of a recipe (at most 200)
 FOOD_MAX = 80     # ingredient_normalize.FOOD_MAX
-BATCH_MAX = 10    # foods per call (module docstring)
+BATCH_MAX = 6     # foods per call (module docstring)
 # Output tokens budgeted per food, and for the array and its wrapper. The
 # floor covers the router's own byte estimate of a worst-case answer (indent=2,
-# 17-digit decimals: 680 for BATCH_MAX foods) and realistic replies measured
+# 17-digit decimals: 680 for 10 foods) and realistic replies measured
 # with gemma3:4b's tokenizer (up to about 80 tokens a food). That tokenizer
 # splits digits one by one, so the 17-digit worst case takes up to about
-# 1,470 real tokens: above the floor, still within max_output_tokens (2,048;
+# 1,470 real tokens (10 foods): above the floor, still within max_output_tokens (2,048;
 # tests/test_z_ai_nutrition_tasks.py checks a digit-aware estimate with a
 # margin).
 TOKENS_PER_FOOD = 90
@@ -123,7 +125,7 @@ def build(inputs: Mapping[str, Any]) -> Prompt:
 def min_output_tokens(inputs: Mapping[str, Any]) -> int:
     """The output this call is budgeted (R2.5): TOKENS_PER_FOOD per food
     plus TOKENS_WRAPPER; the router clamps it to max_output_tokens.
-    BATCH_MAX foods are budgeted 916 of the 2,048. An estimate with margin
+    BATCH_MAX foods are budgeted 556 of the 2,048. An estimate with margin
     (module docstring), not a guarantee."""
     return TOKENS_PER_FOOD * len(inputs["foods"]) + TOKENS_WRAPPER
 
@@ -259,7 +261,7 @@ TASK = register(Task(
     build=build,
     check=check,
     # As every other task (see ingredient_normalize); BATCH_MAX foods are
-    # budgeted 916 (min_output_tokens).
+    # budgeted 556 (min_output_tokens).
     max_output_tokens=2048,
     min_output_tokens=min_output_tokens,  # grows with the foods
     attempt_timeout_s=60,
@@ -268,4 +270,7 @@ TASK = register(Task(
     daily_cap=UNLIMITED,
     # Runs in the background pass (Task 4): waits for its budget.
     interactive=False,
+    # A private provider's nutrition model, when set, in place of its fast
+    # model (ai/router.py).
+    model_setting="nutrition",
 ))

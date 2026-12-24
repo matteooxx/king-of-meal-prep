@@ -1,0 +1,22 @@
+{
+  "source": "evaluation round 6, a recorded pick request and its rejected reply, 2026-12-23",
+  "foods": [
+    "borlotti beans, canned",
+    "pasta, dry",
+    "rice, white, long-grain, raw",
+    "oats, rolled",
+    "salmon, raw"
+  ],
+  "options": [
+    "Beans, baked, canned, with beef\nBeans, baked, canned, with pork\nBeans, navy, mature seeds, canned\nBeans, baked, canned, with franks\nBeans, white, mature seeds, canned\nBeans, pinto, canned, drained solids\nBeans, baked, canned, no salt added\nBeans, baked, canned, plain or vegetarian\nBeans, black turtle, mature seeds, canned\nBeans, shellie, canned, solids and liquids\nBeans, great northern, mature seeds, canned\nBeans, cranberry (roman), mature seeds, canned\nBeans, kidney, all types, mature seeds, canned\nBeans, baked, canned, with pork and sweet sauce\nBeans, baked, canned, with pork and tomato sauce",
+    "Pasta, dry, enriched\nPasta, dry, unenriched\nPasta, fresh-refrigerated, plain, as purchased\nPasta, fresh-refrigerated, spinach, as purchased\nPasta, whole grain, 51% whole wheat, remaining unenriched semolina, dry\nPasta, whole-wheat, dry (Includes foods for USDA's Food Distribution Program)\nPasta, whole grain, 51% whole wheat, remaining enriched semolina, dry (Includes \nSauce, pasta, spaghetti/marinara, ready-to-serve\nTortellini, pasta with cheese filling, fresh-refrigerated, as purchased\nOLIVE GARDEN, chicken parmigiana without pasta\nCARRABBA'S ITALIAN GRILL, chicken parmesan without cavatappi pasta\nPasta, gluten-free, corn, dry\nSauce, pasta, spaghetti/marinara, ready-to-serve, low sodium",
+    "Rice, white, long-grain, regular, raw, enriched\nRice, white, long-grain, regular, raw, unenriched\nRice, white, long-grain, parboiled, enriched, dry\nRice, white, long-grain, parboiled, unenriched, dry\nRice, white, long-grain, precooked or instant, enriched, dry\nRice, white, medium-grain, raw, enriched\nRice, white, short-grain, raw, unenriched\nRice, white, medium-grain, raw, unenriched\nRice, brown, long-grain, raw (Includes foods for USDA's Food Distribution Progra\nRice, white, short-grain, enriched, uncooked",
+    "Oil, oat\nBreakfast bars, oats, sugar, raisins, coconut (include granola bar)\nOat bran, raw\nBread, oat bran\nBagels, oat bran\nMuffins, oat bran\nRolls, dinner, oat bran\nOat flour, partially debranned\nCereals, QUAKER, Quick Oats, Dry\nCereals, QUAKER, Quick Oats with Iron, Dry\nCereals, QUAKER, Oat Bran, QUAKER/MOTHER'S Oat Bran, dry\nFormulated bar, high fiber, chewy, oats and chocolate\nFormulated bar, MARS SNACKFOOD US, SNICKERS MARATHON Honey Nut Oat Bar\nCereals ready-to-eat, OAT BRAN FLAKES, HEALTH VALLEY\nCereals ready-to-eat, QUAKER, QUAKER OAT LIFE, plain",
+    "Fish, salmon, chum, raw\nFish, salmon, pink, raw\nFish, salmon, chinook, raw\nFish, salmon, sockeye, raw\nFish, salmon, coho, wild, raw\nFish, salmon, coho, farmed, raw\nFish, salmon, Atlantic, wild, raw\nFish, salmon, Atlantic, farmed, raw\nFish, Salmon, Chum, raw (Alaska Native)\nFish, salmon, coho (silver), raw (Alaska Native)\nFish, salmon, sockeye (red), raw (Alaska Native)\nFish, salmon, king (chinook), raw (Alaska Native)\nFish, salmon, chum, dried (Alaska Native)\nFish, salmon, tipnuk, fermented (Alaska Native)\nFish, salmon, red, (sockeye), kippered (Alaska Native)"
+  ],
+  "reply": "[{\"food\":3,\"entry\":1},{\"food\":2,\"entry\":1},{\"food\":3,\"entry\":1},{\"food\":4,\"entry\":9},{\"food\":5,\"entry\":2}]",
+  "full_names": {
+    "Pasta, whole grain, 51% whole wheat, remaining enriched semolina, dry (Includes ": "Pasta, whole grain, 51% whole wheat, remaining enriched semolina, dry (Includes foods for USDA's Food Distribution Program)",
+    "Rice, brown, long-grain, raw (Includes foods for USDA's Food Distribution Progra": "Rice, brown, long-grain, raw (Includes foods for USDA's Food Distribution Program)"
+  }
+}

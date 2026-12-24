@@ -168,7 +168,7 @@ def _ai_checks(client, headers) -> None:
     assert set(tasks) == {"recipe_generate", "recipe_import_page",
                           "translate_terms", "household_self_test",
                           "recipe_generate_local", "ingredient_normalize",
-                          "nutrition_estimate"}, tasks
+                          "nutrition_estimate", "nutrition_pick"}, tasks
     for name, task in tasks.items():
         # R3.4: a personal task needs a confirmed local server.
         reason = "local_ai_required" if task["privacy"] == "personal" else "not_configured"
@@ -282,7 +282,8 @@ def _no_ai_pass(client, headers) -> None:
     tasks = client.get("/api/ai/status").get_json()["tasks"]
     assert set(tasks) == {"recipe_generate", "recipe_import_page", "translate_terms",
                           "household_self_test", "recipe_generate_local",
-                          "ingredient_normalize", "nutrition_estimate"}
+                          "ingredient_normalize", "nutrition_estimate",
+                          "nutrition_pick"}
     for task_name, task in tasks.items():
         # R3.4: a personal task needs a confirmed local server.
         reason = "local_ai_required" if task["privacy"] == "personal" else "not_configured"

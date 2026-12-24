@@ -24,6 +24,7 @@ _ROOT = data_dir()  # refuses a DB_PATH outside the temporary directory
 import json  # noqa: E402
 import logging  # noqa: E402
 import os  # noqa: E402
+import re  # noqa: E402
 import sqlite3  # noqa: E402
 import subprocess  # noqa: E402
 import threading  # noqa: E402
@@ -732,8 +733,15 @@ class ThreadTests(unittest.TestCase):
 # ---------------------------------------------------------- 3. the routes
 
 
+def pick_answer(user: str) -> list[dict]:
+    """A valid nutrition_pick reply: entry 0 (none) for each "Food i:"
+    block of the user text (as tests/test_z_ai_boundary.py picked)."""
+    count = sum(1 for text in user.split("\n") if re.match(r"Food \d+: ", text))
+    return [{"food": i, "entry": 0} for i in range(1, count + 1)]
+
+
 class GeminiSend:
-    """A Router `send` standing in for Gemini: valid answers for the two
+    """A Router `send` standing in for Gemini: valid answers for the three
     nutrition tasks (as tests/test_z_ai_boundary.py HostedGemini)."""
 
     def __init__(self):
@@ -743,7 +751,13 @@ class GeminiSend:
         self.sent.append(request.url)
         payload = json.loads(request.body)
         schema = payload["generationConfig"]["responseSchema"]
-        listed = json.loads(payload["contents"][0]["parts"][0]["text"].rsplit("\n", 1)[1])
+        text = payload["contents"][0]["parts"][0]["text"]
+        if "entry" in schema["items"].get("properties", {}):
+            value = pick_answer(text)
+            return {"candidates": [{"content": {"parts": [{"text": json.dumps(value)}]},
+                                    "finishReason": "STOP"}],
+                    "usageMetadata": {"promptTokenCount": 1, "candidatesTokenCount": 1}}
+        listed = json.loads(text.rsplit("\n", 1)[1])
         if "food_en" in schema["items"].get("properties", {}):
             value = [{"line": e["line"], "food_en": "zorblax paste", "grams": 150,
                       "grams_estimated": True} for e in listed]
@@ -1310,14 +1324,18 @@ class ProvenanceTests(RouteCase):
 
 class Net:
     """A Router `send` for Gemini and OpenAI-compatible providers: valid
-    answers for the two nutrition tasks; a host in `down` fails to connect."""
+    answers for the three nutrition tasks; a host in `down` fails to
+    connect."""
 
     def __init__(self):
         self.sent: list[str] = []
         self.down: set[str] = set()
 
     @staticmethod
-    def answer(task, listed):
+    def answer(task, text):
+        if task == "nutrition_pick":
+            return pick_answer(text)
+        listed = json.loads(text.rsplit("\n", 1)[1])
         if task == "ingredient_normalize":
             return [{"line": e["line"], "food_en": "zorblax paste", "grams": 150,
                      "grams_estimated": True} for e in listed]
@@ -1331,16 +1349,16 @@ class Net:
         payload = json.loads(request.body)
         if "generationConfig" in payload:
             schema = payload["generationConfig"]["responseSchema"]
-            task = ("ingredient_normalize" if "food_en" in schema["items"].get(
-                "properties", {}) else "nutrition_estimate")
+            props = schema["items"].get("properties", {})
+            task = ("ingredient_normalize" if "food_en" in props
+                    else "nutrition_pick" if "entry" in props else "nutrition_estimate")
             text = payload["contents"][0]["parts"][0]["text"]
-            value = self.answer(task, json.loads(text.rsplit("\n", 1)[1]))
+            value = self.answer(task, text)
             return {"candidates": [{"content": {"parts": [{"text": json.dumps(value)}]},
                                     "finishReason": "STOP"}],
                     "usageMetadata": {"promptTokenCount": 1, "candidatesTokenCount": 1}}
         task = payload["response_format"]["json_schema"]["name"]
-        listed = json.loads(payload["messages"][-1]["content"].rsplit("\n", 1)[1])
-        value = {"result": self.answer(task, listed)}
+        value = {"result": self.answer(task, payload["messages"][-1]["content"])}
         return {"choices": [{"index": 0, "finish_reason": "stop",
                              "message": {"role": "assistant", "content": json.dumps(value)}}],
                 "usage": {"prompt_tokens": 11, "completion_tokens": 22}}

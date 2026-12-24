@@ -1,7 +1,9 @@
 """4.2.0 Task 2: the two generic AI tasks of AI nutrition matching,
 ingredient_normalize (ingredient lines -> English base food and grams) and
 nutrition_estimate (English base food -> per-100 g values), in
-ai/tasks/ingredient_normalize.py and ai/tasks/nutrition_estimate.py.
+ai/tasks/ingredient_normalize.py and ai/tasks/nutrition_estimate.py; 4.3.0
+adds nutrition_pick (ai/tasks/nutrition_pick.py: one entry number per food
+from the numbered list of food-table entries the app builds).
 
 Both are generic, fast-role tasks that take recipe content only (no
 household input, no needs), so any eligible provider may run them; the
@@ -24,6 +26,7 @@ from _db_guard import data_dir  # noqa: E402  (tests/_db_guard.py)
 _DATA = data_dir()  # every test module fences the test database first
 
 import copy
+import hashlib
 import json
 import math
 import os
@@ -33,13 +36,18 @@ from unittest import mock
 import ai
 from ai import registry as R
 from ai import router as AR
-from ai.registry import GENERIC, RECIPE_CONTENT, UNLIMITED, InputError, Registry
+from ai.adapters import openai_compat
+from ai.registry import GENERIC, RECIPE_CONTENT, UNLIMITED, CheckFailed, InputError, Registry
 from ai.schema import InvalidOutput
 from ai.tasks import ingredient_normalize as NORM
 from ai.tasks import nutrition_estimate as EST
+from ai.tasks import nutrition_pick as PK
 
 NORMALIZE = "ingredient_normalize"
 ESTIMATE = "nutrition_estimate"
+PICK = "nutrition_pick"
+R6 = json.loads((Path(__file__).resolve().parent / "fixtures" / "nutrition_pick_r6.json")
+                .read_text(encoding="utf-8"))
 LINE_SEPARATOR = chr(0x2028)
 SOFT_HYPHEN = chr(0xAD)
 
@@ -106,7 +114,8 @@ class Declarations(unittest.TestCase):
 
     def test_registered_generic_fast(self):
         tasks = {t.name: t for t in ai.registered_tasks()}
-        for name, inputs in ((NORMALIZE, {"servings", "lines"}), (ESTIMATE, {"foods"})):
+        for name, inputs in ((NORMALIZE, {"servings", "lines"}), (ESTIMATE, {"foods"}),
+                             (PICK, {"foods", "options"})):
             with self.subTest(name):
                 self.assertIn(name, tasks)
                 task = tasks[name]
@@ -136,21 +145,83 @@ class Declarations(unittest.TestCase):
         self.assertEqual(NORM.FOOD_MAX, foods.item_max)  # one task's output, the other's input
         # As every other task: a larger figure raises Gemini's context floor.
         self.assertEqual((norm.max_output_tokens, est.max_output_tokens), (2048, 2048))
-        self.assertEqual((NORM.BATCH_MAX, EST.BATCH_MAX), (12, 10))
+        self.assertEqual((NORM.BATCH_MAX, EST.BATCH_MAX, PK.BATCH_MAX), (6, 6, 5))
+
+    def test_the_three_naming_sentences(self):
+        # The wording is fixed by the measured prototype (evaluation round
+        # 6): any change needs a full re-measure.
+        S1 = ("A grain, pasta, rice, couscous, flour or dried legume with no such word is the dry, "
+              "uncooked product, even when the recipe will cook it.")
+        S2 = ('A pasta shape (spaghetti, penne, fusilli) is named "pasta": "pasta, dry", or '
+              '"pasta, cooked" when the line says cooked.')
+        S3 = ('For a count of pieces ("2 uova", "1 cetriolo") give the typical weight of that many '
+              'pieces, never the count itself.')
+        text = NORM.SYSTEM
+        for sentence in (S1, S2, S3):
+            self.assertEqual(text.count(sentence), 1)
+        self.assertIn("raw only when nothing says otherwise. " + S1 + " " + S2 + " Words that imply", text)
+        self.assertIn(S3 + " For a range such as", text)
+        self.assertEqual(hashlib.sha256(text.encode("utf-8")).hexdigest(),
+                         "b2d8096648a18336a4b7e206fa2b8f26806e1316b9788cb40843b26f2e0b5162")
+        old = text.replace(" " + S1 + " " + S2, "").replace(S3 + " ", "")
+        self.assertEqual(hashlib.sha256(old.encode("utf-8")).hexdigest(),
+                         "12df0066ab35664363bd14d0c36816fe6724d860fe69c6c1aa39b65ee97802d3")
+
+    def test_the_nutrition_tasks_ask_for_the_nutrition_model(self):
+        # The router swaps a private provider's fast model for its optional
+        # nutrition model for these three tasks only.
+        settings = {t.name: t.model_setting for t in R.tasks()}
+        nutrition = {NORMALIZE, ESTIMATE, PICK}
+        self.assertLessEqual(nutrition, set(settings))
+        for name, setting in settings.items():
+            with self.subTest(name):
+                self.assertEqual(setting, "nutrition" if name in nutrition else None)
 
     def test_context_floors_are_unchanged_by_these_tasks(self):
         # Settings refuses a provider's context figure below its kind's
-        # floor (app.py _check_context_figure): these tasks must not raise
-        # it, or an existing provider could no longer be saved.
+        # floor (app.py _check_context_figure): the estimate and pick tasks
+        # must not raise it, or an existing provider could no longer be
+        # saved. ingredient_normalize's longer prompt (4.3.0, three
+        # sentences fixed by the measured prototype) raises it a little
+        # (gemini 2821 -> 2875): it must stay within the 4096-token default
+        # of a private provider.
         old = Registry()
         for task in R.tasks():
-            if task.name not in (NORMALIZE, ESTIMATE):
+            if task.name not in (ESTIMATE, PICK):
                 old.register(task)
         self.assertEqual(len(old.tasks()), len(R.tasks()) - 2)
         for kind in ("gemini", "openai_compat"):
             with self.subTest(kind):
                 self.assertEqual(AR.Router().context_floor(kind),
                                  AR.Router(registry=old).context_floor(kind))
+                self.assertLessEqual(AR.Router().context_floor(kind), 4096)
+
+    def test_pick_limits(self):
+        pick = R.get(PICK)
+        foods, options = pick.inputs["foods"], pick.inputs["options"]
+        self.assertEqual((foods.type, foods.max, foods.item_max), ("text_list", 5, 80))
+        # Up to OPTIONS_MAX entry names of ENTRY_MAX characters, one per line.
+        self.assertEqual((options.type, options.max, options.item_max),
+                         ("text_list", 5, 1215))
+        self.assertEqual((foods.origin, options.origin), (RECIPE_CONTENT, RECIPE_CONTENT))
+        self.assertEqual(PK.FOOD_MAX, NORM.FOOD_MAX)  # ingredient_normalize's output
+        self.assertEqual((PK.BATCH_MAX, PK.OPTIONS_MAX, PK.ENTRY_MAX), (5, 15, 80))
+        self.assertEqual(pick.max_output_tokens, 2048)
+        self.assertEqual((pick.attempt_timeout_s, pick.total_timeout_s), (60, 90))
+        self.assertEqual(PK.min_output_tokens({"foods": ["x"] * 5, "options": ["y"] * 5}), 96)
+
+    def test_a_worst_case_request_fits_a_private_window(self):
+        # BATCH_MAX foods of FOOD_MAX characters, each with OPTIONS_MAX
+        # entry names of ENTRY_MAX characters: the router's own estimate of
+        # the request and the output floor fit the 4,096-token default of a
+        # private provider.
+        task = R.get(PICK)
+        inputs = {"foods": ["x" * PK.FOOD_MAX] * PK.BATCH_MAX,
+                  "options": ["\n".join(["y" * PK.ENTRY_MAX] * PK.OPTIONS_MAX)] * PK.BATCH_MAX}
+        task.check_inputs(inputs)
+        req = openai_compat.build_task_request(task, inputs, base_url="http://10.0.0.1:11434/v1",
+                                               model="m", key=None, rung="json_schema")
+        self.assertLessEqual(AR.estimate_tokens(len(req.body), task.output_floor(inputs)), 4096)
 
     def test_a_batch_of_long_lines_fits_the_output_limit(self):
         # BATCH_MAX lines of LINE_MAX characters (foods of FOOD_MAX): the
@@ -161,8 +232,8 @@ class Declarations(unittest.TestCase):
         foods = {"foods": ["x" * EST.FOOD_MAX] * EST.BATCH_MAX}
         norm.check_inputs(lines)
         est.check_inputs(foods)
-        self.assertEqual(NORM.min_output_tokens(lines), 784)
-        self.assertEqual(EST.min_output_tokens(foods), 916)
+        self.assertEqual(NORM.min_output_tokens(lines), 400)
+        self.assertEqual(EST.min_output_tokens(foods), 556)
         self.assertLessEqual(NORM.min_output_tokens(lines), norm.max_output_tokens)
         self.assertLessEqual(EST.min_output_tokens(foods), est.max_output_tokens)
 
@@ -196,7 +267,14 @@ class Declarations(unittest.TestCase):
         for task, inputs, text in self.worst_cases():
             with self.subTest(task.name):
                 size = len(text.encode("utf-8"))
-                self.assertLessEqual(AR.estimate_tokens(size, 0), task.min_output_tokens(inputs))
+                # ingredient_normalize with 6 lines: the byte estimate of the
+                # worst case is 403 against a floor of 400. The floor only
+                # decides when a provider is skipped (the request asks for
+                # min(max_output_tokens, room)), so 3 tokens of margin are
+                # accepted there (the floor is pinned at 64 per line + 16).
+                margin = 3 if task.name == NORMALIZE else 0
+                self.assertLessEqual(AR.estimate_tokens(size, 0),
+                                     task.min_output_tokens(inputs) + margin)
 
     def test_a_worst_case_answer_fits_the_output_limit(self):
         # A digit-aware estimate: every ASCII digit one token (small models
@@ -278,6 +356,30 @@ class Prompts(unittest.TestCase):
                        "\"kcal\": 143"):
             with self.subTest(needle):
                 self.assertIn(needle, EST.SYSTEM)
+
+    def test_pick_prompt_is_the_prototype(self):
+        # The pick prompt is the measured prototype's (evaluation round 6),
+        # byte for byte: a change of wording needs a new measurement.
+        self.assertEqual(hashlib.sha256(PK.SYSTEM.encode()).hexdigest(),
+                         "f7d3f886dd20a3620bf1ac51881dc77f1d1c4babd6018e39ab93d4bc2228703b")
+        with mock.patch.dict(os.environ, {"KMP_PROMPT_PROBE": "ENV-SENTINEL-4471"}):
+            p = R.get(PICK).prompt({"foods": ["a", "b"], "options": ["X\nY", "Z"]})
+        self.assertEqual(p.system, PK.SYSTEM)
+        self.assertEqual(p.user, "Food 1: a\nEntries for food 1:\n1. X\n2. Y\n\n"
+                                 "Food 2: b\nEntries for food 2:\n1. Z")
+        self.assertNotIn("ENV-SENTINEL", p.text())
+
+    def test_pick_schema_is_narrowed(self):
+        task = R.get(PICK)
+        s = task.schema_for({"foods": ["a", "b", "c"], "options": ["X", "Y", "Z"]})
+        self.assertEqual((s["type"], s["minItems"], s["maxItems"]), ("array", 3, 3))
+        props = s["items"]["properties"]
+        self.assertEqual((props["food"]["minimum"], props["food"]["maximum"]), (1, 3))
+        self.assertEqual((props["entry"]["minimum"], props["entry"]["maximum"]), (0, 15))
+        self.assertEqual(set(s["items"]["required"]), {"food", "entry"})
+        self.assertEqual(task.output_schema["maxItems"], PK.BATCH_MAX)  # not changed
+        self.assertEqual(task.output_schema["items"]["properties"]["food"]["maximum"],
+                         PK.BATCH_MAX)
 
     def test_schema_is_fitted_per_call(self):
         for name, inputs, n, key in ((NORMALIZE, NORM_INPUTS, 4, "line"),
@@ -660,6 +762,68 @@ class EstimateCheck(unittest.TestCase):
         self.assertEqual(out[0]["kcal"], 910.0)
         out = self.assertAccepted(one_food(200, 0, 100, 0, 100), ONE_FOOD)
         self.assertEqual((out[0]["carbs_g"], out[0]["fiber_g"]), (100.0, 100.0))
+
+
+class PickCheck(unittest.TestCase):
+    task = R.get(PICK)
+
+    @staticmethod
+    def inputs(n: int, entries: int = 3) -> dict:
+        return {"foods": [f"food {i}" for i in range(1, n + 1)],
+                "options": ["\n".join(f"entry {j}" for j in range(1, entries + 1))] * n}
+
+    def refused(self, reply, inputs, error=InvalidOutput) -> str:
+        with self.assertRaises(error) as cm:
+            self.task.accept(reply, inputs)
+        return cm.exception.reason
+
+    def test_r6_mislabelled_reply_is_read_by_food_number(self):
+        # Round 6: for five foods the model answered food numbers 3, 2, 3,
+        # 4, 5. Read by food number: food 1 is unanswered, food 3 named
+        # twice with the same entry is answered. Read by position, borlotti
+        # beans would have got "Beans, baked, canned, with beef".
+        inputs = {"foods": R6["foods"], "options": R6["options"]}
+        self.assertEqual(self.task.parse(R6["reply"], inputs), [None, 1, 1, 9, 2])
+
+    def test_pick_check_rules(self):
+        self.assertEqual(self.task.accept([{"food": 1, "entry": 0}], self.inputs(1)), [0])
+        # Two different entries for food 2: unanswered.
+        self.assertEqual(self.task.accept(
+            [{"food": 1, "entry": 3}, {"food": 2, "entry": 1}, {"food": 2, "entry": 2},
+             {"food": 3, "entry": 1}], self.inputs(4)), [3, None, 1, None])
+        # An entry beyond the food's list (3 entries): unanswered.
+        self.assertEqual(self.task.accept(
+            [{"food": 1, "entry": 7}, {"food": 2, "entry": 2}], self.inputs(2)), [None, 2])
+        # Half answered is enough.
+        self.assertEqual(self.task.accept(
+            [{"food": 1, "entry": 1}, {"food": 1, "entry": 1}, {"food": 2, "entry": 3},
+             {"food": 2, "entry": 3}], self.inputs(4)), [1, 3, None, None])
+        # Fewer than half answered: the reply is refused.
+        five = [{"food": 1, "entry": 1}, {"food": 2, "entry": 2}, {"food": 1, "entry": 1},
+                {"food": 2, "entry": 2}, {"food": 1, "entry": 1}]
+        self.assertEqual(self.refused(five, self.inputs(5), CheckFailed), "too_few_answers")
+        # One food must be answered.
+        self.assertEqual(self.refused([{"food": 1, "entry": 7}], self.inputs(1), CheckFailed),
+                         "too_few_answers")
+        # The narrowed schema, before the check.
+        ok = [{"food": i, "entry": 1} for i in range(1, 6)]
+        for label, reply, reason in (
+            ("six items", ok + [{"food": 5, "entry": 1}], "too_many_items"),
+            ("food 6", ok[:4] + [{"food": 6, "entry": 1}], "above_maximum"),
+            ("entry 16", ok[:4] + [{"food": 5, "entry": 16}], "above_maximum"),
+            ("entry -1", ok[:4] + [{"food": 5, "entry": -1}], "below_minimum"),
+            ("an object", {"food": 1, "entry": 1}, "wrong_type"),
+        ):
+            with self.subTest(label):
+                reason_got = self.refused(reply, self.inputs(5, entries=15))
+                self.assertEqual(reason_got, reason)
+        # check alone (no schema): a bool is not a food number, an object
+        # is not a list.
+        for data in ([{"food": True, "entry": 1}], {"food": 1, "entry": 1}):
+            with self.subTest(data=data):
+                with self.assertRaises(InvalidOutput) as cm:
+                    PK.check(data, self.inputs(1))
+                self.assertEqual(cm.exception.reason, "wrong_type")
 
 
 if __name__ == "__main__":

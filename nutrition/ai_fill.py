@@ -1,4 +1,4 @@
-"""The AI nutrition fill pass (4.2.0, "Approach A").
+"""The AI nutrition fill pass (4.2.0, "Approach A"; 4.3.0, the nutrition pick).
 
     fill_recipe(rid, *, allow_hosted, force=False) -> str
         "done" | "nothing_to_do" | "pending" | "stale"
@@ -12,30 +12,31 @@
 For each line it may fill, the AI names the base food in English and its
 grams (task `ingredient_normalize`). Then, per distinct food (compared
 case-insensitively; the first spelling is used), the numbers per 100 g come
-from (nutrition/resolve.py, "dataset matching"; rule changed 2026-12-23
-after a trial on the production dataset):
+from (nutrition/resolve.py, "dataset matching"; order of 4.3.0, as the
+measured prototype (evaluation round 6) runs it):
   1. a USDA row with the exact name (resolve.food_en_exact) and usable
      numbers (resolve.usable_numbers): taken as it is, basis
      'ai_mapped_exact_name', confidence as resolve._nutrition_metadata gives
-     for exact_name. No estimate is asked. With unusable numbers it goes on
-     like a food without an exact name;
-  2. every other food gets an AI estimate per 100 g (task
-     `nutrition_estimate`), whether or not it has candidates;
-  3. the USDA candidate closest to that estimate, when close enough
-     (resolve.closest_food over resolve.food_en_candidates): basis
-     'ai_mapped_checked', confidence 'medium';
-  4. else an OFF row with the exact name (resolve.food_en_off_exact), only
-     when it is close enough to the estimate too: basis
-     'ai_mapped_exact_name', confidence as _nutrition_metadata gives for an
-     OFF exact_name;
-  5. else the estimate itself, labelled: source 'ai', basis 'ai_estimate',
+     for exact_name. Nothing more is asked for it. With unusable numbers it
+     goes on like a food without an exact name;
+  2. every other food gets its option list (resolve.food_en_options, the
+     first OPTIONS_MAX rows); the foods with a list go to the AI (task
+     `nutrition_pick`), which answers one entry number per food. An entry
+     of 1 or more is taken: that row, basis 'ai_mapped_by_name', confidence
+     'medium'. The estimate is not a check on a pick;
+  3. the foods left (entry 0, unanswered, or no list) get an AI estimate
+     per 100 g (task `nutrition_estimate`). Then an OFF row with the exact
+     name (resolve.food_en_off_exact), only when it is close enough to the
+     estimate (resolve.closest_food): basis 'ai_mapped_exact_name',
+     confidence as _nutrition_metadata gives for an OFF exact_name;
+  4. else the estimate itself, labelled: source 'ai', basis 'ai_estimate',
      confidence 'low', nutrition_key NULL.
 A dataset number scaled by estimated grams is stored with confidence 'low'.
 The dataset is read outside any transaction: it is checked
-(resolve.dataset_ready) before any AI call, the exact USDA lookups of step
-1 run between the two AI calls (normalize, then estimate), and the
-candidate and OFF lookups of steps 3-4 after both. The AI is reached
-through `ai.run` only, never inside a db transaction.
+(resolve.dataset_ready) before any AI call, the exact USDA lookups and the
+option lists of steps 1-2 run after the normalize calls and before the pick
+calls, and the OFF lookups of step 3 after the estimate calls. The AI is
+reached through `ai.run` only, never inside a db transaction.
 
 Lines (Global Constraints of the 4.2.0 plan):
 - eligible: not owner-picked (`nutrition_picked`), not owner-typed
@@ -49,18 +50,25 @@ Lines (Global Constraints of the 4.2.0 plan):
   ingredient_normalize.LINE_MAX; a line whose text is blank is not sent;
 - grams: the owner's amount when it converts without a guess
   (resolve.known_grams: a mass, a volume with a known density, a count with
-  a typical piece weight), else the model's. `grams_estimated` is 1 when
-  the stored quantity is not an amount (NULL, 0, negative or not finite:
-  then it is also left out of the line text), 0 when the owner's grams are
-  used, otherwise what the model said;
+  a typical piece weight), else a household measure of a food with a known
+  density (resolve.household_grams: a spoon, glass or cup as the unit, or
+  as the name's first word when there is no unit, and the model's English
+  name), else the model's. `grams_estimated` is 1 when the stored quantity
+  is not an amount (NULL, 0, negative or not finite: then it is also left
+  out of the line text), 0 when the owner's grams or the household rule's
+  are used, otherwise what the model said;
 - only these columns are written: the five values, nutrition_source,
   nutrition_confidence, nutrition_basis, nutrition_key, nutrition_grams,
   grams_estimated. quantity, unit, ingredient_key, display_name, position
   and optional are never written.
 
 Calls: ingredient_normalize in chunks of at most its BATCH_MAX lines, in
-position order; then the distinct foods without an exact USDA name in
-chunks of at most nutrition_estimate.BATCH_MAX. Any failed call fails the pass: no line is
+position order; then nutrition_pick for the distinct foods without an exact
+USDA name that have an option list, in chunks of at most its BATCH_MAX (no
+call when there is none); then nutrition_estimate for the foods left, in
+chunks of at most its BATCH_MAX. Every call gets the pass's allow_hosted.
+A pick reply that answers fewer than half of its foods is invalid output
+(the task's check). Any failed call fails the pass: no line is
 written, the recipe stays pending, and the failure is recorded
 (nutrition_ai_attempted_at, nutrition_ai_attempts + 1, nutrition_ai_error)
 only when the pending marker still holds the value the pass started with
@@ -107,6 +115,8 @@ import db
 from ai.tasks.ingredient_normalize import BATCH_MAX as LINES_PER_CALL
 from ai.tasks.ingredient_normalize import LINE_MAX, SERVINGS_MAX
 from ai.tasks.nutrition_estimate import BATCH_MAX as FOODS_PER_CALL
+from ai.tasks.nutrition_pick import BATCH_MAX as PICKS_PER_CALL
+from ai.tasks.nutrition_pick import ENTRY_MAX, OPTIONS_MAX
 from nutrition import resolve
 from pantry.units import canonical_key
 from recipes import dao as recipes_dao
@@ -240,13 +250,18 @@ def _chunks(items: list, size: int):
         yield items[start:start + size]
 
 
-def _match(food: str, estimate) -> tuple[Any, str, str] | None:
-    """Steps 3 and 4 of the module docstring for a food that has an
-    estimate: (dataset row, nutrition_basis, confidence) or None (the
-    estimate itself is used). Raises sqlite3.Error."""
-    row = resolve.closest_food(resolve.food_en_candidates(food), estimate)
-    if row is not None:
-        return row, "ai_mapped_checked", "medium"
+def _option_text(rows) -> str:
+    """A food's option list as nutrition_pick takes it: each entry name with
+    line breaks replaced by a space, cut to ENTRY_MAX characters, one per
+    line."""
+    return "\n".join((r["name"] or "").replace("\r", " ").replace("\n", " ")[:ENTRY_MAX]
+                     for r in rows)
+
+
+def _off_match(food: str, estimate) -> tuple[Any, str, str] | None:
+    """Step 3 of the module docstring for a food left to the estimate: (OFF
+    row, nutrition_basis, confidence) or None (the estimate itself is
+    used). Raises sqlite3.Error."""
     off = resolve.food_en_off_exact(food)
     if off is not None and resolve.closest_food([off], estimate) is not None:
         meta = resolve._nutrition_metadata(off, "exact_name", amount_known=True)
@@ -272,25 +287,38 @@ def _plan(lines: list[dict], servings: Any, allow_hosted: bool) -> dict[int, dic
     for item in mapped:
         foods.setdefault(item["food_en"].lower(), item["food_en"])
     try:
-        # 1. A USDA row with the exact name is taken as it is.
+        # 1. A USDA row with the exact name is taken as it is; the other
+        # foods get their option list.
         matches: dict[str, tuple[Any, str, str] | None] = {}
-        to_estimate: list[str] = []
+        todo: list[str] = []
+        options: dict[str, list] = {}
         for key, food in foods.items():
             exact = resolve.food_en_exact(food)
             if exact is not None and resolve.usable_numbers(exact):
                 meta = resolve._nutrition_metadata(exact, "exact_name", amount_known=True)
                 matches[key] = (exact, "ai_mapped_exact_name", meta["nutrition_confidence"])
             else:
-                to_estimate.append(food)
-        # 2. Every other food gets an estimate per 100 g.
+                todo.append(food)
+                options[key] = resolve.food_en_options(food)[:OPTIONS_MAX]
+        # 2. The foods with a list: the model picks an entry by name.
+        with_options = [food for food in todo if options[food.lower()]]
+        for chunk in _chunks(with_options, PICKS_PER_CALL):
+            answer = _run("nutrition_pick", allow_hosted, foods=chunk,
+                          options=[_option_text(options[food.lower()]) for food in chunk])
+            for food, entry in zip(chunk, answer):
+                rows = options[food.lower()]
+                # None: unanswered (tested before the comparison).
+                if entry is not None and 1 <= entry <= len(rows):
+                    matches[food.lower()] = (rows[entry - 1], "ai_mapped_by_name", "medium")
+        # 3. The foods left: an estimate per 100 g, then a close OFF exact row.
+        to_estimate = [food for food in todo if food.lower() not in matches]
         estimates: dict[str, Mapping[str, float]] = {}
         for chunk in _chunks(to_estimate, FOODS_PER_CALL):
             answer = _run("nutrition_estimate", allow_hosted, foods=chunk)
             for food, values in zip(chunk, answer):
                 estimates[food.lower()] = values
-        # 3-4. The closest USDA candidate, else a close OFF exact row.
         for food in to_estimate:
-            matches[food.lower()] = _match(food, estimates[food.lower()])
+            matches[food.lower()] = _off_match(food, estimates[food.lower()])
     except sqlite3.Error as e:
         log.warning("ai fill: nutrition.db unreadable (%s)", type(e).__name__)
         raise _Failed(ERROR_UNAVAILABLE) from None
@@ -303,6 +331,11 @@ def _plan(lines: list[dict], servings: Any, allow_hosted: bool) -> dict[int, dic
             grams, estimated = item["grams"], 1
         elif owner_grams is not None:
             grams, estimated = owner_grams, 0
+        elif (household := resolve.household_grams(
+                row["quantity"], row["unit"], row["display_name"],
+                item["food_en"])) is not None:
+            # item["food_en"] is a string here: the .lower() above read it.
+            grams, estimated = household, 0
         else:
             grams, estimated = item["grams"], 1 if item["grams_estimated"] else 0
         factor = grams / 100.0
@@ -311,8 +344,9 @@ def _plan(lines: list[dict], servings: Any, allow_hosted: bool) -> dict[int, dic
         out: dict[str, Any] = {"nutrition_grams": grams, "grams_estimated": estimated}
         if match is not None:
             dataset_row, basis, confidence = match
-            # The four numbers are usable here (exact: checked above; the
-            # others: _close); a fiber that is not a number is no fiber.
+            # The four numbers are usable here (exact: checked above; a
+            # pick: food_en_options offers only such rows; OFF: _close); a
+            # fiber that is not a number is no fiber.
             per_100 = {k: resolve._finite(dataset_row[_DATASET_COLUMN[k]])
                        for k in VALUES}
             out.update(
@@ -321,7 +355,7 @@ def _plan(lines: list[dict], servings: Any, allow_hosted: bool) -> dict[int, dic
                 nutrition_basis=basis,
                 nutrition_confidence="low" if estimated else confidence,
             )
-        else:  # 5. the estimate itself, labelled
+        else:  # 4. the estimate itself, labelled
             per_100 = estimates[key]
             out.update(nutrition_key=None, nutrition_source="ai",
                        nutrition_basis="ai_estimate", nutrition_confidence="low")

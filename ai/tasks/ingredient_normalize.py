@@ -18,9 +18,11 @@ so a swapped, repeated or skipped answer is caught instead of being stored
 on the wrong line.
 
 A caller sends at most BATCH_MAX lines per call (Task 3 chunks): the
-reply's estimated size (min_output_tokens, 784 for BATCH_MAX lines) stays
+reply's estimated size (min_output_tokens, 400 for BATCH_MAX lines) stays
 within max_output_tokens at any line length, and a slow local model has a
-chance to answer within the attempt timeout. The estimate has a margin over
+chance to answer within the attempt timeout (4.3.0: 6 lines instead of
+12; in the measured prototype, evaluation round 6, a call of 12 lines ran
+into that timeout on a slow local model). The estimate has a margin over
 answers measured on a small model's tokenizer (gemma3:4b, 2026-12-22:
 digits split one by one, pretty-printed JSON), but it is an estimate, not a
 guarantee: a reply that still runs out of room fails as invalid output and
@@ -82,7 +84,7 @@ LINES_MAX = 200
 LINE_MAX = 256
 # Lines per call (module docstring; tests/test_z_ai_nutrition_tasks.py
 # checks it against the output estimate).
-BATCH_MAX = 12
+BATCH_MAX = 6
 # Output tokens budgeted per line, and for the array and its wrapper. The
 # floor covers the router's own byte estimate of a worst-case answer
 # (indent=2, an 80-character food_en, 17-digit grams) and realistic replies
@@ -107,13 +109,17 @@ SYSTEM = (
     "- food_en: the base food in English, as a food-composition table names "
     "it, for example \"chicken breast, raw\". No brand, no amount. Name it in "
     "the state the line implies (raw, cooked, canned, drained, in oil, "
-    "mashed, roasted, smoked); raw only when nothing says otherwise. Words "
+    "mashed, roasted, smoked); raw only when nothing says otherwise. "
+    "A grain, pasta, rice, couscous, flour or dried legume with no such word is the dry, uncooked product, even when the recipe will cook it. "
+    "A pasta shape (spaghetti, penne, fusilli) is named \"pasta\": \"pasta, dry\", or \"pasta, cooked\" when the line says cooked. Words "
     "that imply a state are, for example: cotto, cotti, lessato, lessati, "
     "bollito, precotto, in scatola, in barattolo, sgocciolati, sott'olio, "
     "pelati, passata, purè, arrosto, grigliato, affumicato, cooked, boiled, "
     "canned, tinned, drained, mashed, roasted, smoked.\n"
     "- grams: the line's total amount in grams for the whole recipe (all "
-    "servings together), never per serving, always above 0. For a range "
+    "servings together), never per serving, always above 0. For a count of pieces (\"2 uova\", \"1 cetriolo\") "
+    "give the typical weight of that many pieces, never the count itself. "
+    "For a range "
     "such as \"2-3 carote\" take the middle. For seasoning to taste, a small "
     "amount; for frying oil, only the amount absorbed.\n"
     "- grams_estimated: false when the line gives an amount. When it gives "
@@ -141,7 +147,7 @@ def min_output_tokens(inputs: Mapping[str, Any]) -> int:
     whatever its length (food_en is at most FOOD_MAX characters), plus
     TOKENS_WRAPPER. A provider whose window cannot hold that is skipped for
     this call (too long); the router clamps it to max_output_tokens.
-    BATCH_MAX lines are budgeted 784 of the 2,048. An estimate with margin
+    BATCH_MAX lines are budgeted 400 of the 2,048. An estimate with margin
     (module docstring), not a guarantee."""
     return TOKENS_PER_LINE * len(inputs["lines"]) + TOKENS_WRAPPER
 
@@ -292,7 +298,7 @@ TASK = register(Task(
     # As every other task: a provider that cannot reduce its output limit
     # (Gemini) is always sent all of it, so a larger figure would raise
     # Gemini's context floor (Settings refuses a saved figure below it).
-    # BATCH_MAX lines are budgeted 784 (min_output_tokens).
+    # BATCH_MAX lines are budgeted 400 (min_output_tokens).
     max_output_tokens=2048,
     min_output_tokens=min_output_tokens,  # grows with the lines
     # A background pass on a small local model: a longer attempt than
@@ -303,4 +309,7 @@ TASK = register(Task(
     daily_cap=UNLIMITED,
     # Runs in the background after a save (Task 4): waits for its budget.
     interactive=False,
+    # A private provider's nutrition model, when set, in place of its fast
+    # model (ai/router.py).
+    model_setting="nutrition",
 ))

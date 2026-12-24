@@ -342,7 +342,8 @@ Recipe ingredients, receipt lines, and recognition items store:
 - `nutrition_basis`: the exact, prefix, all-words, substring, barcode,
   user-selection, manual-entry, migration, or no-match reason, and for a
   recipe line filled by the AI pass `ai_mapped_exact_name`,
-  `ai_mapped_checked` or `ai_estimate`.
+  `ai_mapped_by_name` or `ai_estimate` (4.2.0 also had
+  `ai_mapped_checked`; 4.3.0 no longer writes it).
 
 Exact USDA matches with convertible amounts are normally high confidence.
 Fuzzy USDA and complete Open Food Facts matches are medium; broader,
@@ -765,13 +766,14 @@ task builders import only the standard library and
 that household data never reaches a hosted request). A provider is Gemini or an
 OpenAI-compatible server (for example Ollama), added, ordered and deleted in
 Settings; keys live in `app.env` as `GEMINI_API_KEY` and
-`AI_PROVIDER_<n>_API_KEY`, bound to the provider id. Five general tasks exist: `recipe_generate`
+`AI_PROVIDER_<n>_API_KEY`, bound to the provider id. Six general tasks exist: `recipe_generate`
 (5 runs a day), `recipe_import_page` (100 pages a day sent to AI import,
 a valid "not a recipe" answer included; pages recipe-scrapers parses never
 count), `translate_terms`, `ingredient_normalize` (a recipe's servings and
-ingredient lines to English base foods and grams) and `nutrition_estimate`
-(English base-food names to values per 100 g); the last three have no task
-cap. Each attempt is logged in
+ingredient lines to English base foods and grams), `nutrition_pick` (English
+base-food names and their numbered USDA entries to one entry number per food)
+and `nutrition_estimate` (English base-food names to values per 100 g); the
+last four have no task cap. Each attempt is logged in
 `ai_calls` before the request is sent. A task cap counts runs with an attempt
 started or succeeded; the provider's cap for a model role counts attempts
 started or succeeded, and a failed attempt stops counting once closed
@@ -785,7 +787,7 @@ with a context figure (4096 for a private one unless set) is sent a request
 only if the prompt and a useful answer fit; otherwise it is skipped, and when
 that is the only obstacle the task answers `too_long`.
 
-*Household data.* The five tasks above are general: they send no profile
+*Household data.* The six tasks above are general: they send no profile
 measurements, pantry inventory, meal history or credentials. A personal task
 is the only way household data leaves the database, and only to a provider
 confirmed as local. The owner confirms a private provider in Settings
@@ -826,54 +828,68 @@ locality and whether anything was handed to a provider. A try that started or
 failed counts as sent; a try stopped by the connection checks is labelled as
 such, and a pair the code cannot write is shown first as unexpected.
 
-*Nutrition matching (4.2.0).* The AI nutrition pass
+*Nutrition matching (4.2.0, changed in 4.3.0).* The AI nutrition pass
 (`nutrition/ai_fill.py`) fills the nutrition of recipe ingredient lines
-through two general tasks, both of the fast role, with no task cap (bounded
+through three general tasks, all of the fast role, with no task cap (bounded
 by the provider's fast cap), a 60-second attempt and a 90-second total
 deadline:
 
 - `ingredient_normalize` receives the recipe's servings and its lines, each
-  rebuilt as "quantity unit name" from the stored values, at most 12 lines
+  rebuilt as "quantity unit name" from the stored values, at most 6 lines
   a call, and returns per line an English base-food name (`food_en`), the
   line's grams for the whole recipe (above 0, at most 20000) and
   `grams_estimated`;
-- `nutrition_estimate` receives the English names that have no exact USDA
-  entry (step 1 below), at most 10 a call,
-  and returns per 100 g kcal (0 to 910), protein, carbohydrate, fat and
-  fiber (0 to 100 each), with consistency checks between them.
+- `nutrition_pick` ("Food table matching" in Settings) receives, for the
+  foods that have no exact USDA entry (step 1 below) and for which the app
+  found entries, the English names and, for each, a numbered list of at most
+  15 USDA entry names (each cut to 80 characters), at most 5 foods a call.
+  It returns per food an entry number: 0 means none of them;
+- `nutrition_estimate` receives the English names left after the pick, at
+  most 6 a call, and returns per 100 g kcal (0 to 910), protein,
+  carbohydrate, fat and fiber (0 to 100 each), with consistency checks
+  between them.
 
 A reply of the wrong length, out of order or out of range fails the whole
-call. Any failed call fails the pass: nothing is written and the recipe
-stays pending.
+call. A pick reply is read by the food number it names, not by position; a
+food it does not name clearly (not named, named twice with different
+entries, or an entry outside its list) counts as unanswered. A reply that
+answers fewer than half of its foods, or that does not answer the only food
+of a call, is invalid (`check_too_few_answers` in AI activity). Any failed
+call fails the pass: nothing is written and the recipe stays pending.
 
 The pass sends only the lines it may fill: not picked, not owner-typed,
 and, unless it is forced by Recalculate, not already filled by an earlier
 pass. A recipe with no such line has its pending mark cleared without an
 AI call. Grams are the owner's amount when it converts without a guess (a
 mass, a volume whose food has a known density, a count with a typical piece
-weight), otherwise the AI's; a line whose stored quantity is empty always
-has `grams_estimated = 1`. The AI's English names are compared without
-case, and each distinct food is looked up once per pass:
+weight), else the household rule, otherwise the AI's. The household rule
+applies when the unit (or, with no unit, the first word of the name) is a
+spoon, glass or cup (cucchiaio, cucchiai, cucchiaino, cucchiaini, bicchiere,
+bicchieri, tazza, tazze, glass, glasses, tsp, teaspoon, tbsp, tablespoon,
+cup and plurals: 5, 15, 200 or 240 ml) and the AI's English name has a known
+density: the grams are quantity x millilitres x density, not rounded, and
+count as known (`grams_estimated` 0). A spoon of a food without a density
+keeps the AI's grams. A line whose stored quantity is empty always has
+`grams_estimated = 1`. The AI's English names are compared without case, and
+each distinct food is looked up once per pass:
 
 1. a USDA entry with exactly that name (case and spacing ignored) and kcal,
    protein, carbohydrate and fat values is taken as it is (basis
    `ai_mapped_exact_name`);
-2. every other food gets an AI estimate per 100 g;
-3. the candidates are the USDA entries with those four values whose name
-   holds every word of 3 or more letters or digits of the food as a whole
-   word (a plural in "s", "es" or "y"/"ies" counts, either way); the
-   candidate closest to the estimate is taken when it is close enough: kcal
-   within
+2. every other food gets a list of up to 15 USDA entries found by its
+   words, with usable numbers (`nutrition.resolve.food_en_options`: entries
+   named after the food first; processed entries left out when the name
+   says no processing word and others remain; entries with a diet or
+   special word the name lacks last) and goes to `nutrition_pick`. The entry picked is taken: basis `ai_mapped_by_name`,
+   confidence `medium`, `low` when the grams are estimated. Nothing checks
+   a pick against an estimate;
+3. the foods left (entry 0, unanswered, or no entries found) get an AI
+   estimate per 100 g. An Open Food Facts entry with exactly that name is
+   taken if it passes the closeness test: kcal within
    min(max(30, 25% of the estimate), max(10, the estimate)), and protein,
-   carbohydrate and fat each within max(6 g, 35% of the estimate). Its
-   score is the kcal difference divided by 9 plus the three gram
-   differences, rounded to 0.1; the lowest score wins, and on equal scores
-   a fixed candidate order decides (`resolve._candidate_key`: fewest
-   unmatched words before the name's first comma first)
-   (basis `ai_mapped_checked`, confidence `medium`);
-4. else an Open Food Facts entry with exactly that name, if it passes the
-   same closeness test (basis `ai_mapped_exact_name`);
-5. else the estimate itself: source `ai`, basis `ai_estimate`, confidence
+   carbohydrate and fat each within max(6 g, 35% of the estimate) (basis
+   `ai_mapped_exact_name`);
+4. else the estimate itself: source `ai`, basis `ai_estimate`, confidence
    `low`, no `nutrition_key`.
 
 Dataset numbers are scaled by the grams and keep the dataset's source; a
@@ -883,6 +899,22 @@ writes only the five values and the provenance columns, never `quantity`,
 reads the recipe before the AI calls and writes only if the lines and the
 servings are still the same; if the owner saved meanwhile it writes
 nothing and the recipe stays pending.
+
+*Nutrition model (4.3.0).* A provider at a private address can have an
+optional nutrition model, set on its card in Settings > AI providers (field
+"nutrition model (optional)", `nutrition_model` in the provider API; stored
+in `settings_kv` as `ai_provider_<id>_nutrition_model`, so it is in a full
+backup and not in the portable export). The three nutrition tasks use it
+instead of that provider's fast model; empty means the fast model. A
+hosted provider cannot have one (the save is refused, and so is moving a
+provider that has one to a hosted address), and a task has no fallback from
+the nutrition model to the fast model. The provider Test probes it with the
+other models; the name is not checked on save, so press Test after changing
+it: a name the server does not have makes the first nutrition call fail as
+a misconfigured provider and stops that provider's AI features until the
+name is corrected or a Test passes. The nutrition model shares the
+gateway's request slot with every other feature, so while a pass runs other
+AI features on that gateway may answer "busy".
 
 *When it runs.* Every recipe save that writes ingredient lines (a new
 recipe, or an edit that sends its ingredient list) and every Recalculate
@@ -1299,7 +1331,12 @@ detected item lines remains available for inspection or discard.
   answer the call: off, busy, over a cap, too long, failed; or the nutrition
   index could not be read) or `invalid_answer`
   (a reply failed validation); the worker retries with a growing pause, at
-  most 6 hours. AI activity in Settings lists the calls of both tasks.
+  most 6 hours. AI activity in Settings lists the calls of the three
+  nutrition tasks. `check_too_few_answers` on a `nutrition_pick` call means
+  the model answered fewer than half of its foods: the pass is retried.
+- Every call of the three nutrition tasks fails at once on a provider with a
+  nutrition model: the name is probably one the server does not have. Press
+  Test on that provider's card, correct the name or empty the field.
 - Not running under Gunicorn: the worker thread starts only from
   `gunicorn.conf.py`. The container log must show "ai nutrition: worker
   started" once after each start; with no such line the hooks did not run.

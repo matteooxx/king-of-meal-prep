@@ -23,13 +23,14 @@ sent and is the reservation against the daily caps.
     update_provider(id, changes, resolver=None, now=None) -> Provider | None
                                  the Settings edit (label, base URL,
                                  enabled, priority, models, caps, context
-                                 figure); bumps updated_at
+                                 figure, nutrition model); bumps updated_at
     create_provider(spec, resolver=None, now=None, before_commit=None)
                                  -> Provider   a new gemini /
                                  openai_compat provider; `before_commit`
                                  writes its key line inside the
                                  transaction
-    delete_provider(id) -> Provider | None   the row and its context figure
+    delete_provider(id) -> Provider | None   the row, its context figure and
+                                 its nutrition model
     reorder_providers(ids, now=None) -> list[Provider]   priorities 1..n
     classify_base_url(url, resolver=None) -> boundary.Classification
                                  the save-time verdict on a base URL, or
@@ -43,6 +44,8 @@ sent and is the reservation against the daily caps.
                                  stored with the URL it was given for
     revoke_local(id, now=None) -> Provider | None   that confirmation cleared
     context_kv_key(id) -> str    where a provider's context figure is kept
+    nutrition_model_kv_key(id) -> str   where a provider's nutrition model
+                                 is kept
 
 Provider writes (R2.4). Every write checks the row as it would be stored
 against the hosted-caps rule (§3.4: an enabled hosted provider other than
@@ -58,6 +61,21 @@ column for it, so it is a settings_kv row per provider
 transaction and left out of the portable export. Provider.context_tokens
 is the owner's figure, else DEFAULT_PRIVATE_CONTEXT_TOKENS (4096) for a
 private provider and None (no check) for a hosted one.
+
+Nutrition model (4.3.0): likewise a settings_kv row per provider
+(nutrition_model_kv_key(id)), a JSON string holding a model name, left out
+of the portable export by the same `ai_provider_` prefix. A task with
+Task.model_setting "nutrition" is sent it in place of the provider's fast
+model when the provider is private (ai/router.py). Provider.nutrition_model
+is the stored name, or None when there is none or the row is not a valid
+model name (a hand-edited row is ignored, never trusted). It is written and
+deleted with the provider in one transaction (update_provider,
+create_provider, delete_provider), and only a private provider may have
+one (NUTRITION_MODEL_PRIVATE): a hosted provider needs a daily cap for every
+model it serves, and a second model under the fast cap would escape it. The
+store refuses one on a hosted address and refuses moving a provider that
+has one to a hosted address; a row written by hand on a hosted provider
+does not block its other changes, and the router ignores it.
     mark_boundary_violation(id, base_url=, address_class=, now=None) -> bool
     clear_boundary_violation(id, base_url=, address_class=) -> bool
                                  drift (§3.3), set by the router at attempt
@@ -165,11 +183,13 @@ __all__ = [
     "DEFAULT_PRIVATE_CONTEXT_TOKENS",
     "EDITABLE",
     "HOSTED_NEEDS_CAPS",
+    "NUTRITION_MODEL_PRIVATE",
     "SUGGESTED_DAILY_CAP",
     "classify_base_url",
     "clear_boundary_violation",
     "confirm_local",
     "context_kv_key",
+    "nutrition_model_kv_key",
     "create_provider",
     "default_context_tokens",
     "delete_provider",
@@ -220,6 +240,9 @@ _CAP_COLUMNS = MappingProxyType({r: f"daily_cap_{r}" for r in ROLES})
 # (data_portability.PRIVATE_SETTING_PREFIXES).
 CONTEXT_KV_PREFIX = "ai_provider_"
 CONTEXT_KV_SUFFIX = "_context_tokens"
+# The nutrition model of a provider (4.3.0), kept the same way under
+# CONTEXT_KV_PREFIX + id + this suffix.
+NUTRITION_KV_SUFFIX = "_nutrition_model"
 _PROVIDER_COLUMNS = (
     "id, kind, label, base_url, address_class, "
     "model_fast, model_quality, model_vision, enabled, priority, "
@@ -227,7 +250,10 @@ _PROVIDER_COLUMNS = (
     "daily_cap_fast, daily_cap_quality, daily_cap_vision, updated_at, "
     "(SELECT value_json FROM settings_kv WHERE key = "
     f"'{CONTEXT_KV_PREFIX}' || ai_providers.id || '{CONTEXT_KV_SUFFIX}') "
-    "AS context_json"
+    "AS context_json, "
+    "(SELECT value_json FROM settings_kv WHERE key = "
+    f"'{CONTEXT_KV_PREFIX}' || ai_providers.id || '{NUTRITION_KV_SUFFIX}') "
+    "AS nutrition_json"
 )
 
 
@@ -257,6 +283,10 @@ class Provider:
     # The owner's context figure for this provider (tokens), None when not
     # set: then context_tokens is the default for its class.
     context_tokens_set: int | None = None
+    # The owner's nutrition model for this provider (4.3.0), None when not
+    # set: the router uses it for a task with model_setting "nutrition" on
+    # a private provider, in place of the fast model.
+    nutrition_model: str | None = None
 
     @property
     def context_tokens(self) -> int | None:
@@ -320,6 +350,7 @@ def _provider_from_row(row: sqlite3.Row) -> Provider:
         boundary_violation_at=row["boundary_violation_at"],
         updated_at=row["updated_at"],
         context_tokens_set=_context_from_json(row["context_json"]),
+        nutrition_model=_nutrition_model_from_json(row["nutrition_json"]),
     )
 
 
@@ -337,6 +368,20 @@ def _context_from_json(value: str | None) -> int | None:
     return number
 
 
+def _nutrition_model_from_json(value: str | None) -> str | None:
+    """A stored nutrition model name, or None when absent or not a valid
+    model name (a hand-edited row is ignored, never trusted)."""
+    if value is None:
+        return None
+    try:
+        name = json.loads(value)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(name, str) or not _MODEL_ID_RE.match(name):
+        return None
+    return name
+
+
 def default_context_tokens(address_class: str) -> int | None:
     """The context figure of a provider whose owner set none: 4096 tokens
     for a private provider (Step 0: Ollama's default window), None for a
@@ -347,6 +392,11 @@ def default_context_tokens(address_class: str) -> int | None:
 def context_kv_key(provider_id: int) -> str:
     """The settings_kv key holding provider `provider_id`'s context figure."""
     return f"{CONTEXT_KV_PREFIX}{int(provider_id)}{CONTEXT_KV_SUFFIX}"
+
+
+def nutrition_model_kv_key(provider_id: int) -> str:
+    """The settings_kv key holding provider `provider_id`'s nutrition model."""
+    return f"{CONTEXT_KV_PREFIX}{int(provider_id)}{NUTRITION_KV_SUFFIX}"
 
 
 def providers(*, enabled_only: bool = True) -> list[Provider]:
@@ -834,10 +884,10 @@ def housekeeping(now: datetime | None = None) -> tuple[int, int]:
 # priority, models, daily_caps; R2.4: label, base_url, context_tokens).
 # The key is not here: it stays in app.env (§3.2, C2).
 EDITABLE = ("label", "base_url", "enabled", "priority", "models", "daily_caps",
-            "context_tokens")
+            "context_tokens", "nutrition_model")
 # What create_provider takes (POST /api/ai/providers, R2.4).
 CREATABLE = ("kind", "label", "base_url", "enabled", "priority", "models",
-             "daily_caps", "context_tokens")
+             "daily_caps", "context_tokens", "nutrition_model")
 # Decision 17: no native Ollama adapter; 'ollama' stays in the schema only.
 CREATABLE_KINDS = ("gemini", "openai_compat")
 MAX_PRIORITY = 1000
@@ -862,9 +912,11 @@ _MODEL_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,127}\Z")
 # Fixed sentences of a refused change (the submitted value is never echoed).
 NOTHING_TO_CHANGE = "Nothing to change."
 EDIT_FIELDS_SENTENCE = ("Only label, base_url, enabled, priority, models, "
-                        "daily_caps and context_tokens can be changed here.")
+                        "daily_caps, context_tokens and nutrition_model can be "
+                        "changed here.")
 CREATE_FIELDS_SENTENCE = ("Only kind, label, base_url, enabled, priority, models, "
-                          "daily_caps and context_tokens can be set here.")
+                          "daily_caps, context_tokens and nutrition_model can be "
+                          "set here.")
 KIND_SENTENCE = "The kind must be gemini or openai_compat."
 GEMINI_EXISTS = "There is already a Gemini provider."
 LABEL_SENTENCE = (f"The name must be 1 to {MAX_LABEL_LENGTH} characters on one line, "
@@ -877,6 +929,9 @@ HOSTED_NEEDS_CAPS = ("An internet provider needs a daily limit for every role "
 CONTEXT_SENTENCE = (f"Must be a whole number from {MIN_CONTEXT_TOKENS} to "
                     f"{MAX_CONTEXT_TOKENS}, or empty for the default.")
 ORDER_SENTENCE = "Send the id of every provider exactly once, in the new order."
+NUTRITION_MODEL_PRIVATE = ("Only a provider on your own network can have a nutrition "
+                           "model. Clear the nutrition model first to use an internet "
+                           "address.")
 
 
 class InvalidChange(ValueError):
@@ -962,6 +1017,33 @@ def _context(value: object) -> int | None:
     return value
 
 
+def _nutrition_model(kind: str, value: object) -> str | None:
+    """A nutrition model as submitted: None or "" for none; a model name
+    as for `models` (_valid_model); anything else is
+    InvalidChange('nutrition_model', 'Not a valid model name.')."""
+    if value is None or value == "":
+        return None
+    if not isinstance(value, str) or not _valid_model(kind, value):
+        raise InvalidChange("nutrition_model", "Not a valid model name.")
+    return value
+
+
+def _check_nutrition_private(address_class: str, nutrition_model: str | None) -> None:
+    """4.3.0: only a private provider may have a nutrition model, enabled
+    or not (NUTRITION_MODEL_PRIVATE). Checked on the class and model as
+    they would be stored."""
+    if nutrition_model is not None and address_class != _boundary.PRIVATE:
+        raise InvalidChange("nutrition_model", NUTRITION_MODEL_PRIVATE)
+
+
+def _stored_nutrition_model(c: sqlite3.Connection, provider_id: int) -> str | None:
+    """Provider `provider_id`'s nutrition model as stored, read in the
+    caller's transaction (None: none, or not a valid name)."""
+    row = c.execute("SELECT value_json FROM settings_kv WHERE key = ?",
+                    (nutrition_model_kv_key(provider_id),)).fetchone()
+    return None if row is None else _nutrition_model_from_json(row["value_json"])
+
+
 def _base_url_input(value: object) -> str:
     """Form input for a base URL: stripped (R2.3 note); missing or blank is
     BASE_URL_REQUIRED; not a string or too long is the bad_url sentence.
@@ -1017,6 +1099,22 @@ def _set_context(c: sqlite3.Connection, provider_id: int, value: int | None,
         (key, json.dumps(value), _stamp(at)))
 
 
+def _set_nutrition_model(c: sqlite3.Connection, provider_id: int,
+                         value: str | None, at: datetime) -> None:
+    """Store (or, for None, remove) provider `provider_id`'s nutrition model
+    in settings_kv, in the caller's transaction."""
+    key = nutrition_model_kv_key(provider_id)
+    if value is None:
+        c.execute("DELETE FROM settings_kv WHERE key = ?", (key,))
+        return
+    c.execute(
+        "INSERT INTO settings_kv (key, value_json, updated_at, is_default) "
+        "VALUES (?, ?, ?, 0) ON CONFLICT(key) DO UPDATE SET "
+        "value_json = excluded.value_json, updated_at = excluded.updated_at, "
+        "is_default = 0",
+        (key, json.dumps(value), _stamp(at)))
+
+
 def _after(at: datetime, previous: str | None) -> datetime:
     """`at`, or one microsecond after `previous` when `at` is not later
     (same microsecond, or a clock step back): every saved change gets a new
@@ -1045,9 +1143,14 @@ def update_provider(provider_id: int, changes: Mapping[str, object], *,
     Gemini), `enabled` (a bool), `priority` (an int 1..MAX_PRIORITY),
     `models` and `daily_caps` (role -> value, see _role_map; roles not
     given keep their value), `context_tokens` (an int, or None for the
-    class default). Raises InvalidChange (nothing written) for anything
-    else, and when the row as it would be stored breaks the hosted-caps
-    rule (_check_hosted_caps, HOSTED_NEEDS_CAPS).
+    class default), `nutrition_model` (a model name, or None / "" for
+    none). Raises InvalidChange (nothing written) for anything else, when
+    the row as it would be stored breaks the hosted-caps rule
+    (_check_hosted_caps, HOSTED_NEEDS_CAPS), and when a nutrition model is
+    given to, or kept by, a provider whose class would not be private
+    (NUTRITION_MODEL_PRIVATE; checked only when the nutrition model or the
+    address class changes, so a hand-written value on a hosted row does
+    not block its other changes).
 
     A base URL different from the stored one is classified first
     (classify_base_url, outside any transaction: the lookup may wait up to
@@ -1086,6 +1189,8 @@ def update_provider(provider_id: int, changes: Mapping[str, object], *,
             columns[_CAP_COLUMNS[role]] = value
     set_context = "context_tokens" in changes
     context = _context(changes.get("context_tokens"))
+    set_nutrition = "nutrition_model" in changes
+    nutrition = _nutrition_model(kind, changes.get("nutrition_model"))
     new_url = verdict = None
     if "base_url" in changes:
         if kind == "gemini":
@@ -1101,6 +1206,11 @@ def update_provider(provider_id: int, changes: Mapping[str, object], *,
             return None
         if new_url is not None and new_url != row["base_url"]:
             columns.update(_base_url_columns(new_url, verdict))
+        address_class = columns.get("address_class", row["address_class"])
+        if set_nutrition or address_class != row["address_class"]:
+            _check_nutrition_private(
+                address_class,
+                nutrition if set_nutrition else _stored_nutrition_model(c, provider_id))
         _check_hosted_caps({**dict(row), **columns})
         columns["updated_at"] = _stamp(_after(at, row["updated_at"]))
         assignments = ", ".join(f"{name} = ?" for name in columns)
@@ -1108,6 +1218,8 @@ def update_provider(provider_id: int, changes: Mapping[str, object], *,
                   (*columns.values(), provider_id))
         if set_context:
             _set_context(c, provider_id, context, at)
+        if set_nutrition:
+            _set_nutrition_model(c, provider_id, nutrition, at)
         updated = _stored_provider(c, provider_id)
     log.info("ai provider %s settings changed (%s)", provider_id,
              ", ".join(sorted(changes)))
@@ -1134,11 +1246,13 @@ def create_provider(spec: Mapping[str, object], *, resolver=None,
       none for Gemini (BASE_URL_FIXED), which is always hosted.
     - `enabled` (default true), `priority` (default: after the last one),
       `models`, `daily_caps` (as update_provider; Gemini defaults to the
-      fresh-install models and caps when not given), `context_tokens`.
+      fresh-install models and caps when not given), `context_tokens`,
+      `nutrition_model` (as update_provider).
 
     The hosted-caps rule (_check_hosted_caps) applies: a hosted
     openai_compat provider created enabled needs a cap for every role it
-    has a model for. Raises InvalidChange, nothing written.
+    has a model for. A hosted provider cannot have a nutrition model
+    (NUTRITION_MODEL_PRIVATE). Raises InvalidChange, nothing written.
 
     The key is not here (app.env). `before_commit(provider)` is where the
     caller writes the new id's key line: it is called inside the
@@ -1182,6 +1296,7 @@ def create_provider(spec: Mapping[str, object], *, resolver=None,
         columns[_MODEL_COLUMNS[role]] = models[role]
         columns[_CAP_COLUMNS[role]] = caps[role]
     context = _context(spec.get("context_tokens"))
+    nutrition = _nutrition_model(kind, spec.get("nutrition_model"))
     _require_no_tx()
     if gemini:
         if spec.get("base_url") is not None:
@@ -1191,6 +1306,7 @@ def create_provider(spec: Mapping[str, object], *, resolver=None,
         url = _base_url_input(spec.get("base_url"))
         verdict = classify_base_url(url, resolver=resolver)
         columns.update(base_url=url, address_class=verdict.address_class)
+    _check_nutrition_private(columns["address_class"], nutrition)
     _check_hosted_caps(columns)
     at = _utc(now)
     with db.tx() as c:
@@ -1209,6 +1325,7 @@ def create_provider(spec: Mapping[str, object], *, resolver=None,
                            tuple(columns.values()))
         provider_id = int(cursor.lastrowid)
         _set_context(c, provider_id, context, at)
+        _set_nutrition_model(c, provider_id, nutrition, at)
         created = _stored_provider(c, provider_id)
         if before_commit is not None:
             before_commit(created)  # raises: rolled back, nothing stored
@@ -1218,7 +1335,8 @@ def create_provider(spec: Mapping[str, object], *, resolver=None,
 
 
 def delete_provider(provider_id: int) -> Provider | None:
-    """Delete provider `provider_id` and its context figure; return the
+    """Delete provider `provider_id`, its context figure and its nutrition
+    model; return the
     deleted row, or None when there is none. Its `ai_calls` rows stay (AI
     activity shows them without a label); AUTOINCREMENT never gives the id
     to another provider (Decision 8). The caller empties the key line."""
@@ -1233,6 +1351,8 @@ def delete_provider(provider_id: int) -> Provider | None:
         c.execute("DELETE FROM ai_providers WHERE id = ?", (provider_id,))
         c.execute("DELETE FROM settings_kv WHERE key = ?",
                   (context_kv_key(provider_id),))
+        c.execute("DELETE FROM settings_kv WHERE key = ?",
+                  (nutrition_model_kv_key(provider_id),))
     log.info("ai provider %s deleted", provider_id)
     return _provider_from_row(row)
 
@@ -1299,7 +1419,9 @@ def set_base_url(provider_id: int, base_url: object, *, resolver=None,
     when it is refused or does not resolve. Then, in one transaction: a
     kind with a fixed base (Gemini) is refused (BASE_URL_FIXED); a URL
     equal to the stored one is not an edit (nothing changes: a boundary
-    violation then still needs a passing Test); the hosted-caps rule
+    violation then still needs a passing Test); a stored nutrition model
+    on a provider moving to a non-private class is refused
+    (NUTRITION_MODEL_PRIVATE); the hosted-caps rule
     (_check_hosted_caps) is checked on the row as it would be stored;
     otherwise base_url and the new address_class are stored, the local
     confirmation and boundary_violation_at are cleared, and updated_at is
@@ -1320,6 +1442,8 @@ def set_base_url(provider_id: int, base_url: object, *, resolver=None,
         if row["base_url"] == base_url:
             return _stored_provider(c, provider_id)
         columns = _base_url_columns(base_url, verdict)
+        _check_nutrition_private(columns["address_class"],
+                                 _stored_nutrition_model(c, provider_id))
         _check_hosted_caps({**dict(row), **columns})
         columns["updated_at"] = _stamp(_after(at, row["updated_at"]))
         assignments = ", ".join(f"{name} = ?" for name in columns)

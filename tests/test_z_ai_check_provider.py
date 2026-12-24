@@ -26,6 +26,9 @@ from unittest import mock
 import ai
 from ai import registry
 from ai.router import AIResult, AIUnavailable, Availability
+from ai.tasks import ingredient_normalize as NORM  # noqa: E402
+from ai.tasks import nutrition_estimate as EST  # noqa: E402
+from ai.tasks import nutrition_pick as PK  # noqa: E402
 
 REPO = Path(__file__).resolve().parent.parent
 FIXTURES = REPO / "tests" / "fixtures" / "ai"
@@ -47,6 +50,18 @@ GOOD_IMPORT = {"name": "Soup", "servings": 4, "ingredients": ["800 g Tomato", "1
 
 
 class FixtureTests(unittest.TestCase):
+
+    def test_every_list_sample_fits_one_call(self):
+        limit = {"ingredient_normalize": NORM.BATCH_MAX, "nutrition_estimate": EST.BATCH_MAX,
+                 "nutrition_pick": PK.BATCH_MAX}
+        for path in sorted(FIXTURES.glob("*.json")):
+            doc = json.loads(path.read_text(encoding="utf-8"))
+            if doc["task"] not in limit:
+                continue
+            for sample in doc["samples"]:
+                with self.subTest(sample["id"]):
+                    items = sample["inputs"].get("lines") or sample["inputs"].get("foods")
+                    self.assertLessEqual(len(items), limit[doc["task"]])
 
     def samples(self):
         samples = S.load_samples(FIXTURES)
@@ -148,6 +163,17 @@ class CheckResultTests(unittest.TestCase):
         self.assertEqual(S.check_result(good * 2, inputs, checks),
                          ["result is not one entry per item of foods"])
 
+    def test_entry_numbers(self):
+        inputs = {"foods": ["a", "b"], "options": ["X\nY", "Z"]}
+        checks = {"entry_any": {"0": [1, 2], "1": [0]}}
+        self.assertEqual(S.check_result([2, 0], inputs, checks), [])
+        self.assertEqual(S.check_result([2, 1], inputs, checks),
+                         ["unexpected entry at index 1"])
+        self.assertEqual(S.check_result([None, None], inputs, checks),
+                         ["unexpected entry at index 0, 1"])
+        self.assertEqual(S.check_result([2], inputs, checks),
+                         ["result is not one entry per item of foods"])
+
     def samples(self):
         return {s["id"]: s for s in S.load_samples(FIXTURES)}
 
@@ -164,6 +190,10 @@ class CheckResultTests(unittest.TestCase):
                 s = samples[sid]
                 data = estimated(s["inputs"]["foods"], PLAUSIBLE_FOODS)
                 self.assertEqual(S.check_result(data, s["inputs"], s["checks"]), [])
+        for sid, answer in PLAUSIBLE_PICKS.items():
+            with self.subTest(sid):
+                s = samples[sid]
+                self.assertEqual(S.check_result(answer, s["inputs"], s["checks"]), [])
 
     def test_every_new_fixture_refuses_a_wrong_answer(self):
         # The checks are pinned: each wrong answer, otherwise plausible,
@@ -172,16 +202,16 @@ class CheckResultTests(unittest.TestCase):
         lines_wrong = (
             ("normalize-basic", "per-serving grams", 0, ("chicken breast, raw", 100, False)),
             ("normalize-basic", "flipped estimate flag", 1, ("rice, white, raw", 160, False)),
-            ("normalize-no-amounts", "per-serving oil", 1, ("olive oil", 7, True)),
-            ("normalize-no-amounts", "raw for a cooked line", 7,
+            ("normalize-no-amounts-a", "per-serving oil", 1, ("olive oil", 7, True)),
+            ("normalize-no-amounts-b", "raw for a cooked line", 1,
              ("chickpeas, mature seeds, raw", 400, False)),
-            ("normalize-no-amounts", "raw for a canned line", 8,
+            ("normalize-no-amounts-b", "raw for a canned line", 2,
              ("chickpeas, mature seeds, raw", 400, False)),
-            ("normalize-no-amounts", "flipped estimate flag", 3, ("basil, fresh", 5, False)),
-            ("normalize-no-amounts", "potato not mashed", 5, ("potatoes, raw", 300, False)),
-            ("normalize-no-amounts", "margarine for butter", 9, ("margarine", 125, False)),
-            ("normalize-no-amounts", "parsnip for carrot", 10, ("parsnips, raw", 150, False)),
-            ("normalize-no-amounts", "half a can", 8, ("chickpeas, canned, drained", 200, False)),
+            ("normalize-no-amounts-a", "flipped estimate flag", 3, ("basil, fresh", 5, False)),
+            ("normalize-no-amounts-a", "potato not mashed", 5, ("potatoes, raw", 300, False)),
+            ("normalize-no-amounts-b", "margarine for butter", 3, ("margarine", 125, False)),
+            ("normalize-no-amounts-b", "parsnip for carrot", 4, ("parsnips, raw", 150, False)),
+            ("normalize-no-amounts-b", "half a can", 2, ("chickpeas, canned, drained", 200, False)),
         )
         for sid, label, index, row in lines_wrong:
             with self.subTest(sample=sid, wrong=label):
@@ -202,6 +232,17 @@ class CheckResultTests(unittest.TestCase):
                 s = samples[sid]
                 data = estimated(s["inputs"]["foods"], {**PLAUSIBLE_FOODS, food: values})
                 self.assertNotEqual(S.check_result(data, s["inputs"], s["checks"]), [])
+        picks_wrong = (
+            ("pick-beans-and-none", "baked beans with beef for borlotti", 0, 1),
+            ("pick-beans-and-none", "a beans entry for chicken", 1, 3),
+            ("pick-basic", "brown rice for white rice", 0, 9),
+        )
+        for sid, label, index, entry in picks_wrong:
+            with self.subTest(sample=sid, wrong=label):
+                s = samples[sid]
+                answer = list(PLAUSIBLE_PICKS[sid])
+                answer[index] = entry
+                self.assertNotEqual(S.check_result(answer, s["inputs"], s["checks"]), [])
 
 
 # Plausible answers for the new samples (test_every_fixture_passes_...):
@@ -210,15 +251,15 @@ class CheckResultTests(unittest.TestCase):
 PLAUSIBLE_LINES = {
     "normalize-basic": [("chicken breast, raw", 200, False), ("rice, white, raw", 160, True),
                         ("salt, table", 2, True), ("egg, whole, raw", 100, False)],
-    "normalize-no-amounts": [("onions, raw", 110, False), ("olive oil", 30, True),
-                             ("tomatoes, canned", 400, False), ("basil, fresh", 5, True),
-                             ("spaghetti, dry", 320, False),
-                             ("potatoes, mashed", 300, False),
-                             ("cheese, parmesan, grated", 40, True),
-                             ("chickpeas, mature seeds, cooked, boiled", 400, False),
-                             ("chickpeas, canned, drained", 240, False),
-                             ("butter, salted", 125, False),
-                             ("carrots, raw", 150, False)],
+    "normalize-no-amounts-a": [("onions, raw", 110, False), ("olive oil", 30, True),
+                               ("tomatoes, canned", 400, False), ("basil, fresh", 5, True),
+                               ("spaghetti, dry", 320, False),
+                               ("potatoes, mashed", 300, False)],
+    "normalize-no-amounts-b": [("cheese, parmesan, grated", 40, True),
+                               ("chickpeas, mature seeds, cooked, boiled", 400, False),
+                               ("chickpeas, canned, drained", 240, False),
+                               ("butter, salted", 125, False),
+                               ("carrots, raw", 150, False)],
 }
 PLAUSIBLE_FOODS = {
     "chicken breast, raw": (120, 22.5, 0, 2.6, 0), "olive oil": (884, 0, 0, 100, 0),
@@ -229,6 +270,8 @@ PLAUSIBLE_FOODS = {
     "sugar, granulated": (387, 0, 100, 0, 0),
     "chickpeas, canned, drained": (139, 7, 22.5, 2.6, 7),
 }
+# Per pick sample, the entry number per food.
+PLAUSIBLE_PICKS = {"pick-basic": [1, 1, 3], "pick-beans-and-none": [12, 0]}
 KEYS = ("kcal", "protein_g", "carbs_g", "fat_g", "fiber_g")
 
 

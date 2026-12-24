@@ -54,7 +54,7 @@
       }
     },
     {
-      "id": "normalize-no-amounts",
+      "id": "normalize-no-amounts-a",
       "inputs": {
         "servings": "4",
         "lines": [
@@ -63,12 +63,7 @@
           "pomodori pelati 400 g",
           "basilico a piacere",
           "spaghetti 320 g",
-          "purè di patate 300 g",
-          "parmigiano grattugiato",
-          "400 g ceci lessati",
-          "ceci in barattolo 400 g",
-          "100-150 g burro",
-          "2-3 carote"
+          "purè di patate 300 g"
         ]
       },
       "checks": {
@@ -91,26 +86,6 @@
           ],
           "5": [
             "mashed"
-          ],
-          "6": [
-            "parmesan",
-            "cheese"
-          ],
-          "7": [
-            "cooked",
-            "boiled",
-            "canned"
-          ],
-          "8": [
-            "canned",
-            "cooked",
-            "boiled"
-          ],
-          "9": [
-            "butter"
-          ],
-          "10": [
-            "carrot"
           ]
         },
         "grams_range": {
@@ -133,32 +108,73 @@
           "5": [
             280,
             320
-          ],
-          "7": [
-            380,
-            420
-          ],
-          "8": [
-            230,
-            420
-          ],
-          "9": [
-            115,
-            135
-          ],
-          "10": [
-            100,
-            280
           ]
         },
         "grams_estimated": {
           "1": true,
           "2": false,
           "3": true,
-          "4": false,
-          "6": true,
-          "7": false,
-          "8": false
+          "4": false
+        }
+      }
+    },
+    {
+      "id": "normalize-no-amounts-b",
+      "inputs": {
+        "servings": "4",
+        "lines": [
+          "parmigiano grattugiato",
+          "400 g ceci lessati",
+          "ceci in barattolo 400 g",
+          "100-150 g burro",
+          "2-3 carote"
+        ]
+      },
+      "checks": {
+        "food_en_any": {
+          "0": [
+            "parmesan",
+            "cheese"
+          ],
+          "1": [
+            "cooked",
+            "boiled",
+            "canned"
+          ],
+          "2": [
+            "canned",
+            "cooked",
+            "boiled"
+          ],
+          "3": [
+            "butter"
+          ],
+          "4": [
+            "carrot"
+          ]
+        },
+        "grams_range": {
+          "1": [
+            380,
+            420
+          ],
+          "2": [
+            230,
+            420
+          ],
+          "3": [
+            115,
+            135
+          ],
+          "4": [
+            100,
+            280
+          ]
+        },
+        "grams_estimated": {
+          "0": true,
+          "1": false,
+          "2": false
         }
       }
     }

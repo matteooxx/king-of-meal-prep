@@ -48,9 +48,9 @@ in place, and the private vulnerability reporting process.
   works without it.
 - Reviews every recipe ingredient's amount, unit, food match, nutrient source,
   and counted/not-counted state before saving. With an optional AI provider,
-  matches each ingredient to the nutrition index in the background, falls
-  back to a labelled AI estimate, and never overwrites values you typed or
-  entries you picked (picks made before 4.2.0 were not recorded; see the
+  the AI picks the nutrition index entry for each ingredient by name in the
+  background, falls back to a labelled AI estimate, and never overwrites
+  values you typed or entries you picked (picks made before 4.2.0 were not recorded; see the
   changelog).
 - Creates a future-only shopping list, subtracts pantry and prepared stock,
   and preserves checked items across refreshes and temporary offline use.

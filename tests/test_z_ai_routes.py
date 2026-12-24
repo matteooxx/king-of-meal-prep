@@ -62,7 +62,7 @@ REPO = Path(__file__).resolve().parents[1]
 KEY = "AIzaTEST-routes-key-0123456789abcdef"  # fake fixture  gitleaks:allow
 UPSTREAM = "UPSTREAM-SENTINEL detailed provider text"
 TASKS = {"recipe_generate", "recipe_import_page", "translate_terms",
-         "ingredient_normalize", "nutrition_estimate"}
+         "ingredient_normalize", "nutrition_estimate", "nutrition_pick"}
 OK_PROBE = {"totalTokens": 1}
 
 
@@ -398,9 +398,10 @@ class ProvidersTests(RoutesTestCase):
         self.assertEqual(set(p), {"id", "label", "kind", "base_url", "locality",
                                   "enabled", "priority", "models", "daily_caps",
                                   "context_tokens", "context_tokens_set",
-                                  "context_tokens_default", "key", "key_set",
-                                  "state", "rung", "local_confirmed",
-                                  "local_confirmed_at"})
+                                  "context_tokens_default", "nutrition_model",
+                                  "key", "key_set", "state", "rung",
+                                  "local_confirmed", "local_confirmed_at"})
+        self.assertIsNone(p["nutrition_model"])
         self.assertIsNone(p["rung"])  # Gemini has no structured-output ladder
         self.assertEqual((p["local_confirmed"], p["local_confirmed_at"]), (False, None))
         self.assertEqual(p["key"], {"set": False, "length": 0})
@@ -777,6 +778,47 @@ class ProbeAndStateTests(RoutesTestCase):
         response = self.post(f"/api/ai/providers/{pid}/test")
         self.assertEqual(response.get_json(), {"ok": False,
                                                "message": app_module._TEST_KEY_INVALID})
+
+    def test_the_test_probes_the_nutrition_model(self):
+        # 4.3.0: the nutrition model is probed with the other models, in the
+        # same single GET of the model list.
+        pid = self.add_private_provider()
+        db.kv_set(store.nutrition_model_kv_key(pid), "gemma3:12b")
+        self.upstream.reply = self.models_reply("assistant:latest")
+        limiter.reset()
+        response = self.post(f"/api/ai/providers/{pid}/test")
+        self.assertEqual(response.get_json(), {
+            "ok": False, "message": app_module._TEST_SENTENCES["model_not_found"]})
+        self.assertEqual(len(self.upstream.requests), 1)
+        self.upstream.requests.clear()
+        self.upstream.reply = self.models_reply("assistant:latest", "gemma3:12b")
+        limiter.reset()
+        response = self.post(f"/api/ai/providers/{pid}/test")
+        self.assertEqual(response.get_json(), {
+            "ok": True, "message": app_module._TEST_SENTENCES["ok_no_key"]})
+        self.assertEqual(len(self.upstream.requests), 1)
+
+    def test_the_test_does_not_probe_a_stray_model_on_a_hosted_row(self):
+        # The router ignores a nutrition model stored on a hosted provider
+        # (a hand-written row: the store refuses one), so its Test does not
+        # ask for it either.
+        now = datetime.now(timezone.utc).isoformat()
+        cursor = db._conn().execute(
+            "INSERT INTO ai_providers (kind, label, base_url, address_class, "
+            "model_fast, daily_cap_fast, enabled, priority, created_at, updated_at) "
+            "VALUES ('openai_compat', 'Paid', 'https://llm.example/v1', 'hosted', "
+            "'assistant', 50, 1, 2, ?, ?)", (now, now))
+        pid = int(cursor.lastrowid)
+        db.kv_set(store.nutrition_model_kv_key(pid), "stray")
+        self.assertEqual(store.provider(pid).nutrition_model, "stray")
+        self.upstream.reply = self.models_reply("assistant:latest")
+        limiter.reset()
+        response = self.post(f"/api/ai/providers/{pid}/test")
+        self.assertEqual(response.get_json(), {
+            "ok": True, "message": app_module._TEST_SENTENCES["ok_no_key"]})
+        [request] = self.upstream.requests
+        self.assertEqual((request.method, str(request.url)),
+                         ("GET", "https://llm.example/v1/models"))
 
     def test_the_openai_compat_test_sends_the_key_when_one_is_set(self):
         pid = self.add_private_provider()

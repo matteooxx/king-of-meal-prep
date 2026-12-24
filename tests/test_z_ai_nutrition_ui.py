@@ -250,7 +250,8 @@ class AiBasisFromPayloadTests(UICase):
                 "nutrition_basis": "ai_mapped_checked", **over}
 
     def test_post_and_patch_store_no_ai_basis(self):
-        for basis in ("ai_mapped_checked", "ai_estimate", "ai_mapped_exact_name", "ai_"):
+        for basis in ("ai_mapped_checked", "ai_estimate", "ai_mapped_exact_name",
+                      "ai_mapped_by_name", "ai_"):
             with self.subTest(basis=basis):
                 rid = self.create([self.claimed(nutrition_basis=basis),
                                    self.claimed("zorblax jam", nutrition_source="off",
@@ -1138,9 +1139,10 @@ class StaticSourceTests(unittest.TestCase):
         js = source("static/js/settings.js")
         self.assertIn('ingredient_normalize: "Ingredient matching"', js)
         self.assertIn('nutrition_estimate: "Nutrition estimates"', js)
+        self.assertIn('nutrition_pick: "Food table matching"', js)
 
     def test_the_service_worker_cache_is_bumped(self):
-        self.assertRegex(source("static/sw.js"), r'^const CACHE = "king-static-v18";')
+        self.assertRegex(source("static/sw.js"), r'^const CACHE = "king-static-v19";')
 
 
 if __name__ == "__main__":

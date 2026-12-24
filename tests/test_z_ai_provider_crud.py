@@ -15,7 +15,8 @@ step 4 and its Check; owner decisions of 2026-12-10 and 2026-12-15).
 - Gemini deletable, not re-created by a restart (db.init()), re-addable
   once; a fresh install still gets it;
 - with every provider deleted AI is off and the app works;
-- the context figure (settings_kv, per provider) and the portable export.
+- the context figure (settings_kv, per provider) and the portable export;
+- the nutrition model (4.3.0: settings_kv, per provider, private only).
 
 No network: names resolve through FakeDns; nothing is sent to a provider.
 Generic example hosts and addresses only (docs/PUBLIC-GIT.md)."""
@@ -895,14 +896,127 @@ class ContextFigureTests(CrudCase):
         self.assertGreater(store.provider(self.gemini.id).updated_at, before)
 
 
+class NutritionModelTests(CrudCase):
+    """4.3.0: the nutrition model, a settings_kv row per provider, private
+    providers only."""
+
+    def hosted(self, **extra) -> int:
+        body = {"kind": "openai_compat", "label": "Paid", "base_url": HOSTED_URL,
+                "models": {"fast": "small"}, "daily_caps": {"fast": 50}, **extra}
+        return self.create(body).get_json()["provider"]["id"]
+
+    def test_stored_with_the_provider_and_shown(self):
+        pid = self.private(nutrition_model="gemma3:12b")["id"]
+        self.assertEqual(store.provider(pid).nutrition_model, "gemma3:12b")
+        self.assertEqual(self.view(pid)["nutrition_model"], "gemma3:12b")
+        self.assertEqual(db.kv_get(store.nutrition_model_kv_key(pid)), "gemma3:12b")
+        self.assertEqual(store.nutrition_model_kv_key(pid),
+                         f"ai_provider_{pid}_nutrition_model")
+        # null and "" remove it.
+        for empty in (None, ""):
+            with self.subTest(empty=empty):
+                self.patch(pid, {"nutrition_model": "gemma3:12b"})
+                self.assertEqual(self.view(pid)["nutrition_model"], "gemma3:12b")
+                self.patch(pid, {"nutrition_model": empty})
+                self.assertIsNone(db.kv_get(store.nutrition_model_kv_key(pid)))
+                self.assertIsNone(self.view(pid)["nutrition_model"])
+                self.assertIsNone(store.provider(pid).nutrition_model)
+        # Deleting the provider deletes it.
+        self.patch(pid, {"nutrition_model": "gemma3:12b"})
+        self.delete(pid)
+        self.assertIsNone(db.kv_get(store.nutrition_model_kv_key(pid)))
+
+    def test_bad_names_are_refused(self):
+        pid = self.private()["id"]
+        for bad in ("a b", "x?y", 5, True, ["m"], "x" * 129):
+            with self.subTest(bad=bad):
+                before = self.snapshot()
+                response = self.patch(pid, {"nutrition_model": bad}, expect=400)
+                self.assertRefused(response, "Not a valid model name.", "nutrition_model")
+                self.assertNothingStored(*before)
+                before = self.snapshot()
+                response = self.create({"kind": "openai_compat", "label": "Other",
+                                        "base_url": PRIVATE_URL,
+                                        "nutrition_model": bad}, expect=400)
+                self.assertRefused(response, "Not a valid model name.", "nutrition_model")
+                self.assertNothingStored(*before)
+
+    def test_private_only(self):
+        self.assertEqual(store.NUTRITION_MODEL_PRIVATE, (
+            "Only a provider on your own network can have a nutrition model. "
+            "Clear the nutrition model first to use an internet address."))
+        # Gemini is hosted.
+        before = self.snapshot()
+        response = self.patch(self.gemini.id, {"nutrition_model": "m"}, expect=400)
+        self.assertRefused(response, store.NUTRITION_MODEL_PRIVATE, "nutrition_model")
+        self.assertNothingStored(*before)
+        # A hosted openai_compat cannot be created with one, enabled or not.
+        for enabled in (True, False):
+            with self.subTest(enabled=enabled):
+                before = self.snapshot()
+                response = self.create({
+                    "kind": "openai_compat", "label": "Paid", "base_url": HOSTED_URL,
+                    "models": {"fast": "small"}, "daily_caps": {"fast": 50},
+                    "enabled": enabled, "nutrition_model": "m"}, expect=400)
+                self.assertRefused(response, store.NUTRITION_MODEL_PRIVATE,
+                                   "nutrition_model")
+                self.assertNothingStored(*before)
+        # A disabled hosted provider cannot be given one either.
+        hid = self.hosted(enabled=False)
+        before = self.snapshot()
+        response = self.patch(hid, {"nutrition_model": "m"}, expect=400)
+        self.assertRefused(response, store.NUTRITION_MODEL_PRIVATE, "nutrition_model")
+        self.assertNothingStored(*before)
+        # A private provider with one cannot move to a hosted address, even
+        # with the caps a hosted provider needs.
+        pid = self.private(nutrition_model="gemma3:12b")["id"]
+        before = self.snapshot()
+        response = self.patch(pid, {"base_url": HOSTED_URL, "daily_caps": {"fast": 50}},
+                              expect=400)
+        self.assertRefused(response, store.NUTRITION_MODEL_PRIVATE, "nutrition_model")
+        self.assertNothingStored(*before)
+        before = self.snapshot()
+        with self.assertRaises(store.InvalidChange) as caught:
+            store.set_base_url(pid, HOSTED_URL, resolver=self.dns)
+        self.assertEqual((caught.exception.field, caught.exception.message),
+                         ("nutrition_model", store.NUTRITION_MODEL_PRIVATE))
+        self.assertNothingStored(*before)
+        # Cleared in the same save, the move is accepted.
+        provider = self.patch(pid, {"base_url": HOSTED_URL, "daily_caps": {"fast": 50},
+                                    "nutrition_model": None}).get_json()["provider"]
+        self.assertEqual((provider["locality"], provider["nutrition_model"]),
+                         ("hosted", None))
+        self.assertIsNone(db.kv_get(store.nutrition_model_kv_key(pid)))
+
+    def test_saving_it_is_a_settings_change(self):
+        pid = self.private(nutrition_model="m1")["id"]
+        before = store.provider(pid).updated_at
+        self.patch(pid, {"nutrition_model": "m2"})
+        self.assertGreater(store.provider(pid).updated_at, before)
+        self.assertEqual(store.provider(pid).nutrition_model, "m2")
+
+    def test_a_stray_value_on_a_hosted_row_is_harmless(self):
+        # A hand-written row on a hosted provider (the store never writes
+        # one): other changes can still be saved; the router sends the fast
+        # model (tests/test_z_ai_router.py).
+        hid = self.hosted()
+        db.kv_set(store.nutrition_model_kv_key(hid), "stray")
+        provider = self.patch(hid, {"label": "Renamed"}).get_json()["provider"]
+        self.assertEqual(provider["label"], "Renamed")
+        self.patch(hid, {"daily_caps": {"fast": 40}})
+        self.assertEqual(store.provider(hid).daily_cap("fast"), 40)
+
+
 class ExportTests(CrudCase):
 
     def test_check_a_sentinel_base_url_is_absent_from_the_portable_export(self):
         pid = self.create({"kind": "openai_compat", "label": "SENTINEL-LABEL-box",
                            "base_url": SENTINEL_URL, "context_tokens": 7777,
+                           "nutrition_model": "sentinel-model",
                            "key": KEY}).get_json()["provider"]["id"]
         self.assertEqual(store.provider(pid).base_url, SENTINEL_URL)
         self.assertEqual(db.kv_get(store.context_kv_key(pid)), 7777)
+        self.assertEqual(db.kv_get(store.nutrition_model_kv_key(pid)), "sentinel-model")
         payload = data_portability.portable_payload()
         kv_keys = [r["key"] for r in payload["tables"]["settings_kv"]]
         self.assertTrue(kv_keys)  # the household settings are still exported
@@ -917,6 +1031,8 @@ class ExportTests(CrudCase):
             self.assertNotIn(SENTINEL_NAME, body)
             self.assertNotIn("SENTINEL-LABEL", body)
             self.assertNotIn("_context_tokens", body)
+            self.assertNotIn("sentinel-model", body)
+            self.assertNotIn("_nutrition_model", body)
             self.assertNotIn(KEY[:12], body)
 
     def test_the_export_prefix_is_the_store_prefix(self):

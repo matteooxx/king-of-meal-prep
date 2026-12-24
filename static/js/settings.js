@@ -312,6 +312,7 @@
     household_self_test: "Household data test",
     ingredient_normalize: "Ingredient matching",
     nutrition_estimate: "Nutrition estimates",
+    nutrition_pick: "Food table matching",
   };
   const AI_ROLES = ["fast", "quality", "vision"];
   const AI_KIND_LABELS = {
@@ -383,6 +384,11 @@
     receipt_text: "Receipt",
   };
   const AI_BLOCK_EMPTY = "Empty: nothing of this kind is sent.";
+  const AI_NUTRITION_MODEL_HINT =
+    "Optional: a larger model used only for AI nutrition (ingredient matching, " +
+    "food table matching, nutrition estimates) instead of the fast model. " +
+    "Empty: the fast model. Press Test after changing it: a name the server " +
+    "does not have stops this provider's AI features until it is corrected.";
   const AI_GEMINI_KEY_NOTE =
     "Gemini's key is GEMINI_API_KEY in app.env. Adding Gemini without a key here " +
     "clears that line; deleting Gemini clears it too.";
@@ -685,6 +691,13 @@
     context.value = p.context_tokens_set ?? "";  // empty: the default
     context.placeholder = contextPlaceholder(p);
     card.appendChild(el("p", { className: "hint", text: contextHint(ctx, p.kind) }));
+    let nutritionModel = null;
+    if (p.kind !== "gemini" && p.locality !== "hosted") {
+      nutritionModel = textInput(p.nutrition_model, { maxlength: "128",
+                                                      dataset: { field: "nutrition_model" } });
+      card.appendChild(kvRow("nutrition model (optional)", nutritionModel));
+      card.appendChild(el("p", { className: "hint", text: AI_NUTRITION_MODEL_HINT }));
+    }
     const key = el("input", { type: "password", autocomplete: "off", dataset: { field: "key" },
       placeholder: p.key.set ? "set · leave empty to keep" : "not set" });
     card.appendChild(kvRow(p.kind === "gemini" ? "key (GEMINI_API_KEY)" : "key (optional)", key));
@@ -728,6 +741,7 @@
       const payload = { label: label.value, enabled: enabled.checked, models: {}, daily_caps: {},
                         context_tokens: wholeOrNull(context) };
       if (baseUrl) payload.base_url = baseUrl.value;
+      if (nutritionModel) payload.nutrition_model = nutritionModel.value.trim() || null;
       AI_ROLES.forEach((role) => {
         payload.models[role] = models[role].value.trim() || null;
         payload.daily_caps[role] = wholeOrNull(caps[role]);
