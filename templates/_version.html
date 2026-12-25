@@ -1,0 +1,2 @@
+{% set asset_version = "5.0.0" %}
+{% macro asset(path) %}/static/{{ path }}?v={{ asset_version }}{% endmacro %}

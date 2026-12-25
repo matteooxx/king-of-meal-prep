@@ -68,6 +68,14 @@ in place, and the private vulnerability reporting process.
   passphrase-encrypted full backups with a non-destructive restore tool.
 - Provides a responsive dark/light/system interface and installable PWA shell.
 
+## Supported Browsers
+
+- iOS and iPadOS Safari 17.5 and later
+- Current Chrome, Edge and Firefox
+
+The dark theme depends on the CSS `light-dark()` function, which Safari has
+from 17.5. On an older device the app works and shows the light theme only.
+
 ## Stack
 
 - Python 3.15, Flask, Gunicorn, and SQLite

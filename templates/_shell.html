@@ -1,130 +1,114 @@
+{% from "_version.html" import asset, asset_version %}
 <!DOCTYPE html>
-<html lang="en" data-theme="dark" data-timezone="{{ app_timezone }}"
+<html lang="en" data-timezone="{{ app_timezone }}"
       data-prepared-shelf-life="{{ prepared_shelf_life_days }}"
       data-frozen-shelf-life="{{ frozen_shelf_life_days }}">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>{% block title %}KING - The King of Meal Prep{% endblock %}</title>
-<link rel="icon" type="image/svg+xml" href="/favicon.svg">
-<link rel="manifest" href="/static/manifest.webmanifest">
-<meta name="theme-color" content="#10110f">
-<link rel="preload" href="/static/fonts/ibm-plex-sans-var.woff2" as="font" type="font/woff2" crossorigin>
-<link rel="preload" href="/static/fonts/jetbrains-mono-var.woff2" as="font" type="font/woff2" crossorigin>
-<link rel="stylesheet" href="/static/css/app.css">
+<link rel="icon" type="image/svg+xml" href="{{ asset('icons/favicon.svg') }}">
+<link rel="apple-touch-icon" href="{{ asset('icons/apple-touch-icon-180.png') }}">
+<link rel="manifest" href="{{ asset("manifest.webmanifest") }}">
+<meta name="theme-color" content="#FFFFFF" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#0A1B19" media="(prefers-color-scheme: dark)">
 <script>
 (() => {
-  const choice = localStorage.getItem("king-theme") || "dark";
-  const dark = choice === "system"
-    ? matchMedia("(prefers-color-scheme: dark)").matches
-    : choice === "dark";
-  document.documentElement.dataset.theme = dark ? "dark" : "light";
+  const metas = document.querySelectorAll('meta[name="theme-color"]');
+  if (!CSS.supports("color", "light-dark(#000, #fff)")) { metas.forEach((m) => { m.content = "#FFFFFF"; }); return; }
+  let choice = null;
+  try { choice = localStorage.getItem("king-theme-choice"); } catch {}
+  if (choice !== "light" && choice !== "dark") return;
+  document.documentElement.dataset.theme = choice;
+  const ground = choice === "dark" ? "#0A1B19" : "#FFFFFF";
+  metas.forEach((m) => { m.content = ground; });
 })();
 </script>
+<link rel="preload" href="/static/fonts/nunito-latin-var.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="{{ asset("css/app.css") }}">
 </head>
 <body class="{% block body_class %}{% endblock %}">
 <a class="skip-link" href="#main">Skip to main content</a>
-<div class="app-layout">
-  <nav class="bottom-nav" aria-label="Primary navigation">
-    <a class="nav-brand desktop-only" href="/today" aria-label="King home">
-      <span class="nav-brand-mark">K</span>
-      <span><strong>KING</strong><small>Meal prep</small></span>
-    </a>
-    <p class="nav-section desktop-only">Plan</p>
-    <a href="/today" data-route="/today" class="{{ 'active' if active=='today' else '' }}">
-      <i class="icon" data-lucide="calendar-days" aria-hidden="true"></i>
-      <span>Today</span>
-    </a>
-    <a href="/week" data-route="/week" class="desktop-only {{ 'active' if active=='week' else '' }}">
-      <i class="icon" data-lucide="rows-3" aria-hidden="true"></i>
-      <span>Week</span>
-    </a>
-    <p class="nav-section desktop-only">Kitchen</p>
-    <a href="/pantry" data-route="/pantry" class="{{ 'active' if active=='pantry' else '' }}">
-      <i class="icon" data-lucide="archive" aria-hidden="true"></i>
-      <span>Pantry</span>
-    </a>
-    <a href="/recipes" data-route="/recipes" class="{{ 'active' if active=='recipes' else '' }}">
-      <i class="icon" data-lucide="notebook-tabs" aria-hidden="true"></i>
-      <span>Recipes</span>
-    </a>
-    <a href="/log" data-route="/log" class="{{ 'active' if active=='log' else '' }}">
-      <i class="icon" data-lucide="chart-no-axes-combined" aria-hidden="true"></i>
-      <span>Log</span>
-    </a>
-    <a href="/shopping" data-route="/shopping" class="{{ 'active' if active=='shop' else '' }}">
-      <i class="icon" data-lucide="shopping-basket" aria-hidden="true"></i>
-      <span>Shop</span>
-    </a>
-    <button class="profile-trigger" id="profileTrigger" type="button"
-            aria-label="Open menu" aria-haspopup="dialog" aria-expanded="false">
-      <i class="icon" data-lucide="menu" aria-hidden="true"></i>
-      <span>Menu</span>
+<svg class="icon-sprite" width="0" height="0" aria-hidden="true" focusable="false">
+  <defs>
+    <symbol id="i-today" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2.5v2M12 19.5v2M4.2 4.2l1.4 1.4M18.4 18.4l1.4 1.4M2.5 12h2M19.5 12h2M4.2 19.8l1.4-1.4M18.4 5.6l1.4-1.4"/></symbol>
+    <symbol id="i-week" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="16" rx="4"/><path d="M3 10.5h18M8 3v4M16 3v4M8 15h.01M12 15h.01M16 15h.01"/></symbol>
+    <symbol id="i-recipes" viewBox="0 0 24 24"><path d="M5 5a2 2 0 0 1 2-2h12v15H7a2 2 0 0 0-2 2z"/><path d="M5 5v15a2 2 0 0 0 2 2h12v-4M9 8h6"/></symbol>
+    <symbol id="i-pantry" viewBox="0 0 24 24"><path d="M8 3h8v3H8zM6.5 6h11l1 3v10a2 2 0 0 1-2 2h-9a2 2 0 0 1-2-2V9z"/><path d="M5.5 13h13"/></symbol>
+    <symbol id="i-shop" viewBox="0 0 24 24"><path d="M3 4h2.2l2.3 10.5h10.2L20 7.5H6"/><circle cx="9" cy="19.5" r="1.5"/><circle cx="17" cy="19.5" r="1.5"/></symbol>
+    <symbol id="i-settings" viewBox="0 0 24 24"><path d="M4 7h9M19 7h1M4 17h1M11 17h9"/><circle cx="16" cy="7" r="2.5"/><circle cx="8" cy="17" r="2.5"/></symbol>
+    <symbol id="i-leaf" viewBox="0 0 24 24"><path d="M5 19C4 10 9 4 20 4c0 11-6 16-15 15zM5 19c3-5 6-8 10-10"/></symbol>
+  </defs>
+</svg>
+{% set nav_current = "today" if active == "log" else active %}
+<nav class="app-nav" id="appNav" aria-label="Primary navigation">
+  <a class="nav-brand" href="/today">
+    <svg class="nav-svg" aria-hidden="true"><use href="#i-leaf"/></svg>
+    <span class="nav-brand-name">King of Meal Prep</span>
+  </a>
+  <ul class="nav-main">
+    {% for key, href, label in [("today", "/today", "Today"), ("week", "/week", "Week"),
+                                ("recipes", "/recipes", "Recipes"), ("pantry", "/pantry", "Pantry"),
+                                ("shop", "/shopping", "Shop")] %}
+    <li><a href="{{ href }}" data-nav="{{ key }}"{% if nav_current == key %} aria-current="page"{% endif %}>
+      <span class="nav-ico"><svg class="nav-svg" aria-hidden="true"><use href="#i-{{ key }}"/></svg></span>
+      <span class="nav-label">{{ label }}</span>
+    </a></li>
+    {% endfor %}
+  </ul>
+  <ul class="nav-more" aria-label="More">
+    <li><a href="/log"><i data-lucide="chart-no-axes-combined" aria-hidden="true"></i><span>Log</span></a></li>
+    <li><a href="/scan"><i data-lucide="scan-barcode" aria-hidden="true"></i><span>Scan</span></a></li>
+    <li><a href="/pantry#prepared"><i data-lucide="package-check" aria-hidden="true"></i><span>Prepared portions</span></a></li>
+    <li><a href="/settings"><i data-lucide="settings-2" aria-hidden="true"></i><span>Settings</span></a></li>
+  </ul>
+  <p class="nav-foot conn-line"><span class="conn-dot" data-connection-dot aria-hidden="true"></span><span data-connection-label>Online</span></p>
+</nav>
+
+<main id="main" tabindex="-1">
+  <button class="settings-btn" id="settingsBtn" type="button" aria-label="Settings and more"
+          aria-haspopup="dialog" aria-expanded="false" aria-controls="settingsPanel">
+    <svg class="nav-svg" aria-hidden="true"><use href="#i-settings"/></svg>
+  </button>
+  {% block content %}{% endblock %}
+</main>
+
+<div class="settings-scrim" id="settingsScrim" hidden></div>
+<div class="settings-panel" id="settingsPanel" role="dialog" aria-modal="true" aria-labelledby="settingsPanelTitle" hidden>
+  <div class="panel-head">
+    <h2 id="settingsPanelTitle">More</h2>
+    <button class="panel-close" id="settingsPanelClose" type="button" aria-label="Close">
+      <i data-lucide="x" aria-hidden="true"></i>
     </button>
-    <div class="nav-foot desktop-only">
-      <span class="connection-dot" id="connectionDot"></span>
-      <span id="connectionLabel">Online</span>
+  </div>
+  <fieldset class="panel-theme">
+    <legend>Theme</legend>
+    <div class="theme-seg">
+      <label><input type="radio" name="theme-panel" value="system" data-theme-choice="system"><span>System</span></label>
+      <label><input type="radio" name="theme-panel" value="light" data-theme-choice="light"><span>Light</span></label>
+      <label><input type="radio" name="theme-panel" value="dark" data-theme-choice="dark"><span>Dark</span></label>
     </div>
-  </nav>
-
-  <main class="app-main" id="main" tabindex="-1">
-    {% block content %}{% endblock %}
-  </main>
-
-  <div class="drawer-overlay" id="drawerOverlay" hidden></div>
-  <aside class="drawer" id="profileDrawer" hidden role="dialog" aria-modal="true" aria-label="Menu">
-    <header class="drawer-head">
-      <p class="section-eyebrow">Menu</p>
-      <button class="icon-btn drawer-x" id="drawerClose" type="button" aria-label="Close">
-        <i data-lucide="x" aria-hidden="true"></i>
-      </button>
-    </header>
-    <div class="drawer-macro" id="drawerMacroStrip">
-      <p class="dim drawer-label">Today's macros</p>
-      <div class="macro-mini" id="macroMini"></div>
-    </div>
-    <nav class="drawer-nav">
-      <a href="/scan" class="drawer-link">
-        <i class="icon" data-lucide="scan-barcode" aria-hidden="true"></i>
-        Scan barcode / receipt
-      </a>
-      <a href="/pantry#prepared" class="drawer-link">
-        <i class="icon" data-lucide="package-check" aria-hidden="true"></i>
-        Prepared portions
-      </a>
-      <a href="/settings" class="drawer-link">
-        <i class="icon" data-lucide="settings-2" aria-hidden="true"></i>
-        Settings
-      </a>
-      <div class="drawer-theme">
-        <span>Appearance</span>
-        <div class="segmented compact" role="group" aria-label="Appearance">
-          <button type="button" data-theme-choice="dark" title="Dark theme">
-            <i data-lucide="moon" aria-hidden="true"></i>
-          </button>
-          <button type="button" data-theme-choice="light" title="Light theme">
-            <i data-lucide="sun" aria-hidden="true"></i>
-          </button>
-          <button type="button" data-theme-choice="system" title="Use system theme">
-            <i data-lucide="monitor" aria-hidden="true"></i>
-          </button>
-        </div>
-      </div>
-    </nav>
-  </aside>
+  </fieldset>
+  <ul class="panel-links">
+    <li><a href="/log"><i data-lucide="chart-no-axes-combined" aria-hidden="true"></i><span>Log</span></a></li>
+    <li><a href="/scan"><i data-lucide="scan-barcode" aria-hidden="true"></i><span>Scan</span></a></li>
+    <li><a href="/pantry#prepared"><i data-lucide="package-check" aria-hidden="true"></i><span>Prepared portions</span></a></li>
+    <li><a href="/settings"><i data-lucide="settings-2" aria-hidden="true"></i><span>All settings</span></a></li>
+  </ul>
+  <p class="conn-line"><span class="conn-dot" data-connection-dot aria-hidden="true"></span><span data-connection-label>Online</span></p>
+</div>
 
   <div class="modal" id="cookModal" hidden role="dialog" aria-modal="true" aria-labelledby="cookModalTitle">
-    <div class="modal-card cook-modal-card">
+    <div class="modal-card">
       <div class="modal-head">
         <div>
-          <p class="section-eyebrow">Complete meal</p>
           <h2 id="cookModalTitle">Cook meal</h2>
+          <p class="modal-sub" id="cookRecipeName"></p>
         </div>
         <button class="icon-btn modal-x" id="cookModalClose" type="button" aria-label="Close">
           <i data-lucide="x" aria-hidden="true"></i>
         </button>
       </div>
-      <p class="cook-recipe-name" id="cookRecipeName"></p>
       <div class="segmented cook-mode" id="cookMode" role="group" aria-label="Meal source">
         <button type="button" data-cook-mode="fresh">
           <i data-lucide="cooking-pot" aria-hidden="true"></i>
@@ -138,11 +122,11 @@
       <div class="field-row">
         <div class="field">
           <label for="cookEatServings">Portions eating now</label>
-          <input id="cookEatServings" type="number" min="0.1" max="99" step="0.5">
+          <input id="cookEatServings" type="number" inputmode="decimal" min="0.1" max="99" step="0.5">
         </div>
         <div class="field" id="cookBatchField">
           <label for="cookBatchServings">Portions preparing</label>
-          <input id="cookBatchServings" type="number" min="0.1" max="200" step="0.5">
+          <input id="cookBatchServings" type="number" inputmode="decimal" min="0.1" max="200" step="0.5">
         </div>
       </div>
       <div id="cookStorageFields">
@@ -156,34 +140,37 @@
         </div>
       </div>
       <p class="hint" id="cookAvailability"></p>
-      <div class="result" id="cookResult"></div>
-      <div class="modal-actions">
-        <button class="btn btn-ghost" id="cookCancel" type="button">Cancel</button>
-        <button class="btn btn-primary" id="cookConfirm" type="button">
-          <i data-lucide="check" aria-hidden="true"></i>
-          Complete meal
-        </button>
+      <div class="modal-foot">
+        <div class="result" id="cookResult"></div>
+        <div class="modal-actions">
+          <button class="btn" id="cookCancel" type="button">Cancel</button>
+          <button class="btn btn-primary" id="cookConfirm" type="button">
+            <i data-lucide="check" aria-hidden="true"></i>
+            Complete meal
+          </button>
+        </div>
       </div>
     </div>
   </div>
 
   <div class="modal" id="feedbackModal" hidden role="dialog" aria-modal="true" aria-labelledby="feedbackModalTitle">
-    <div class="modal-card feedback-modal-card">
+    <div class="modal-card">
       <div class="modal-head">
         <div>
-          <p class="section-eyebrow">Meal feedback</p>
           <h2 id="feedbackModalTitle">How was it?</h2>
+          <p class="modal-sub" id="feedbackRecipeName"></p>
         </div>
         <button class="icon-btn modal-x" id="feedbackModalClose" type="button" aria-label="Close">
           <i data-lucide="x" aria-hidden="true"></i>
         </button>
       </div>
-      <p class="cook-recipe-name" id="feedbackRecipeName"></p>
-      <div class="rating-control" id="feedbackStars" aria-label="Recipe rating"></div>
-      <button class="icon-btn feedback-clear" id="feedbackClearRating" type="button"
-              aria-label="Clear rating" title="Clear rating">
-        <i data-lucide="eraser" aria-hidden="true"></i>
-      </button>
+      <div class="rating-row">
+        <div class="rating-control" id="feedbackStars" aria-label="Recipe rating"></div>
+        <button class="icon-btn feedback-clear" id="feedbackClearRating" type="button"
+                aria-label="Clear rating" title="Clear rating">
+          <i data-lucide="eraser" aria-hidden="true"></i>
+        </button>
+      </div>
       <div class="segmented feedback-preference" role="group" aria-label="Planning preference">
         <button type="button" data-feedback-preference="make_again">
           <i data-lucide="repeat-2" aria-hidden="true"></i>
@@ -198,24 +185,25 @@
           Avoid
         </button>
       </div>
-      <div class="result" id="feedbackResult"></div>
-      <div class="modal-actions">
-        <button class="btn btn-ghost" id="feedbackSkip" type="button">Not now</button>
-        <button class="btn btn-primary" id="feedbackSave" type="button">
-          <i data-lucide="check" aria-hidden="true"></i>
-          Save feedback
-        </button>
+      <div class="modal-foot">
+        <div class="result" id="feedbackResult"></div>
+        <div class="modal-actions">
+          <button class="btn" id="feedbackSkip" type="button">Not now</button>
+          <button class="btn btn-primary" id="feedbackSave" type="button">
+            <i data-lucide="check" aria-hidden="true"></i>
+            Save feedback
+          </button>
+        </div>
       </div>
     </div>
   </div>
 
-  <div class="toast-region" id="toastRegion" aria-live="polite"></div>
-</div>
-<script src="/static/js/vendor/lucide.min.js"></script>
-<script src="/static/js/app.js"></script>
-<script src="/static/js/shell.js"></script>
-<script src="/static/js/feedback.js"></script>
-<script src="/static/js/cook.js"></script>
+<div class="toast-region" id="toastRegion" aria-live="polite"></div>
+<script src="{{ asset("js/vendor/lucide-icons.min.js") }}"></script>
+<script src="{{ asset("js/app.js") }}"></script>
+<script src="{{ asset("js/shell.js") }}"></script>
+<script src="{{ asset("js/feedback.js") }}"></script>
+<script src="{{ asset("js/cook.js") }}"></script>
 {% block scripts %}{% endblock %}
 </body>
 </html>

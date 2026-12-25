@@ -1,126 +1,165 @@
-// Profile drawer. Lives at the shell level so every page gets it.
+// The shell: settings panel, theme choice and connection status. Lives at
+// the shell level so every page gets it. The panel holds no data of its own
+// and makes no request.
 (function () {
   const $ = (id) => document.getElementById(id);
-  let returnFocus = null;
 
-  function focusableDrawerItems() {
-    return [...$("profileDrawer").querySelectorAll(
+  function focusablePanelItems(panel) {
+    return [...panel.querySelectorAll(
       "button:not([disabled]), a[href], input:not([disabled]), " +
       "select:not([disabled]), textarea:not([disabled]), " +
       "[tabindex]:not([tabindex='-1'])"
     )].filter((element) => element.offsetParent !== null);
   }
 
-  function openDrawer() {
-    returnFocus = document.activeElement;
-    $("profileDrawer").hidden = false;
-    $("drawerOverlay").hidden = false;
-    $("profileTrigger").setAttribute("aria-expanded", "true");
-    document.body.style.overflow = "hidden";
-    requestAnimationFrame(() => {
-      $("profileDrawer").classList.add("open");
-      $("drawerClose").focus();
-    });
-    refreshMacroStrip();
-  }
-  function closeDrawer() {
-    $("profileDrawer").classList.remove("open");
-    setTimeout(() => {
-      $("profileDrawer").hidden = true;
-      $("drawerOverlay").hidden = true;
-      $("profileTrigger").setAttribute("aria-expanded", "false");
-      document.body.style.overflow = "";
-      if (returnFocus?.focus) returnFocus.focus();
-      returnFocus = null;
-    }, 200);
+  function openPanel() {
+    const panel = $("settingsPanel");
+    if (!panel || !panel.hidden) return;
+    panel.hidden = false;
+    const scrim = $("settingsScrim");
+    if (scrim) scrim.hidden = false;
+    const button = $("settingsBtn");
+    if (button) button.setAttribute("aria-expanded", "true");
+    const close = $("settingsPanelClose");
+    if (close) close.focus();
   }
 
-  // Glanceable macro mini-strip in the drawer head.
-  // Pulls today's totals from /api/log; renders 4 stacked thin bars.
-  async function refreshMacroStrip() {
-    try {
-      const today = king.isoToday();
-      const d = await king.fetchJSON(`/api/log/${today}`);
-      const labels = { kcal: "kcal", protein_g: "P", carbs_g: "C", fat_g: "F" };
-      const colors = {
-        kcal:      "var(--macro-kcal)",
-        protein_g: "var(--macro-protein)",
-        carbs_g:   "var(--macro-carbs)",
-        fat_g:     "var(--macro-fat)",
-      };
-      $("macroMini").innerHTML = ["kcal","protein_g","carbs_g","fat_g"].map(k => {
-        const cur = Math.round(d.totals[k] || 0);
-        const tgt = Math.round(d.target[k] || 1);
-        const pct = Math.min(150, (cur / tgt) * 100);
-        return `<div class="macro-mini-row">
-          <span class="dim">${labels[k]}</span>
-          <span class="macro-mini-bar"><span class="macro-mini-fill" style="width:${Math.min(100, pct)}%; background:${colors[k]};"></span></span>
-          <span class="num">${cur}<span class="dim">/${tgt}</span></span>
-        </div>`;
-      }).join("");
-    } catch {
-      $("macroMini").innerHTML = `<p class="dim" style="font-size: var(--fs-xxs);">—</p>`;
+  // Focus goes back to the settings button, the panel's only opener; a link
+  // inside the panel closes it without moving focus (it navigates, maybe to
+  // an anchor of this page, which a focus jump would scroll away from).
+  function closePanel(restoreFocus = true) {
+    const panel = $("settingsPanel");
+    if (!panel || panel.hidden) return;
+    panel.hidden = true;
+    const scrim = $("settingsScrim");
+    if (scrim) scrim.hidden = true;
+    const button = $("settingsBtn");
+    if (button) {
+      button.setAttribute("aria-expanded", "false");
+      if (restoreFocus) button.focus();
     }
   }
 
-  function applyTheme(choice) {
-    localStorage.setItem("king-theme", choice);
-    const dark = choice === "system"
-      ? matchMedia("(prefers-color-scheme: dark)").matches
-      : choice === "dark";
-    document.documentElement.dataset.theme = dark ? "dark" : "light";
-    document.querySelectorAll("[data-theme-choice]").forEach((button) => {
-      const selected = button.dataset.themeChoice === choice;
-      button.classList.toggle("active", selected);
-      // WCAG 4.1.2: the .active class is presentation only. The cook-mode
-      // and feedback-preference segmented controls already set aria-pressed
-      // (cook.js, feedback.js); this one was missed.
-      button.setAttribute("aria-pressed", String(selected));
+  function trapPanelKeys(e) {
+    const panel = $("settingsPanel");
+    if (!panel || panel.hidden) return;
+    if (e.key === "Escape") {
+      e.preventDefault();
+      closePanel();
+      return;
+    }
+    if (e.key !== "Tab") return;
+    const focusable = focusablePanelItems(panel);
+    if (!focusable.length) return;
+    const first = focusable[0];
+    const last = focusable[focusable.length - 1];
+    if (!panel.contains(document.activeElement)) {
+      e.preventDefault();
+      first.focus();
+    } else if (e.shiftKey && document.activeElement === first) {
+      e.preventDefault();
+      last.focus();
+    } else if (!e.shiftKey && document.activeElement === last) {
+      e.preventDefault();
+      first.focus();
+    }
+  }
+
+  // Theme: System (no stored choice, the stylesheet follows the device),
+  // Light or Dark (stored under king-theme-choice, forced on <html> by the
+  // inline head script before paint). Nothing is written on load.
+  const THEME_KEY = "king-theme-choice";
+  const THEME_GROUND = { light: "#FFFFFF", dark: "#0A1B19" };
+
+  function themeChoice() {
+    let stored = null;
+    try { stored = localStorage.getItem(THEME_KEY); } catch {}
+    return stored === "light" || stored === "dark" ? stored : "system";
+  }
+
+  function controlChoice(control) {
+    return control.type === "radio"
+      ? (control.dataset.themeChoice || control.value)
+      : control.dataset.themeChoice;
+  }
+
+  function reflectThemeChoice(choice) {
+    document.querySelectorAll("[data-theme-choice]").forEach((control) => {
+      const selected = controlChoice(control) === choice;
+      if (control.type === "radio") {
+        control.checked = selected;
+        return;
+      }
+      control.classList.toggle("active", selected);
+      // WCAG 4.1.2: the .active class is presentation only.
+      control.setAttribute("aria-pressed", String(selected));
     });
   }
 
+  function setThemeChoice(choice) {
+    if (choice !== "light" && choice !== "dark") choice = "system";
+    try {
+      if (choice === "system") localStorage.removeItem(THEME_KEY);
+      else localStorage.setItem(THEME_KEY, choice);
+    } catch {}
+    const root = document.documentElement;
+    const metas = document.querySelectorAll('meta[name="theme-color"]');
+    if (!CSS.supports("color", "light-dark(#000, #fff)")) {
+      // No light-dark(): the page is light whatever the choice.
+      delete root.dataset.theme;
+      metas.forEach((meta) => { meta.content = THEME_GROUND.light; });
+    } else if (choice === "system") {
+      delete root.dataset.theme;
+      metas.forEach((meta) => {
+        const dark = (meta.getAttribute("media") || "").includes("dark");
+        meta.content = dark ? THEME_GROUND.dark : THEME_GROUND.light;
+      });
+    } else {
+      root.dataset.theme = choice;
+      metas.forEach((meta) => { meta.content = THEME_GROUND[choice]; });
+    }
+    reflectThemeChoice(choice);
+  }
+
+  king.themeChoice = themeChoice;
+  king.setThemeChoice = setThemeChoice;
+
   function refreshConnection() {
     const online = navigator.onLine;
-    const dot = $("connectionDot");
-    const label = $("connectionLabel");
-    if (dot) dot.classList.toggle("offline", !online);
-    if (label) label.textContent = online ? "Online" : "Offline";
+    document.querySelectorAll("[data-connection-dot]").forEach((dot) => {
+      dot.classList.toggle("offline", !online);
+    });
+    document.querySelectorAll("[data-connection-label]").forEach((label) => {
+      label.textContent = online ? "Online" : "Offline";
+    });
   }
 
   document.addEventListener("DOMContentLoaded", () => {
-    const t = $("profileTrigger");
-    if (t) t.addEventListener("click", openDrawer);
-    const c = $("drawerClose");
-    if (c) c.addEventListener("click", closeDrawer);
-    const o = $("drawerOverlay");
-    if (o) o.addEventListener("click", closeDrawer);
-    const theme = localStorage.getItem("king-theme") || "dark";
-    applyTheme(theme);
-    document.querySelectorAll("[data-theme-choice]").forEach((button) => {
-      button.addEventListener("click", () => applyTheme(button.dataset.themeChoice));
+    const button = $("settingsBtn");
+    if (button) button.addEventListener("click", openPanel);
+    const close = $("settingsPanelClose");
+    if (close) close.addEventListener("click", () => closePanel());
+    const scrim = $("settingsScrim");
+    if (scrim) scrim.addEventListener("click", () => closePanel());
+    const panel = $("settingsPanel");
+    if (panel) {
+      panel.querySelectorAll("a[href]").forEach((link) => {
+        link.addEventListener("click", () => closePanel(false));
+      });
+    }
+    reflectThemeChoice(themeChoice());
+    document.querySelectorAll("[data-theme-choice]").forEach((control) => {
+      if (control.type === "radio") {
+        control.addEventListener("change", () => {
+          if (control.checked) setThemeChoice(controlChoice(control));
+        });
+      } else {
+        control.addEventListener("click", () => setThemeChoice(controlChoice(control)));
+      }
     });
     refreshConnection();
     window.addEventListener("online", refreshConnection);
     window.addEventListener("offline", refreshConnection);
-    document.addEventListener("keydown", (e) => {
-      if ($("profileDrawer").hidden) return;
-      if (e.key === "Escape") {
-        e.preventDefault();
-        closeDrawer();
-        return;
-      }
-      if (e.key !== "Tab") return;
-      const focusable = focusableDrawerItems();
-      if (!focusable.length) return;
-      const first = focusable[0];
-      const last = focusable[focusable.length - 1];
-      if (e.shiftKey && document.activeElement === first) {
-        e.preventDefault();
-        last.focus();
-      } else if (!e.shiftKey && document.activeElement === last) {
-        e.preventDefault();
-        first.focus();
-      }
-    });
+    document.addEventListener("keydown", trapPanelKeys);
   });
 })();

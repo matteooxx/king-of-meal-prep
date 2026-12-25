@@ -1,75 +1,98 @@
 {% extends "_shell.html" %}
+{% from "_version.html" import asset, asset_version %}
 {% set active = "recipes" %}
 {% block title %}Recipes — KING{% endblock %}
+{% block body_class %}has-action{% endblock %}
 {% block content %}
+<div class="recipes-page">
 <header class="page-head">
   <div>
     <h1 class="page-title">Recipes</h1>
-    <p class="page-sub" id="recipeCount">Loading…</p>
+    <p class="page-sub" id="recipeCount"><span class="sr-only">Loading…</span>&nbsp;</p>
   </div>
-  <div style="display:flex; gap:.5rem;">
-    <button class="btn btn-primary" id="addRecipeBtn"><i data-lucide="plus"></i>Recipe</button>
+  <div class="page-head-actions">
+    <button class="action-fab" id="addRecipeBtn" type="button"><i data-lucide="plus"></i>Recipe</button>
   </div>
 </header>
 
-<div style="margin-bottom: var(--sp-3);">
-  <label class="sr-only" for="searchInput">Search recipes</label>
-  <input type="search" id="searchInput" placeholder="Search recipes…"
-         style="width:100%; padding: var(--sp-2) var(--sp-3); background: var(--bg-elev-1); border: 1px solid var(--hairline); color: var(--text); font-family: inherit;">
+<div class="recipe-finder">
+  <div class="field recipe-search">
+    <label class="sr-only" for="searchInput">Search recipes</label>
+    <i data-lucide="search"></i>
+    <input type="search" id="searchInput" placeholder="Search recipes…" autocomplete="off">
+  </div>
+  <div class="page-head-actions" id="filterChips" role="group" aria-label="Filter recipes">
+    <button class="filter-chip" type="button" data-filter="all" aria-pressed="true">All</button>
+    <button class="filter-chip" type="button" data-filter="favorites" aria-pressed="false"><i data-lucide="bookmark"></i>Favorites</button>
+    <button class="filter-chip" type="button" data-filter="quick" aria-pressed="false">Quick (≤30m)</button>
+    <button class="filter-chip" type="button" data-filter="breakfast" aria-pressed="false">Breakfast</button>
+    <button class="filter-chip" type="button" data-filter="lunch" aria-pressed="false">Lunch</button>
+    <button class="filter-chip" type="button" data-filter="dinner" aria-pressed="false">Dinner</button>
+    <button class="filter-chip" type="button" data-filter="snack" aria-pressed="false">Snack</button>
+  </div>
 </div>
 
-<div id="filterChips" style="display:flex; gap: 4px; margin-bottom: var(--sp-3); flex-wrap: wrap;">
-  <button class="btn btn-ghost filter-chip active" data-filter="all">All</button>
-  <button class="btn btn-ghost filter-chip" data-filter="favorites">⚑ Favorites</button>
-  <button class="btn btn-ghost filter-chip" data-filter="quick">Quick (≤30m)</button>
-  <button class="btn btn-ghost filter-chip" data-filter="breakfast">Breakfast</button>
-  <button class="btn btn-ghost filter-chip" data-filter="lunch">Lunch</button>
-  <button class="btn btn-ghost filter-chip" data-filter="dinner">Dinner</button>
-  <button class="btn btn-ghost filter-chip" data-filter="snack">Snack</button>
-</div>
-
-<div id="recipeList" class="recipe-list">
-  <p class="dim" style="text-align:center; padding: var(--sp-7);">Loading…</p>
+<div id="recipeList" class="recipe-grid"><div class="skeleton-group"><span class="sr-only">Loading…</span><div class="skeleton skeleton-card" aria-hidden="true"></div><div class="skeleton skeleton-card" aria-hidden="true"></div></div></div>
 </div>
 
 <!-- New recipe picker modal -->
 <div class="modal" id="addModal" hidden role="dialog" aria-modal="true" aria-labelledby="addModalTitle">
   <div class="modal-card">
-    <h2 class="wizard-title" id="addModalTitle" style="margin-bottom: var(--sp-2);">Add a recipe</h2>
-    <p class="dim" style="font-size: var(--fs-sm); margin-bottom: var(--sp-4);">How are you adding it?</p>
+    <div class="modal-head">
+      <h2 id="addModalTitle">Add a recipe</h2>
+      <button class="icon-btn modal-x" id="addModalX" type="button" aria-label="Close" data-modal-close><i data-lucide="x"></i></button>
+    </div>
+    <p class="dim">How are you adding it?</p>
     <div class="add-options">
       <button class="add-option" data-mode="manual">
-        <strong>Type by hand</strong>
-        <span class="dim">Manual entry — title, ingredients, steps.</span>
+        <i data-lucide="pencil-line"></i>
+        <span class="add-text">
+          <strong>Type by hand</strong>
+          <span class="dim">Manual entry — title, ingredients, steps.</span>
+        </span>
       </button>
       <button class="add-option" data-mode="url">
-        <strong>From a URL</strong>
-        <span class="dim">Recipe blogs, BBC Good Food, NYT, Italian sites…</span>
+        <i data-lucide="external-link"></i>
+        <span class="add-text">
+          <strong>From a URL</strong>
+          <span class="dim">Recipe blogs, BBC Good Food, NYT, Italian sites…</span>
+        </span>
       </button>
       <button class="add-option" data-mode="paste">
-        <strong>Paste raw text</strong>
-        <span class="dim">Import from notes, email, or chat.</span>
+        <i data-lucide="clipboard-paste"></i>
+        <span class="add-text">
+          <strong>Paste raw text</strong>
+          <span class="dim">Import from notes, email, or chat.</span>
+        </span>
       </button>
       <button class="add-option" data-mode="generate" id="generateOption">
-        <strong>Generate with AI</strong>
-        <span class="dim" id="generateOptionHint">Quality model · 5/day cap · describe what you want</span>
+        <i data-lucide="wand-sparkles"></i>
+        <span class="add-text">
+          <strong>Generate with AI</strong>
+          <span class="dim" id="generateOptionHint">Quality model · 5/day cap · describe what you want</span>
+        </span>
       </button>
     </div>
-    <div style="margin-top: var(--sp-4); text-align: right;">
-      <button class="btn btn-ghost" id="addModalClose">Cancel</button>
+    <div class="modal-foot">
+      <div class="modal-actions">
+        <button class="btn" id="addModalClose" type="button">Cancel</button>
+      </div>
     </div>
   </div>
 </div>
 
 <!-- Manual / URL / Edit form -->
 <div class="modal" id="formModal" hidden role="dialog" aria-modal="true" aria-labelledby="formTitle">
-  <div class="modal-card form-modal">
-    <h2 class="wizard-title" id="formTitle" style="margin-bottom: var(--sp-3);">New recipe</h2>
+  <div class="modal-card">
+    <div class="modal-head">
+      <h2 id="formTitle">New recipe</h2>
+      <button class="icon-btn modal-x" id="formModalX" type="button" aria-label="Close" data-modal-close><i data-lucide="x"></i></button>
+    </div>
 
     <div id="urlBlock" class="field" hidden>
       <label for="urlInput">Recipe URL</label>
-      <div style="display:flex; gap: 6px;">
-        <input type="url" id="urlInput" placeholder="https://…" style="flex:1;">
+      <div class="inline-control">
+        <input type="url" id="urlInput" placeholder="https://…">
         <button class="btn btn-primary" id="urlImportBtn" type="button">Import</button>
       </div>
       <p class="hint" id="urlHint" aria-live="polite">Tries recipe-scrapers first; falls back to AI when needed.</p>
@@ -81,7 +104,7 @@
       <input type="text" id="genPromptInput" maxlength="2000"
              placeholder="High-protein chicken dinner under 30 minutes">
       <p class="hint" id="genSentTo" aria-live="polite"></p>
-      <div class="page-head-actions" style="margin-top: var(--sp-2);">
+      <div class="page-head-actions">
         <button class="btn btn-primary" id="genGoBtn" type="button">Generate</button>
       </div>
       <div class="result" id="genResult" role="status"></div>
@@ -91,19 +114,19 @@
       <label for="pasteRecipeInput">Recipe text</label>
       <textarea id="pasteRecipeInput" rows="10" maxlength="30000"
                 placeholder="Recipe title&#10;&#10;Ingredients&#10;- 400 g chicken&#10;&#10;Method&#10;1. Heat the oven..."></textarea>
-      <div class="page-head-actions" style="margin-top: var(--sp-2);">
+      <div class="page-head-actions">
         <button class="btn btn-primary" id="pasteImportBtn" type="button"><i data-lucide="clipboard-paste"></i>Parse recipe</button>
       </div>
       <div class="result" id="pasteResult"></div>
     </div>
 
     <div class="field"><label for="recipeName">Title</label><input type="text" id="recipeName" maxlength="200" required></div>
-    <div style="display:grid; grid-template-columns: 1fr 1fr 1fr; gap: var(--sp-3);">
-      <div class="field"><label for="recipeServings">Servings</label><input type="number" id="recipeServings" min="1" max="99" value="1"></div>
-      <div class="field"><label for="recipeTotalTime">Total time (min)</label><input type="number" id="recipeTotalTime" min="0" max="999"></div>
-      <div class="field"><label for="recipeActiveTime">Active time (min)</label><input type="number" id="recipeActiveTime" min="0" max="999"></div>
+    <div class="field-row form-row-3">
+      <div class="field"><label for="recipeServings">Servings</label><input type="number" inputmode="numeric" id="recipeServings" min="1" max="99" value="1"></div>
+      <div class="field"><label for="recipeTotalTime">Total time (min)</label><input type="number" inputmode="numeric" id="recipeTotalTime" min="0" max="999"></div>
+      <div class="field"><label for="recipeActiveTime">Active time (min)</label><input type="number" inputmode="numeric" id="recipeActiveTime" min="0" max="999"></div>
     </div>
-    <div style="display:grid; grid-template-columns: 1fr 1fr 1fr; gap: var(--sp-3);">
+    <div class="field-row form-row-3">
       <div class="field"><label for="recipeCuisine">Cuisine</label><input type="text" id="recipeCuisine" maxlength="60" placeholder="Italian"></div>
       <div class="field">
         <label for="recipeMealSlot">Meal slot</label>
@@ -136,13 +159,12 @@
     <div class="field">
       <div class="field-label-actions">
         <label for="recipeIngredients">Ingredients</label>
-        <button class="btn btn-ghost btn-compact" id="ingredientReviewBtn" type="button">
+        <button class="btn btn-ghost" id="ingredientReviewBtn" type="button">
           <i data-lucide="scan-search"></i>Check nutrition
         </button>
       </div>
-      <textarea id="recipeIngredients" rows="7"
-                placeholder="400 g chicken thigh&#10;1 tbsp olive oil&#10;2 onions"
-                style="font-family: var(--ff-mono); font-size: var(--fs-sm);"></textarea>
+      <textarea id="recipeIngredients" class="num" rows="7"
+                placeholder="400 g chicken thigh&#10;1 tbsp olive oil&#10;2 onions"></textarea>
       <p class="hint" id="ingredientHint">One ingredient per line. Amounts are required for nutrient totals.</p>
       <section class="ingredient-review" id="ingredientReview" hidden aria-live="polite">
         <div class="ingredient-review-head">
@@ -168,18 +190,20 @@
 
     <div class="field">
       <label for="recipeSteps">Steps (one per line, in order)</label>
-      <textarea id="recipeSteps" rows="6" style="font-family: var(--ff-body); font-size: var(--fs-sm);"></textarea>
+      <textarea id="recipeSteps" rows="6"></textarea>
     </div>
 
     <div class="field"><label for="recipeNotes">Notes (optional)</label><textarea id="recipeNotes" rows="2" maxlength="5000"></textarea></div>
 
-    <div style="display:flex; justify-content: space-between; align-items: center; margin-top: var(--sp-4);">
-      <button class="btn btn-ghost" id="formCancelBtn">Cancel</button>
-      <button class="btn btn-primary" id="formSaveBtn">Save</button>
+    <div class="modal-foot">
+      <div class="result" id="formResult" role="status"></div>
+      <div class="modal-actions">
+        <button class="btn" id="formCancelBtn" type="button">Cancel</button>
+        <button class="btn btn-primary" id="formSaveBtn" type="button">Save</button>
+      </div>
     </div>
-    <div class="result" id="formResult" role="status"></div>
   </div>
 </div>
 
 {% endblock %}
-{% block scripts %}<script src="/static/js/recipes.js"></script>{% endblock %}
+{% block scripts %}<script src="{{ asset("js/recipes.js") }}"></script>{% endblock %}

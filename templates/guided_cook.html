@@ -1,4 +1,5 @@
 {% extends "_shell.html" %}
+{% from "_version.html" import asset, asset_version %}
 {% set active = "recipes" %}
 {% block title %}Cook - KING{% endblock %}
 {% block body_class %}guided-cook-page{% endblock %}
@@ -10,18 +11,18 @@
       <i data-lucide="x"></i>
     </a>
     <div class="guided-cook-title">
-      <p class="section-eyebrow" id="guidedContext">Guided cooking</p>
-      <h1 id="guidedRecipeName">Loading...</h1>
+      <p class="guided-context" id="guidedContext">Guided cooking</p>
+      <h1 id="guidedRecipeName"><span class="sr-only">Loading…</span><span class="skeleton skeleton-line" aria-hidden="true"></span></h1>
     </div>
     <button class="btn guided-wake" id="wakeLockBtn" type="button"
-            aria-pressed="false" title="Keep screen awake">
+            aria-pressed="false">
       <i data-lucide="sun"></i>
       <span>Screen awake</span>
     </button>
   </header>
 
-  <div class="guided-progress" aria-hidden="true">
-    <span id="guidedProgressBar"></span>
+  <div class="progress guided-progress" aria-hidden="true">
+    <i id="guidedProgressBar"></i>
   </div>
 
   <div class="result err guided-error" id="guidedError" hidden></div>
@@ -31,6 +32,7 @@
       <summary>
         <span>Ingredients</span>
         <span class="dim num" id="ingredientProgress"></span>
+        <i data-lucide="chevron-right" class="guided-chev"></i>
       </summary>
       <div class="guided-batch-control">
         <strong>Batch portions</strong>
@@ -52,7 +54,7 @@
     <section class="guided-step-stage" id="guidedStepStage" tabindex="0"
              aria-live="polite">
       <div class="guided-step-meta">
-        <span class="section-eyebrow" id="guidedStepCount">Step 1 of 1</span>
+        <span class="guided-step-count" id="guidedStepCount">Step 1 of 1</span>
         <span class="dim num" id="guidedMealPortions"></span>
       </div>
       <p class="guided-step-text" id="guidedStepText"></p>
@@ -74,13 +76,16 @@
         </button>
       </footer>
     </section>
+
+    <div class="guided-timer-tray" id="guidedTimerTray" hidden
+         aria-live="polite"></div>
   </div>
 
   <section class="guided-complete" id="guidedComplete" hidden>
-    <i data-lucide="circle-check-big"></i>
+    <span class="guided-done-ico" aria-hidden="true"><i data-lucide="check"></i></span>
     <p class="section-eyebrow">Meal logged</p>
     <h1 id="guidedCompleteTitle">Cooking complete</h1>
-    <div class="page-head-actions">
+    <div class="guided-complete-actions">
       <a class="btn btn-primary" href="/today">
         <i data-lucide="calendar-days"></i>
         Back to today
@@ -91,9 +96,6 @@
       </a>
     </div>
   </section>
-
-  <div class="guided-timer-tray" id="guidedTimerTray" hidden
-       aria-live="polite"></div>
 </div>
 {% endblock %}
-{% block scripts %}<script src="/static/js/guided_cook.js"></script>{% endblock %}
+{% block scripts %}<script src="{{ asset("js/guided_cook.js") }}"></script>{% endblock %}

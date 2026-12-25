@@ -21,11 +21,24 @@
   }
 
   const BUCKETS = [
-    { key: "urgent",     label: "Use today/tomorrow", icon: "⚠" },
-    { key: "this_week",  label: "This week",          icon: "" },
-    { key: "stocked",    label: "Stocked",            icon: "" },
-    { key: "frozen_dry", label: "Frozen · Dry",       icon: "" },
+    { key: "urgent",     label: "Soon",           note: "Use today or tomorrow", expiry: "Expires" },
+    { key: "this_week",  label: "This week",      note: "",                      expiry: "Expires" },
+    { key: "stocked",    label: "Stocked",        note: "",                      expiry: "Expires" },
+    { key: "frozen_dry", label: "Frozen and dry", note: "",                      expiry: "Best before" },
   ];
+
+  // A date as a person writes it: "25 Dec", with the year when it is not this year's.
+  function dateLabel(iso) {
+    const d = new Date(`${iso}T00:00:00Z`);
+    if (Number.isNaN(d.getTime())) return String(iso);
+    const options = { timeZone: "UTC", day: "numeric", month: "short" };
+    if (d.getUTCFullYear() !== Number(king.isoToday().slice(0, 4))) options.year = "numeric";
+    return d.toLocaleDateString("en-IE", options);
+  }
+
+  function daysFromToday(iso) {
+    return Math.round((Date.parse(`${iso}T00:00:00Z`) - Date.parse(`${king.isoToday()}T00:00:00Z`)) / 86400000);
+  }
 
   function renderPantry(d, prepared) {
     pantryItems = Object.values(d.buckets || {}).flat();
@@ -33,20 +46,26 @@
       `${d.total} ingredient${d.total === 1 ? "" : "s"} · ` +
       `${king.formatNumber(prepared.total_portions || 0)} prepared`;
     if (!d.total) {
-      $("pantryRoot").innerHTML = `<p class="dim" style="text-align:center; padding: var(--sp-7);">Nothing in your pantry yet. Click <strong>+ Add</strong>.</p>`;
+      $("pantryRoot").innerHTML = king.emptyStateHTML({
+        art: "list", title: "Nothing in your pantry yet",
+        text: "Add what you have with Add item, or scan a barcode.",
+      });
       return;
     }
     let html = "";
     for (const b of BUCKETS) {
       const items = d.buckets[b.key] || [];
       if (!items.length) continue;
-      html += `<div class="pantry-section pantry-${b.key}">
-        <p class="eyebrow">${king.escapeHTML(b.label)}${b.icon ? ' <span style="color: var(--warn);">' + b.icon + '</span>' : ''} · ${items.length}</p>
-        <hr class="hr-dotted">
-        ${items.map(rowHTML).join("")}
-      </div>`;
+      const urgent = b.key === "urgent";
+      html += `<section class="pantry-block${urgent ? " is-urgent" : ""}" aria-labelledby="bucket-${b.key}">
+        <div class="pantry-head">
+          <h2 id="bucket-${b.key}">${urgent ? '<i data-lucide="triangle-alert"></i>' : ""}${king.escapeHTML(b.label)}</h2>
+          <span class="dim">${b.note ? king.escapeHTML(b.note) + ", " : ""}${items.length}</span>
+        </div>
+        <div class="pantry-list">${items.map((it) => rowHTML(it, b)).join("")}</div>
+      </section>`;
     }
-    $("pantryRoot").innerHTML = html;
+    $("pantryRoot").innerHTML = `<div class="pantry-buckets">${html}</div>`;
     $("pantryRoot").querySelectorAll(".pantry-row").forEach(el => {
       el.querySelector(".p-edit").addEventListener("click", () => openEdit(el.dataset.id));
       el.querySelector(".p-del").addEventListener("click", () => removeItem(el.dataset.id));
@@ -73,21 +92,23 @@
         : ` across ${data.total_batches || 0} batch${data.total_batches === 1 ? "" : "es"}`);
     if (!preparedItems.length) {
       $("preparedRoot").innerHTML =
-        '<p class="empty-inline">Cook a recipe with surplus portions and they will appear here.</p>';
+        '<div class="card dim">Cook a recipe with surplus portions and they will appear here.</div>';
       return;
     }
     $("preparedRoot").innerHTML = preparedItems.map((item) => {
       const storage = item.frozen ? "Frozen" : "Fridge";
       const detail = item.expired
-        ? `Expired ${king.escapeHTML(item.expires_on)} · update or discard`
-        : `${storage} · use by ${king.escapeHTML(item.expires_on || "not set")}`;
-      return `<button class="prepared-row${item.expired ? " expired" : ""}" type="button" data-prepared-id="${item.id}">
+        ? `<span class="nb">Expired ${king.escapeHTML(dateLabel(item.expires_on))}</span> · update or discard`
+        : item.expires_on
+          ? `${storage} · <span class="nb">use by ${king.escapeHTML(dateLabel(item.expires_on))}</span>`
+          : `${storage} · no use-by date`;
+      return `<button class="list-row prepared-row${item.expired ? " expired" : ""}" type="button" data-prepared-id="${item.id}">
         <span class="prepared-row-icon"><i data-lucide="${item.expired ? "triangle-alert" : item.frozen ? "snowflake" : "package-check"}"></i></span>
-        <span class="prepared-row-main">
-          <strong>${king.escapeHTML(item.recipe_name)}</strong>
-          <small>${detail}</small>
+        <span class="pantry-main">
+          <strong class="pantry-name">${king.escapeHTML(item.recipe_name)}</strong>
+          <span class="pantry-fact"><span>${detail}</span></span>
         </span>
-        <span class="prepared-row-count num">${king.formatNumber(item.portions_remaining)}<small>portions</small></span>
+        <span class="pantry-qty num">${king.formatNumber(item.portions_remaining)} <span class="pantry-unit">portion${Number(item.portions_remaining) === 1 ? "" : "s"}</span></span>
         <i data-lucide="chevron-right" class="prepared-row-chevron"></i>
       </button>`;
     }).join("");
@@ -96,18 +117,25 @@
     });
   }
 
-  function rowHTML(it) {
-    const exp = it.expires_on ? `<span class="num dim">${it.expires_on}</span>` : `<span class="dim">—</span>`;
+  function rowHTML(it, bucket) {
+    const urgent = bucket.key === "urgent";
+    let expiry = `<span class="pantry-fact">No expiry date</span>`;
+    if (it.expires_on) {
+      const days = daysFromToday(it.expires_on);
+      const when = days < 0 ? "Expired" : bucket.expiry;
+      const near = days === 0 ? ", today" : days === 1 ? ", tomorrow" : "";
+      expiry = `<span class="pantry-fact pantry-exp">${urgent ? '<i data-lucide="triangle-alert"></i>' : ""}${when} ${king.escapeHTML(dateLabel(it.expires_on))}${near}</span>`;
+    }
     const portioned = it.portion_quantity != null;
     const portionSummary = portioned
-      ? `<small>${formatQty(it.portions_remaining)} portion${Number(it.portions_remaining) === 1 ? "" : "s"} · ` +
-        `${formatQty(it.portion_quantity)} ${king.escapeHTML(it.unit)} each</small>`
+      ? `<span class="pantry-fact">${formatQty(it.portions_remaining)} portion${Number(it.portions_remaining) === 1 ? "" : "s"} · ` +
+        `${formatQty(it.portion_quantity)} ${king.escapeHTML(it.unit)} each</span>`
       : "";
     const nutritionSummary = it.nutrition_available
-      ? `<small class="p-nutrition">${[
+      ? `<span class="pantry-fact">${[
           it.kcal_100g != null ? `${Math.round(it.kcal_100g)} kcal` : null,
-          it.protein_100g != null ? `${formatQty(it.protein_100g)}g P` : null,
-        ].filter(Boolean).join(" · ")} / 100 g</small>`
+          it.protein_100g != null ? `${formatQty(it.protein_100g)} g protein` : null,
+        ].filter(Boolean).join(" · ")} per 100 g</span>`
       : "";
     const usePortion = portioned
       ? `<button class="icon-btn p-use-portion" type="button" title="Use one portion" ` +
@@ -117,10 +145,12 @@
       ? `<button class="icon-btn p-log-food" type="button" title="Log food" ` +
         `aria-label="Log ${king.escapeHTML(it.display_name)}"><i data-lucide="utensils"></i></button>`
       : "";
-    return `<div class="pantry-row" data-id="${it.id}">
-      <span class="p-name">${king.escapeHTML(it.display_name)}</span>
-      <span class="p-qty num"><span>${formatQty(it.quantity)} <span class="dim">${king.escapeHTML(it.unit)}</span></span>${portionSummary}${nutritionSummary}</span>
-      <span class="p-exp">${exp}</span>
+    return `<div class="list-row pantry-row${urgent ? " is-urgent" : ""}" data-id="${it.id}">
+      <div class="pantry-main">
+        <strong class="pantry-name">${king.escapeHTML(it.display_name)}</strong>
+        ${expiry}${portionSummary}${nutritionSummary}
+      </div>
+      <span class="pantry-qty num">${formatQty(it.quantity)} <span class="pantry-unit">${king.escapeHTML(it.unit)}</span></span>
       <span class="p-actions">
         ${logFood}
         ${usePortion}

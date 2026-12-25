@@ -56,6 +56,7 @@
 
   function showStep(n) {
     n = Math.max(1, Math.min(TOTAL, n));
+    const moved = n !== currentStep;
     currentStep = n;
     stepEls().forEach((el) => el.classList.toggle("active", +el.dataset.step === n));
     const progress = ((n - 1) / (TOTAL - 1)) * 100;
@@ -68,6 +69,58 @@
     $("wizNext").textContent = n === TOTAL ? "Finish" : "Next";
     if (n === TOTAL) renderReview();
     window.scrollTo(0, 0);
+    // The new step's heading takes focus, so its name is announced (not on load).
+    if (moved) active?.querySelector("h1")?.focus({ preventScroll: true });
+  }
+
+  // ---- validation next to the field ----
+  // A refused step marks each field it names (aria-invalid, a message under
+  // it tied by aria-describedby) and focuses the first; the toast still says
+  // the same. Editing a marked field clears its mark.
+  let invalidStops = [];
+  function clearInvalid() {
+    invalidStops.forEach((stop) => stop.abort());
+    invalidStops = [];
+    // An error toast from an earlier try stays until tapped; a new try drops it.
+    document.querySelectorAll("#toastRegion .toast.error").forEach((el) => el.remove());
+    document.querySelectorAll(".wizard [data-wiz-invalid]").forEach((el) => {
+      el.removeAttribute("data-wiz-invalid");
+      el.removeAttribute("aria-invalid");
+      el.removeAttribute("aria-describedby");
+    });
+    document.querySelectorAll(".wizard [data-wiz-error]").forEach((el) => el.remove());
+  }
+  function markInvalid(items) {
+    items.forEach(({ mark, after, message, invalid = true }, i) => {
+      const msg = document.createElement("p");
+      msg.className = "field-error";
+      msg.id = `wizError${i}`;
+      msg.dataset.wizError = "";
+      msg.textContent = message;
+      after.insertAdjacentElement("afterend", msg);
+      mark.forEach((el) => {
+        el.dataset.wizInvalid = "";
+        if (invalid) el.setAttribute("aria-invalid", "true");
+        el.setAttribute("aria-describedby", msg.id);
+      });
+      const host = mark.length > 1 ? after : mark[0].closest(".field, .wizard-step");
+      const stop = new AbortController();
+      invalidStops.push(stop);
+      const clear = () => {
+        stop.abort();
+        msg.remove();
+        mark.forEach((el) => {
+          el.removeAttribute("data-wiz-invalid");
+          el.removeAttribute("aria-invalid");
+          el.removeAttribute("aria-describedby");
+        });
+      };
+      host.addEventListener("input", clear, { signal: stop.signal });
+      host.addEventListener("click", (e) => {
+        if (e.target.closest("input[type=radio], .equip-card")) clear();
+      }, { signal: stop.signal });
+    });
+    (items[0].focus || items[0].mark[0]).focus();
   }
 
   // ---- tag inputs ----
@@ -78,7 +131,7 @@
     input.type = "text";
     input.id = `${containerId}Input`;
     input.setAttribute("aria-label", key);
-    input.placeholder = "type and press Enter…";
+    input.placeholder = "Type and press Enter";
     c.appendChild(input);
 
     function render() {
@@ -88,7 +141,8 @@
       list.forEach((val) => {
         const tag = document.createElement("span");
         tag.className = "tag";
-        tag.innerHTML = `${king.escapeHTML(val)}<button type="button" aria-label="remove">×</button>`;
+        tag.innerHTML = `<span>${king.escapeHTML(val)}</span><button type="button" aria-label="Remove ${king.escapeHTML(val)}">` +
+          `<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>`;
         tag.querySelector("button").addEventListener("click", () => {
           state.preferences[key] = list.filter((x) => x !== val);
           render();
@@ -201,6 +255,7 @@
   // ---- save current step ----
 
   async function saveStep(n) {
+    clearInvalid();
     if (n === 2) {
       const profile = {
         weight_kg: parseFloat($("weight_kg").value) || null,
@@ -213,7 +268,16 @@
       const required = ["weight_kg", "height_cm", "age_years", "sex", "activity_level", "goal"];
       const missing = required.filter((k) => !profile[k]);
       if (missing.length) {
-        king.toast(`Missing: ${missing.join(", ")}`, "error");
+        king.toast("Fill in the marked fields.", "error");
+        const say = { weight_kg: "Enter your weight.", height_cm: "Enter your height.",
+                      age_years: "Enter your age.", sex: "Choose one.",
+                      activity_level: "Choose one.", goal: "Choose one." };
+        markInvalid(missing.map((k) => {
+          const group = document.querySelector(`[data-bind="${k}"]`);
+          const mark = group || $(k);
+          return { mark: [mark], after: group || mark.closest(".field").lastElementChild,
+                   message: say[k], focus: group ? group.querySelector("input") : mark };
+        }));
         return false;
       }
       const r = await king.fetchJSON("/api/settings/profile", { method: "PATCH", body: JSON.stringify(profile) });
@@ -221,6 +285,9 @@
     } else if (n === 3) {
       if (!state.preferences.equipment.length) {
         king.toast("Add at least one equipment item.", "error");
+        const step = document.querySelector('.wizard-step[data-step="3"]');
+        markInvalid([{ mark: [step.querySelector(".equip-card")], after: step.querySelector(".wizard-help"),
+                       message: "Add at least one equipment item.", invalid: false }]);
         return false;
       }
       await king.fetchJSON("/api/settings/preferences", {
@@ -245,6 +312,9 @@
       const sum = split.breakfast + split.lunch + split.dinner + split.snack;
       if (Math.abs(sum - 1) > 0.001) {
         king.toast(`Slot percentages add to ${Math.round(sum * 100)}%. Must equal 100%.`, "error");
+        const slots = ["kcal_breakfast", "kcal_lunch", "kcal_dinner", "kcal_snack"].map((id) => $(id));
+        markInvalid([{ mark: slots, after: slots[0].closest(".field-row"),
+                       message: `Slot percentages add to ${Math.round(sum * 100)}%. Must equal 100%.` }]);
         return false;
       }
       await king.fetchJSON("/api/settings/kv/slot_kcal_split", {
@@ -427,19 +497,30 @@
 
   function renderReview() {
     const p = state.profile;
-    const eq = state.preferences.equipment.join(", ") || "—";
+    const radioText = (name, value) => {
+      const el = [...document.querySelectorAll(`input[name="${name}"]`)].find((r) => r.value === value);
+      const text = el && el.closest("label") ? el.closest("label").textContent.trim() : "";
+      return text || value || "?";
+    };
+    const equipText = (key) => {
+      const card = [...document.querySelectorAll(".equip-card")].find((b) => b.dataset.equipKey === key);
+      const text = card ? card.textContent.trim() : "";
+      return text || key;
+    };
+    const eq = state.preferences.equipment.map(equipText).join(", ") || "—";
     const dis = state.preferences.dislikes.join(", ") || "—";
     const all = state.preferences.allergies.join(", ") || "—";
-    const lines = [
-      `body         ${p.weight_kg||"?"}kg · ${p.height_cm||"?"}cm · ${p.age_years||"?"}y · ${p.sex||"?"}`,
-      `activity     ${p.activity_level || "?"} · ${p.goal || "?"}`,
-      `targets      ${p.rest_kcal_target||"?"} kcal · ${p.rest_protein_g||"?"}g P · ${p.rest_carbs_g||"?"}g C · ${p.rest_fat_g||"?"}g F`,
-      `equipment    ${eq}`,
-      `allergies    ${all}`,
-      `dislikes     ${dis}`,
-      `ai           ${aiSummary()}`,
+    const rows = [
+      ["Body", `${p.weight_kg||"?"} kg · ${p.height_cm||"?"} cm · ${p.age_years||"?"} y · ${p.sex ? radioText("sex", p.sex) : "?"}`],
+      ["Activity", `${p.activity_level ? radioText("activity_level", p.activity_level) : "?"} · ${p.goal ? radioText("goal", p.goal) : "?"}`],
+      ["Targets", `${p.rest_kcal_target||"?"} kcal · ${p.rest_protein_g||"?"} g P · ${p.rest_carbs_g||"?"} g C · ${p.rest_fat_g||"?"} g F`],
+      ["Equipment", eq],
+      ["Allergies", all],
+      ["Dislikes", dis],
+      ["AI", aiSummary()],
     ];
-    $("reviewSummary").textContent = lines.join("\n");
+    $("reviewSummary").innerHTML = rows.map(([key, value]) =>
+      `<div class="kv-row"><dt class="key">${key}</dt><dd>${king.escapeHTML(value)}</dd></div>`).join("");
   }
 
   // ---- buttons ----

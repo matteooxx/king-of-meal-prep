@@ -584,7 +584,7 @@ class PagesAndScriptsTests(unittest.TestCase):
         self.assertRegex(js, r'AI_NUTRITION_MODEL_HINT =\s*"[^;]*Press Test after changing it')
 
     def test_the_service_worker_cache_is_bumped(self):
-        self.assertRegex(source("static/sw.js"), r'^const CACHE = "king-static-v19";')
+        self.assertRegex(source("static/sw.js"), r'^const VERSION = "5\.0\.0";\nconst CACHE = "king-static-" \+ VERSION;')
 
 
 if __name__ == "__main__":

@@ -352,7 +352,7 @@
     const button = $("wakeLockBtn");
     if (!("wakeLock" in navigator)) {
       button.disabled = true;
-      button.querySelector("span").textContent = "Wake Lock unavailable";
+      button.querySelector("span").textContent = "Screen may turn off";
       button.setAttribute("aria-pressed", "false");
       return;
     }
@@ -362,7 +362,7 @@
     button.querySelector("span").textContent = !state.wakeEnabled
       ? "Allow sleep"
       : wakeFailed && !wakeLock
-        ? "Keep screen awake"
+        ? "Screen may turn off"
         : "Screen awake";
   }
 
@@ -505,10 +505,12 @@
       restoreProgress();
       $("guidedRecipeName").textContent = recipe.name;
       $("guidedContext").textContent =
-        `${date} - ${slotLabels[slot]} - Guided cooking`;
+        `${new Date(`${date}T00:00:00Z`).toLocaleDateString("en-IE", {
+          timeZone: "UTC", weekday: "short", day: "numeric", month: "short",
+        })} · ${slotLabels[slot]}`;
       $("guidedExit").href = date === king.isoToday() ? "/today" : "/week";
       $("guidedIngredients").open = !window.matchMedia(
-        "(max-width: 820px)"
+        "(max-width: 759.98px)"
       ).matches;
       $("guidedCookLayout").hidden = false;
       renderIngredients();

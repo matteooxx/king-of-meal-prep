@@ -82,27 +82,35 @@
         if (item.checked) checked.add(item.item_key);
       }
     }
-    $("shopSub").textContent =
-      `Week of ${data.start} · ${total} item${total === 1 ? "" : "s"}` +
-      (offline ? " · offline copy" : "");
+    const weekDay = new Date(`${data.start}T00:00:00Z`);
+    const weekOf = Number.isNaN(weekDay.getTime()) ? String(data.start) : weekDay.toLocaleDateString("en-IE", {
+      timeZone: "UTC", weekday: "short", day: "numeric", month: "short",
+      ...(weekDay.getUTCFullYear() === Number(king.isoToday().slice(0, 4)) ? {} : { year: "numeric" }),
+    });
+    const subtitle = `Week of ${weekOf} · ${total} item${total === 1 ? "" : "s"}` + (offline ? " · offline copy" : "");
+    $("shopSub").textContent = subtitle.split(" · ").map((part) => part.replace(/ /g, "\u00a0")).join(" ·\u00a0");
     if (!total) {
-      $("shopRoot").innerHTML =
-        '<div class="empty-state"><i data-lucide="shopping-basket"></i><strong>Your list is clear</strong><p>Plan the week to calculate whole-batch ingredient needs.</p></div>';
+      $("shopRoot").innerHTML = king.emptyStateHTML({
+        art: "list", title: "Your list is clear",
+        text: "Plan the week to calculate whole-batch ingredient needs.",
+      });
       return;
     }
     const supermarkets = (data.supermarkets || []).length
       ? `<p class="shop-markets"><i data-lucide="store"></i>${data.supermarkets.map(king.escapeHTML).join(" · ")}</p>`
       : "";
-    let html = supermarkets;
+    let html = "";
+    let aisleNumber = 0;
     for (const aisle of data.aisle_order) {
       const items = data.aisles[aisle] || [];
       if (!items.length) continue;
-      html += `<section class="aisle-section">
-        <div class="aisle-head"><p class="eyebrow">${king.escapeHTML(aisle)}</p><span class="num">${items.length}</span></div>
-        ${items.map(rowHTML).join("")}
+      html += `<section class="aisle-section" aria-labelledby="aisle-${aisleNumber}">
+        <div class="aisle-head"><h2 id="aisle-${aisleNumber}">${king.escapeHTML(aisle.charAt(0).toUpperCase() + aisle.slice(1))}</h2><span class="dim num">${items.length}</span></div>
+        <ul class="shop-list">${items.map(rowHTML).join("")}</ul>
       </section>`;
+      aisleNumber++;
     }
-    $("shopRoot").innerHTML = html;
+    $("shopRoot").innerHTML = `${supermarkets}<div class="shop-aisles">${html}</div>`;
     $("shopRoot").querySelectorAll(".shop-check").forEach((input) => {
       input.addEventListener("change", () => toggle(input));
     });
@@ -114,15 +122,15 @@
     const name = king.escapeHTML(item.display_name);
     const unit = king.escapeHTML(item.unit);
     const isChecked = checked.has(item.item_key);
-    return `<label class="shop-row${isChecked ? " checked" : ""}">
+    return `<li><label class="shop-row${isChecked ? " checked" : ""}">
       <input class="shop-check" type="checkbox" ${isChecked ? "checked" : ""}
         data-item-key="${itemKey}" data-name="${name}"
         data-qty="${item.missing}" data-unit="${unit}"
         data-key-ing="${ingredientKey}">
       <span class="check" aria-hidden="true"><i data-lucide="check"></i></span>
-      <span>${name}</span>
-      <span class="num dim">${formatQty(item.missing)} ${unit}</span>
-    </label>`;
+      <span class="shop-name">${name}</span>
+      <span class="shop-qty num nb">${formatQty(item.missing)} ${unit}</span>
+    </label></li>`;
   }
 
   function formatQty(quantity) {

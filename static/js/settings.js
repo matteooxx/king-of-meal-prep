@@ -33,37 +33,43 @@
     profile: (body) => {
       const p = data.profile;
       const t = (k, label, type = "number") =>
-        `<div class="kv-row"><span class="key">${label}</span>` +
-        `<input type="${type}" id="prof_${k}" value="${king.escapeHTML(p[k] ?? "")}"></div>`;
+        `<div class="kv-row"><label class="key" for="prof_${k}">${label}</label>` +
+        `<input type="${type}"${type === "number" ? ' inputmode="decimal"' : ""} id="prof_${k}" value="${king.escapeHTML(p[k] ?? "")}"></div>`;
+      const choices = (key, labels) => Object.entries(labels).map(([v, l]) =>
+        `<option value="${v}"${p[key] === v ? " selected" : ""}>${l}</option>`).join("");
+      const figure = (v, unit) => `<span class="nb">${v ? Number(v).toLocaleString("en-US") : "?"} ${unit}</span>`;
       body.innerHTML = `
-        ${t("weight_kg", "weight (kg)")}
-        ${t("height_cm", "height (cm)")}
-        ${t("age_years", "age")}
-        <div class="kv-row"><span class="key">sex</span>
+        <div class="kv-grid">
+        ${t("weight_kg", "Weight (kg)")}
+        ${t("height_cm", "Height (cm)")}
+        ${t("age_years", "Age")}
+        <div class="kv-row"><label class="key" for="prof_sex">Sex</label>
           <select id="prof_sex">
             <option value="">—</option>
-            <option value="m"${p.sex==="m"?" selected":""}>male</option>
-            <option value="f"${p.sex==="f"?" selected":""}>female</option>
+            <option value="m"${p.sex==="m"?" selected":""}>Male</option>
+            <option value="f"${p.sex==="f"?" selected":""}>Female</option>
           </select></div>
-        <div class="kv-row"><span class="key">activity</span>
+        <div class="kv-row"><label class="key" for="prof_activity_level">Activity</label>
           <select id="prof_activity_level">
-            ${["sedentary","light","moderate","active","very_active"].map(v =>
-              `<option value="${v}"${p.activity_level===v?" selected":""}>${v}</option>`).join("")}
+            ${choices("activity_level", { sedentary: "Sedentary", light: "Light", moderate: "Moderate",
+                                          active: "Active", very_active: "Very active" })}
           </select></div>
-        <div class="kv-row"><span class="key">goal</span>
+        <div class="kv-row"><label class="key" for="prof_goal">Goal</label>
           <select id="prof_goal">
-            ${["cut","maintain","bulk"].map(v =>
-              `<option value="${v}"${p.goal===v?" selected":""}>${v}</option>`).join("")}
+            ${choices("goal", { cut: "Cut", maintain: "Maintain", bulk: "Bulk" })}
           </select></div>
-        ${t("training_kcal_delta", "training Δ kcal")}
-        ${t("training_protein_delta", "training Δ protein g")}
-        <div class="kv-row"><span class="key dim">computed targets</span>
-          <span class="num">${p.rest_kcal_target||"?"} kcal · ${p.rest_protein_g||"?"}g P · ${p.rest_carbs_g||"?"}g C · ${p.rest_fat_g||"?"}g F</span></div>
-        <div style="margin-top: var(--sp-3); display:flex; gap:var(--sp-2);">
-          <button class="btn btn-primary" data-act="profile-save">Save</button>
-          <button class="btn" data-act="recompute">Recompute targets</button>
+        ${t("training_kcal_delta", "Training extra kcal")}
+        ${t("training_protein_delta", "Training extra protein (g)")}
         </div>
-        <div class="result" id="profileResult"></div>`;
+        <div class="settings-note"><span class="eyebrow">Computed targets</span>
+          <span class="num">${p.rest_kcal_target
+            ? `${figure(p.rest_kcal_target, "kcal,")} ${figure(p.rest_protein_g, "g protein,")} ${figure(p.rest_carbs_g, "g carbs,")} ${figure(p.rest_fat_g, "g fat")}`
+            : "Not computed yet: save your body details, then recompute."}</span></div>
+        <div class="settings-actions">
+          <button class="btn btn-primary" type="button" data-act="profile-save">Save</button>
+          <button class="btn" type="button" data-act="recompute">Recompute targets</button>
+        </div>
+        <div class="result" id="profileResult" role="status"></div>`;
       body.querySelector('[data-act="profile-save"]').addEventListener("click", async () => {
         const payload = {};
         ["weight_kg","height_cm","age_years","training_kcal_delta","training_protein_delta"].forEach((k) => {
@@ -127,35 +133,35 @@
     },
 
     timing: (body) => {
-      renderKVNumberMap(body, "slot_kcal_split", "Slot kcal split (%)",
+      renderKVNumberMap(body, "slot_kcal_split", "Share of the day's calories per meal (%)",
         ["breakfast","lunch","dinner","snack"], (v)=>Math.round((v||0)*100), (n)=>n/100);
       const sep = document.createElement("hr"); sep.className = "hr-dotted"; body.appendChild(sep);
       renderKVNumberMap(body, "cook_time_budget_min", "Cook-time budget (minutes)",
         ["mon","tue","wed","thu","fri","sat","sun"], (v)=>v ?? 30, (n)=>Math.round(n));
       const sep2 = document.createElement("hr"); sep2.className = "hr-dotted"; body.appendChild(sep2);
       renderPlannerSlots(body);
-      renderKVText(body, "timezone", "timezone");
+      renderKVText(body, "timezone", "Time zone");
     },
     rotation: (body) => {
-      renderKVNumber(body, "rotation_window_days", "no-repeat days");
-      renderKVSelect(body, "favorites_bypass_mode", "favorites bypass",
-        [["always","always"],["max_once_per_week","max 1×/week"],["off","off"]]);
-      renderKVBoolean(body, "planner_preserve_manual", "preserve manual assignments");
+      renderKVNumber(body, "rotation_window_days", "No-repeat days");
+      renderKVSelect(body, "favorites_bypass_mode", "Favorites skip the no-repeat rule",
+        [["always","Always"],["max_once_per_week","At most once a week"],["off","Off"]]);
+      renderKVBoolean(body, "planner_preserve_manual", "Keep meals you placed by hand");
     },
     shopping: (body) => {
-      renderKVNumber(body, "default_servings", "default servings");
-      renderKVBoolean(body, "shopping_include_optional", "include optional ingredients");
+      renderKVNumber(body, "default_servings", "Default servings");
+      renderKVBoolean(body, "shopping_include_optional", "Include optional ingredients");
     },
     scanning: (body) => {
       renderKVBoolean(
         body,
         "barcode_online_lookup",
-        "look up unknown barcodes on Open Food Facts"
+        "Look up unknown barcodes on Open Food Facts"
       );
     },
     translations: (body) => {
-      renderKVSelect(body, "translation_mode", "italian display",
-        [["hover","hover/tap"],["side_by_side","side-by-side"],["italian_only","italian only"]]);
+      renderKVSelect(body, "translation_mode", "Italian names",
+        [["hover","On hover or tap"],["side_by_side","Side by side"],["italian_only","Italian only"]]);
       // AI is optional: say what happens to names the dictionary lacks.
       const hint = el("p", { className: "hint", dataset: { aiTranslations: "" },
         text: "Italian names come from the built-in dictionary first." });
@@ -171,22 +177,18 @@
     },
     data: (body) => {
       body.innerHTML = `
-        <div class="data-tools">
-          <section class="data-tool">
-            <div>
-              <p class="section-eyebrow">Portable export</p>
-              <p class="section-summary">Account secrets and stored images are excluded.</p>
-            </div>
-            <div class="page-head-actions">
-              <button class="btn" data-export="json" type="button"><i data-lucide="braces"></i>JSON</button>
-              <button class="btn" data-export="csv" type="button"><i data-lucide="table-2"></i>CSV bundle</button>
+        <div class="settings-blocks">
+          <section class="settings-block">
+            <h3 class="settings-block-title">Portable export</h3>
+            <p class="hint">Account secrets and stored images are excluded.</p>
+            <div class="settings-actions">
+              <button class="btn" data-export="json" type="button"><i data-lucide="braces" aria-hidden="true"></i>JSON</button>
+              <button class="btn" data-export="csv" type="button"><i data-lucide="table-2" aria-hidden="true"></i>CSV bundle</button>
             </div>
           </section>
-          <section class="data-tool">
-            <div>
-              <p class="section-eyebrow">Encrypted full backup</p>
-              <p class="section-summary">Includes the database and stored photos. The app.env secrets are not included.</p>
-            </div>
+          <section class="settings-block">
+            <h3 class="settings-block-title">Encrypted full backup</h3>
+            <p class="hint">Includes the database and stored photos. The app.env secrets are not included.</p>
             <div class="field-row">
               <div class="field">
                 <label for="backupPassphrase">Passphrase</label>
@@ -197,15 +199,15 @@
                 <input id="backupPassphraseConfirm" type="password" minlength="12" maxlength="256" autocomplete="new-password">
               </div>
             </div>
-            <button class="btn btn-primary" data-act="backup-download" type="button">
-              <i data-lucide="shield-check"></i>Create backup
-            </button>
-          </section>
-          <section class="data-tool">
-            <div>
-              <p class="section-eyebrow">Validate backup</p>
-              <p class="section-summary">Decrypts and checks integrity without changing live data.</p>
+            <div class="settings-actions">
+              <button class="btn btn-primary" data-act="backup-download" type="button">
+                <i data-lucide="shield-check" aria-hidden="true"></i>Create backup
+              </button>
             </div>
+          </section>
+          <section class="settings-block">
+            <h3 class="settings-block-title">Validate backup</h3>
+            <p class="hint">Decrypts and checks integrity without changing live data.</p>
             <div class="field-row">
               <div class="field">
                 <label for="backupValidationFile">Backup file</label>
@@ -216,10 +218,12 @@
                 <input id="backupValidationPassphrase" type="password" maxlength="256" autocomplete="current-password">
               </div>
             </div>
-            <button class="btn" data-act="backup-validate" type="button">
-              <i data-lucide="file-check-2"></i>Validate
-            </button>
-            <div class="result" data-result="backup"></div>
+            <div class="settings-actions">
+              <button class="btn" data-act="backup-validate" type="button">
+                <i data-lucide="file-check-2" aria-hidden="true"></i>Validate
+              </button>
+            </div>
+            <div class="result" data-result="backup" role="status"></div>
           </section>
         </div>`;
 
@@ -240,6 +244,7 @@
       });
 
       body.querySelector('[data-act="backup-download"]').addEventListener("click", async (event) => {
+        const button = event.currentTarget;
         const passphrase = body.querySelector("#backupPassphrase").value;
         const confirmation = body.querySelector("#backupPassphraseConfirm").value;
         if (passphrase.length < 12) {
@@ -250,7 +255,7 @@
           king.toast("The backup passphrases do not match.", "error");
           return;
         }
-        event.currentTarget.disabled = true;
+        button.disabled = true;
         try {
           king.downloadBlob(await king.fetchBlob("/api/data/backup", {
             method: "POST",
@@ -262,11 +267,12 @@
         } catch (error) {
           king.toast(error.message, "error");
         } finally {
-          event.currentTarget.disabled = false;
+          button.disabled = false;
         }
       });
 
       body.querySelector('[data-act="backup-validate"]').addEventListener("click", async (event) => {
+        const button = event.currentTarget;
         const file = body.querySelector("#backupValidationFile").files[0];
         const passphrase = body.querySelector("#backupValidationPassphrase").value;
         const result = body.querySelector('[data-result="backup"]');
@@ -274,7 +280,7 @@
           king.toast("Choose a backup and enter its passphrase.", "error");
           return;
         }
-        event.currentTarget.disabled = true;
+        button.disabled = true;
         result.className = "result";
         result.textContent = "Validating...";
         const form = new FormData();
@@ -291,7 +297,7 @@
           result.className = "result err";
           result.textContent = error.message;
         } finally {
-          event.currentTarget.disabled = false;
+          button.disabled = false;
         }
       });
     },
@@ -407,9 +413,19 @@
 
   function aiTaskLabel(name) { return AI_TASK_LABELS[name] || name; }
 
-  function kvRow(label, input) {
-    return el("div", { className: "kv-row" }, [el("span", { className: "key", text: label }), input]);
+  // A label and its control as one row; the label names the control.
+  let fieldCount = 0;
+  function kvRow(label, input, hint) {
+    if (!input.id) input.id = `ai-field-${++fieldCount}`;
+    const row = el("div", { className: "kv-row" }, [el("label", { className: "key", for: input.id, text: label }), input]);
+    if (hint) {
+      input.setAttribute("aria-describedby", `${input.id}-hint`);
+      row.appendChild(el("p", { className: "hint", id: `${input.id}-hint`, text: hint }));
+    }
+    return row;
   }
+
+  function capital(word) { return word.charAt(0).toUpperCase() + word.slice(1); }
 
   function textInput(value, props = {}) {
     const input = el("input", { type: "text", autocomplete: "off", ...props });
@@ -417,11 +433,11 @@
     return input;
   }
 
-  // "fast model (Translations, URL import)": which features a role serves.
+  // "Used for: Translations, URL import": which features a role serves.
   function roleUsers(status, role) {
     const names = Object.entries(status.tasks || {})
       .filter(([, t]) => t.role === role).map(([name]) => aiTaskLabel(name));
-    return names.length ? names.join(", ") : "not used yet";
+    return names.length ? `Used for: ${names.join(", ")}` : "Not used yet";
   }
 
   // A number field's value for the API: "" -> null, a whole number -> it,
@@ -444,7 +460,7 @@
   }
 
   async function renderAIProviders(body) {
-    body.replaceChildren(el("p", { className: "dim", text: "Loading…" }));
+    body.innerHTML = king.skeletonHTML("row", 2);
     let listing, status;
     try {
       [listing, status] = await Promise.all([
@@ -460,10 +476,12 @@
     body.appendChild(el("p", { className: "hint",
       text: "AI is optional: with no provider, everything else in King works. " +
             "Providers are tried in this order; the first one that can answer is used." }));
-    const list = el("div", { dataset: { aiProviders: "" } });
+    const list = el("div", { className: "provider-list", dataset: { aiProviders: "" } });
     listing.providers.forEach((p, i) => list.appendChild(providerCard(p, i, ctx)));
     if (!listing.providers.length) {
-      list.appendChild(el("p", { className: "dim", text: "No AI provider. AI features are off." }));
+      list.appendChild(el("div", { className: "settings-note" }, [
+        el("strong", { text: "No AI provider" }),
+        el("span", { className: "settings-row-text", text: "AI features are off." })]));
     }
     body.appendChild(list);
     // Owner H6: local AI only is the enabled flags; said under the list.
@@ -472,13 +490,16 @@
     body.appendChild(generateLocalOnlySwitch());
     body.appendChild(contextPreviewControl());
     body.appendChild(addProviderForm(ctx));
-    body.appendChild(el("p", { className: "eyebrow", text: "Status" }));
-    const tasks = el("ul", { dataset: { aiStatus: "" } });
+    body.appendChild(el("h3", { className: "settings-block-title", text: "Status" }));
+    const tasks = el("ul", { className: "settings-rows", dataset: { aiStatus: "" } });
     Object.entries(status.tasks).forEach(([name, t]) => {
-      const line = t.state === "ready"
-        ? `ready · Sent to: ${t.provider}`
-        : `${t.state} · ${t.message || ""}`;
-      tasks.appendChild(el("li", { text: `${aiTaskLabel(name)}: ${line}` }));
+      const ready = t.state === "ready";
+      const line = ready ? `Sent to: ${t.provider}` : t.message || "";
+      tasks.appendChild(el("li", {}, [
+        el("strong", { text: aiTaskLabel(name) }),
+        el("span", { className: `state-badge ${ready ? "state-committed" : "state-open"}`,
+                     text: capital(String(t.state).replace(/_/g, " ")) }),
+        el("span", { className: "settings-row-text", text: line })]));
     });
     body.appendChild(tasks);
     body.appendChild(el("p", { className: "hint",
@@ -524,7 +545,7 @@
       el("small", { id: `${id}-hint`, text: GENERATE_LOCAL_ONLY_HINT }),
     ]);
     return el("div", { dataset: { aiGenerateLocalOnly: "" } }, [
-      el("div", { className: "toggle-row" }, [text, input]), out]);
+      el("div", { className: "switch-row" }, [text, input]), out]);
   }
 
   // The model, daily-limit and context fields of a provider form, filled
@@ -533,17 +554,17 @@
     const models = {}, caps = {};
     AI_ROLES.forEach((role) => {
       models[role] = textInput(p ? p.models[role] : "", { maxlength: "128", dataset: { model: role } });
-      card.appendChild(kvRow(`${role} model (${roleUsers(ctx.status, role)})`, models[role]));
+      card.appendChild(kvRow(`${capital(role)} model`, models[role], roleUsers(ctx.status, role)));
     });
     AI_ROLES.forEach((role) => {
-      caps[role] = el("input", { type: "number", min: "0", step: "1",
+      caps[role] = el("input", { type: "number", inputmode: "numeric", min: "0", step: "1",
                                  placeholder: "no limit", dataset: { cap: role } });
       caps[role].value = p ? (p.daily_caps[role] ?? "") : "";
-      card.appendChild(kvRow(`${role} calls per day`, caps[role]));
+      card.appendChild(kvRow(`${capital(role)} model calls per day`, caps[role]));
     });
-    const context = el("input", { type: "number", min: "512", step: "1",
+    const context = el("input", { type: "number", inputmode: "numeric", min: "512", step: "1",
                                   dataset: { field: "context_tokens" } });
-    card.appendChild(kvRow("context (tokens)", context));
+    card.appendChild(kvRow("Context (tokens)", context));
     return { models, caps, context };
   }
 
@@ -649,17 +670,23 @@
   }
 
   function providerCard(p, index, ctx) {
-    const card = el("div", { className: "data-tool", dataset: { providerId: String(p.id) } });
-    const where = p.locality === "hosted" ? "internet"
-      : p.local_confirmed ? "your network · confirmed as local" : "your network";
+    const card = el("article", { className: "provider-card", dataset: { providerId: String(p.id) } });
+    const where = p.locality === "hosted" ? "Internet"
+      : p.local_confirmed ? "Your network, confirmed as local" : "Your network";
     const kind = AI_KIND_LABELS[p.kind] || p.kind;
-    const head = el("p", {}, [el("strong", { text: p.label })]);
-    head.appendChild(document.createTextNode(
-      (kind === p.label ? "" : ` · ${kind}`) + ` · ${where}` +
-      ` · ${AI_STATE_TEXT[p.state] || p.state}` +
-      // "no key · key not set" would say it twice.
-      (p.state === "no_key" ? "" : ` · key ${p.key.set ? `set (${p.key.length} characters)` : "not set"}`)));
-    card.appendChild(head);
+    const badge = (text, tone = "") => el("span", { className: `state-badge ${tone}`.trim(), text });
+    const tone = { closed: "state-committed", half_open: "state-committed", disabled: "state-open",
+                   unsupported: "state-open", boundary_violation: "warning-badge" }[p.state] || "state-review";
+    const facts = [];
+    if (kind !== p.label) facts.push(badge(kind));
+    facts.push(badge(where), badge(capital(AI_STATE_TEXT[p.state] || p.state), tone));
+    // "no key" and "key not set" would say it twice.
+    if (p.state !== "no_key") {
+      facts.push(badge(`Key ${p.key.set ? `set (${p.key.length} characters)` : "not set"}`));
+    }
+    card.appendChild(el("div", { className: "provider-head" }, [
+      el("h3", { className: "settings-block-title", text: p.label }),
+      el("div", { className: "provider-facts" }, facts)]));
     if (AI_STATE_HELP[p.state]) {
       card.appendChild(el("p", { className: "hint", dataset: { stateHelp: p.state },
                                  text: AI_STATE_HELP[p.state] }));
@@ -677,16 +704,16 @@
     }
 
     const label = textInput(p.label, { maxlength: "60", dataset: { field: "label" } });
-    card.appendChild(kvRow("name", label));
+    card.appendChild(kvRow("Name", label));
     let baseUrl = null;
     if (p.kind !== "gemini") {
       baseUrl = textInput(p.base_url, { maxlength: "2048", dataset: { field: "base_url" } });
-      card.appendChild(kvRow("base URL", baseUrl));
+      card.appendChild(kvRow("Base URL", baseUrl));
       card.appendChild(el("p", { className: "hint", text: AI_BASE_URL_HINT }));
     }
-    const enabled = el("input", { type: "checkbox", dataset: { field: "enabled" } });
+    const enabled = el("input", { type: "checkbox", role: "switch", dataset: { field: "enabled" } });
     enabled.checked = !!p.enabled;
-    card.appendChild(kvRow("enabled", enabled));
+    card.appendChild(kvRow("Enabled", enabled));
     const { models, caps, context } = providerFields(card, p, ctx);
     context.value = p.context_tokens_set ?? "";  // empty: the default
     context.placeholder = contextPlaceholder(p);
@@ -695,12 +722,12 @@
     if (p.kind !== "gemini" && p.locality !== "hosted") {
       nutritionModel = textInput(p.nutrition_model, { maxlength: "128",
                                                       dataset: { field: "nutrition_model" } });
-      card.appendChild(kvRow("nutrition model (optional)", nutritionModel));
+      card.appendChild(kvRow("Nutrition model (optional)", nutritionModel));
       card.appendChild(el("p", { className: "hint", text: AI_NUTRITION_MODEL_HINT }));
     }
     const key = el("input", { type: "password", autocomplete: "off", dataset: { field: "key" },
       placeholder: p.key.set ? "set · leave empty to keep" : "not set" });
-    card.appendChild(kvRow(p.kind === "gemini" ? "key (GEMINI_API_KEY)" : "key (optional)", key));
+    card.appendChild(kvRow(p.kind === "gemini" ? "Key (GEMINI_API_KEY)" : "Key (optional)", key));
     if (p.kind === "gemini") {
       card.appendChild(el("p", { className: "hint", text: AI_GEMINI_KEY_NOTE }));
     }
@@ -710,7 +737,7 @@
     const save = button("provider-save", "Save", "btn btn-primary");
     const test = button("provider-test", "Test");
     const actions = [save, test];
-    if (p.key.set) actions.push(button("provider-remove-key", "Remove key"));
+    if (p.key.set) actions.push(button("provider-remove-key", "Remove key", "btn btn-danger"));
     // Only a server on your network can be confirmed, never Gemini; the
     // server refuses anything else with its own sentence.
     if (p.local_confirmed) {
@@ -727,11 +754,13 @@
     const down = button("provider-down", "Move down");
     up.disabled = index === 0;
     down.disabled = index === providers.length - 1;
-    const del = button("provider-delete", "Delete");
+    const del = button("provider-delete", "Delete", "btn btn-danger");
     actions.push(up, down, del);
     const out = el("span", { className: "result", role: "status" });
-    card.appendChild(el("div", { style: "display:flex; flex-wrap:wrap; gap:.5rem; align-items:center; margin-top: var(--sp-2);" },
-                        [...actions, out]));
+    // Two groups that wrap as units: the provider's actions, then its place and Delete.
+    const place = actions.splice(-3);
+    card.appendChild(el("div", { className: "settings-actions" }, [
+      el("div", { className: "action-group" }, actions), el("div", { className: "action-group" }, place), out]));
 
     const busy = async (btn, work) => {
       btn.disabled = true;
@@ -859,21 +888,21 @@
     const { listing } = ctx;
     const hasGemini = listing.providers.some((p) => p.kind === "gemini");
     const kinds = listing.kinds.filter((k) => k !== "gemini" || !hasGemini);
-    const card = el("div", { className: "data-tool", dataset: { aiAddForm: "" } });
-    card.appendChild(el("p", { className: "eyebrow", text: "New AI provider" }));
+    const card = el("div", { className: "provider-card", dataset: { aiAddForm: "" } });
+    card.appendChild(el("h3", { className: "settings-block-title", text: "New AI provider" }));
     const kind = el("select", { dataset: { field: "kind" } });
     kinds.forEach((k) => kind.appendChild(el("option", { value: k, text: AI_KIND_LABELS[k] || k })));
-    card.appendChild(kvRow("kind", kind));
+    card.appendChild(kvRow("Kind", kind));
     const label = textInput("", { maxlength: "60", dataset: { field: "label" } });
-    card.appendChild(kvRow("name", label));
+    card.appendChild(kvRow("Name", label));
     const baseUrl = textInput("", { maxlength: "2048", placeholder: "http://10.0.0.1:11434/v1",
                                     dataset: { field: "base_url" } });
-    const baseRow = kvRow("base URL", baseUrl);
+    const baseRow = kvRow("Base URL", baseUrl);
     const baseHint = el("p", { className: "hint", text: AI_BASE_URL_HINT });
     card.append(baseRow, baseHint);
-    const enabled = el("input", { type: "checkbox", dataset: { field: "enabled" } });
+    const enabled = el("input", { type: "checkbox", role: "switch", dataset: { field: "enabled" } });
     enabled.checked = true;
-    card.appendChild(kvRow("enabled", enabled));
+    card.appendChild(kvRow("Enabled", enabled));
     const { models, caps, context } = providerFields(card, null, ctx);
     const contextNote = el("p", { className: "hint" });
     card.appendChild(contextNote);
@@ -883,15 +912,14 @@
             "Limits count UTC days." });
     card.appendChild(capsNote);
     const key = el("input", { type: "password", autocomplete: "off", dataset: { field: "key" } });
-    card.appendChild(kvRow("key", key));
+    card.appendChild(kvRow("Key", key));
     const geminiNote = el("p", { className: "hint", text: AI_GEMINI_KEY_NOTE });
     card.appendChild(geminiNote);
     const add = el("button", { className: "btn btn-primary", type: "button",
                                dataset: { act: "provider-add" }, text: "Add" });
     const cancel = el("button", { className: "btn", type: "button", text: "Cancel" });
     const out = el("span", { className: "result", role: "status" });
-    card.appendChild(el("div", { style: "display:flex; flex-wrap:wrap; gap:.5rem; align-items:center; margin-top: var(--sp-2);" },
-                        [add, cancel, out]));
+    card.appendChild(el("div", { className: "settings-actions" }, [add, cancel, out]));
 
     // An https address may be an internet provider, which needs a daily
     // limit per role it has a model for: prefill the suggested one there.
@@ -959,14 +987,17 @@
     return card;
   }
 
+  // A count as shown (18,230); "—" stays.
+  const count = (value) => value === "—" ? value : Number(value).toLocaleString("en-IE");
+
   function activityTable(rows) {
     if (!rows.length) return el("p", { className: "dim", text: "No calls." });
-    const table = el("table", { style: "width:100%; border-collapse: collapse; font-size: var(--fs-sm);" });
-    const cols = [["task", "left"], ["provider", "left"], ["where", "left"],
-                  ["status", "left"], ["calls", "right"], ["in tok", "right"], ["out tok", "right"]];
+    const table = el("table", { className: "data-table activity-table" });
+    const cols = [["Task", "left"], ["Provider", "left"], ["Where", "left"],
+                  ["Status", "left"], ["Calls", "right"], ["Tokens in", "right"], ["Tokens out", "right"]];
     const headRow = el("tr");
     cols.forEach(([name, align]) => headRow.appendChild(
-      el("th", { style: `text-align:${align}; padding: 4px;`, text: name })));
+      el("th", { scope: "col", className: align === "right" ? "num" : "", text: name })));
     table.appendChild(el("thead", {}, [headRow]));
     const tbody = el("tbody");
     rows.forEach((r) => {
@@ -979,10 +1010,10 @@
       const provider = r.provider || (r.provider_deleted ? "deleted provider" : "—");
       const cells = [aiTaskLabel(r.task), provider, where, status, String(r.n),
                      refused ? "—" : String(r.in_t), refused ? "—" : String(r.out_t)];
-      const tr = el("tr", { style: "border-top:1px dotted var(--hairline);" });
+      const tr = el("tr");
       cells.forEach((value, i) => tr.appendChild(el("td", {
-        className: i >= 4 ? "num" : "",
-        style: `padding:4px; text-align:${cols[i][1]};`, text: value })));
+        className: i >= 4 ? "num" : "", dataset: { label: cols[i][0] },
+        text: i >= 4 ? count(value) : value === "ok" ? "OK" : i === 1 && r.provider ? value : capital(value) })));
       tbody.appendChild(tr);
     });
     table.appendChild(tbody);
@@ -1005,29 +1036,24 @@
       return el("p", { className: "dim", dataset: { aiLedger: "" },
                        text: "Where your data went: nothing in the last 30 days." });
     }
-    const table = el("table", { dataset: { aiLedger: "" },
-      style: "width:100%; border-collapse: collapse; font-size: var(--fs-sm);" });
-    table.appendChild(el("caption", { className: "eyebrow",
-      style: "text-align:left; caption-side: top;", text: "Where your data went" }));
+    const table = el("table", { className: "data-table ledger-table", dataset: { aiLedger: "" } });
+    table.appendChild(el("caption", { className: "settings-block-title", text: "Where your data went" }));
     const headRow = el("tr");
-    headRow.appendChild(el("th", { scope: "col", style: "text-align:left; padding: 4px;",
-                                   text: "What was sent, and where" }));
+    headRow.appendChild(el("th", { scope: "col", text: "What was sent, and where" }));
     AI_LEDGER_WINDOWS.forEach(([, title]) => headRow.appendChild(
-      el("th", { scope: "col", style: "text-align:right; padding: 4px;", text: title })));
+      el("th", { scope: "col", className: "num", text: title })));
     table.appendChild(el("thead", {}, [headRow]));
     const tbody = el("tbody");
     groups.forEach((g, k) => {
-      const tr = el("tr", { style: "border-top:1px dotted var(--hairline);" });
+      const tr = el("tr");
       // An unexpected record says so in its label, and is drawn in bold red.
-      const th = el("th", { scope: "row", text: g.label, style: g.expected
-        ? "text-align:left; padding: 4px; font-weight: normal;"
-        : "text-align:left; padding: 4px; color: var(--urgent);" });
+      const th = el("th", { scope: "row", text: g.label });
       if (!g.expected) th.dataset.unexpected = "";
       tr.appendChild(th);
-      AI_LEDGER_WINDOWS.forEach(([w]) => {
+      AI_LEDGER_WINDOWS.forEach(([w, title]) => {
         const found = (ledger[w] || []).find((x) => key(x) === k);
-        tr.appendChild(el("td", { className: "num", style: "padding:4px; text-align:right;",
-                                  text: String(found ? found.n : 0) }));
+        tr.appendChild(el("td", { className: "num", dataset: { label: title },
+                                  text: count(String(found ? found.n : 0)) }));
       });
       tbody.appendChild(tr);
     });
@@ -1036,7 +1062,7 @@
   }
 
   async function renderAIActivity(body) {
-    body.replaceChildren(el("p", { className: "dim", text: "Loading…" }));
+    body.innerHTML = king.skeletonHTML("row", 3);
     let d;
     try { d = await king.fetchJSON("/api/ai/usage"); }
     catch (e) {
@@ -1052,23 +1078,21 @@
             "anything left King." }));
     [["Today (UTC)", d.today], ["Last 7 days", d.week], ["Last 30 days", d.month]]
       .forEach(([title, rows]) => {
-        body.appendChild(el("p", { className: "eyebrow",
-          style: "margin-top: var(--sp-3);", text: title }));
+        body.appendChild(el("h3", { className: "settings-block-title", text: title }));
         body.appendChild(activityTable(rows));
       });
-    body.appendChild(el("p", { className: "eyebrow", style: "margin-top: var(--sp-3);",
-                              text: "Daily limits" }));
-    const limits = el("ul", { dataset: { aiLimits: "" } });
+    body.appendChild(el("h3", { className: "settings-block-title", text: "Daily limits" }));
+    const limits = el("ul", { className: "settings-rows limit-rows", dataset: { aiLimits: "" } });
     d.tasks.forEach((t) => {
       const text = t.daily_cap === null
         ? `${aiTaskLabel(t.task)}: no limit of its own (each provider's ${t.role} limit applies)`
-        : `${aiTaskLabel(t.task)}: ${t.runs_today} of ${t.daily_cap} runs today (${t.role} model)`;
+        : `${aiTaskLabel(t.task)}: ${count(t.runs_today)} of ${count(t.daily_cap)} runs today (${t.role} model)`;
       limits.appendChild(el("li", { text }));
     });
     d.providers.forEach((p) => {
       const text = p.daily_cap === null
-        ? `${p.label} · ${p.role}: ${p.used_today} calls today, no limit`
-        : `${p.label} · ${p.role}: ${p.used_today} of ${p.daily_cap} calls today`;
+        ? `${p.label}, ${p.role} model: ${count(p.used_today)} calls today, no limit`
+        : `${p.label}, ${p.role} model: ${count(p.used_today)} of ${count(p.daily_cap)} calls today`;
       limits.appendChild(el("li", { text }));
     });
     body.appendChild(limits);
@@ -1163,11 +1187,29 @@
     return link;
   }
 
+  // One matched recipe: its link and its facts as a muted line, then its button.
+  function matchRow(recipe, facts, button) {
+    const row = document.createElement("li");
+    row.className = "match-row";
+    const text = document.createElement("div");
+    text.className = "match-text";
+    text.appendChild(recipeLink(recipe));
+    if (facts) {
+      const line = document.createElement("span");
+      line.className = "settings-row-text";
+      line.textContent = facts;
+      text.appendChild(line);
+    }
+    row.appendChild(text);
+    if (button) row.appendChild(button);
+    return row;
+  }
+
   function renderTermMatches(host, entries, label, ctx) {
     host.replaceChildren();
     if (!entries.length) return;
     const heading = document.createElement("p");
-    heading.className = "key dim";
+    heading.className = "settings-sub";
     heading.textContent = label === "allergy"
       ? "Recipes each allergy term matches: excluded from planning unless allowed by exception (saved terms only)"
       : "Recipes each dislike term excludes from planning (saved terms only)";
@@ -1182,26 +1224,19 @@
       const allowedCount = recipes.filter((recipe) => recipe.allowed).length;
       const excludedCount = recipes.length - allowedCount;
       if (!recipes.length) {
-        item.appendChild(document.createTextNode(" — matches no recipe"));
+        item.appendChild(document.createTextNode("\u00a0— matches no recipe"));
       } else {
-        let summary = ` — excludes ${excludedCount} recipe${excludedCount === 1 ? "" : "s"}`;
+        let summary = `\u00a0— excludes ${excludedCount} recipe${excludedCount === 1 ? "" : "s"}`;
         if (allowedCount) summary += `, ${allowedCount} allowed by exception`;
         item.appendChild(document.createTextNode(summary));
         const sub = document.createElement("ul");
         recipes.forEach((recipe) => {
-          const row = document.createElement("li");
-          row.appendChild(recipeLink(recipe));
           const matched = recipe.matched || [];
-          if (matched.length) {
-            row.appendChild(document.createTextNode(` (${matched.join(", ")})`));
-          }
-          if (label === "allergy") {
-            row.appendChild(document.createTextNode(
-              recipe.allowed ? " — allowed by exception " : " "
-            ));
-            row.appendChild(exceptionButton(ctx, recipe, entry.term, !recipe.allowed));
-          }
-          sub.appendChild(row);
+          const facts = [];
+          if (matched.length) facts.push(`Matches ${matched.join(", ")}`);
+          if (label === "allergy" && recipe.allowed) facts.push(facts.length ? "allowed by exception" : "Allowed by exception");
+          sub.appendChild(matchRow(recipe, facts.join("; "),
+            label === "allergy" ? exceptionButton(ctx, recipe, entry.term, !recipe.allowed) : null));
         });
         item.appendChild(sub);
       }
@@ -1215,43 +1250,45 @@
   function renderExceptionsInForce(host, items, ctx) {
     if (!items.length) return;
     const heading = document.createElement("p");
-    heading.className = "key dim";
+    heading.className = "settings-sub";
     heading.textContent = "Exceptions in force";
     host.appendChild(heading);
     const list = document.createElement("ul");
     items.forEach((recipe) => {
       (recipe.terms || []).forEach((term) => {
-        const row = document.createElement("li");
-        row.appendChild(recipeLink(recipe));
-        if (recipe.archived) row.appendChild(document.createTextNode(" (archived)"));
-        row.appendChild(document.createTextNode(` — allowed despite "${term}" `));
-        row.appendChild(exceptionButton(ctx, recipe, term, false));
-        list.appendChild(row);
+        const facts = `${recipe.archived ? "Archived, allowed" : "Allowed"} despite "${term}"`;
+        list.appendChild(matchRow(recipe, facts, exceptionButton(ctx, recipe, term, false)));
       });
     });
     host.appendChild(list);
   }
 
+  const TAG_LABELS = { equipment: "Equipment", allergies: "Allergies", dislikes: "Dislikes" };
+
   function renderTagSection(host, key, onSaved) {
     const wrap = document.createElement("div");
+    const name = TAG_LABELS[key] || key;
+    // A label that repeats the section's title stays for screen readers only.
+    const title = host.closest("[data-section]")?.querySelector(".label")?.textContent.trim();
     wrap.innerHTML = `
-      <div class="kv-row"><span class="key">${key}</span>
-        <div class="tag-input" data-tags="${key}"></div>
+      <div class="kv-row"><label class="key${title === name ? " sr-only" : ""}" for="tags-${key}">${name}</label>
+        <div class="tag-field" data-tags="${key}"></div>
       </div>
-      <div style="margin-top: var(--sp-2);">
-        <button class="btn btn-primary" data-act="prefs-save">Save</button>
+      <div class="settings-actions">
+        <button class="btn btn-primary" type="button" data-act="prefs-save">Save</button>
       </div>`;
     host.appendChild(wrap);
     const c = wrap.querySelector(`[data-tags="${key}"]`);
     const input = document.createElement("input");
-    input.type = "text"; input.placeholder = "type and press Enter…";
+    input.type = "text"; input.id = `tags-${key}`; input.placeholder = "Type and press Enter";
     c.appendChild(input);
     function render() {
       [...c.querySelectorAll(".tag")].forEach((n) => n.remove());
       (data.preferences[key] || []).forEach((val) => {
         const tag = document.createElement("span");
         tag.className = "tag";
-        tag.innerHTML = `${king.escapeHTML(val)}<button type="button" aria-label="remove">×</button>`;
+        tag.innerHTML = `<span>${king.escapeHTML(val)}</span>` +
+          `<button type="button" aria-label="Remove ${king.escapeHTML(val)}"><i data-lucide="x" aria-hidden="true"></i></button>`;
         tag.querySelector("button").addEventListener("click", () => {
           data.preferences[key] = data.preferences[key].filter((x) => x !== val);
           render();
@@ -1286,9 +1323,9 @@
     const r = document.createElement("div");
     r.className = "kv-row";
     r.innerHTML = `
-      <span class="key">${label}</span>
-      <span data-kv-host="${kvKey}"></span>
-      <button class="reset" data-reset="${kvKey}">reset</button>`;
+      <label class="key" for="kv-${kvKey}">${label}</label>
+      <span class="kv-control" data-kv-host="${kvKey}"></span>
+      <button class="reset" type="button" data-reset="${kvKey}" aria-label="Reset ${label} to default">Reset</button>`;
     host.appendChild(r);
     return r;
   }
@@ -1296,7 +1333,7 @@
   function renderKVNumber(host, kvKey, label) {
     const r = appendKVHeader(host, kvKey, label);
     const slot = r.querySelector(`[data-kv-host="${kvKey}"]`);
-    slot.innerHTML = `<input type="number" value="${king.escapeHTML(data.kv[kvKey]?.value ?? "")}">`;
+    slot.innerHTML = `<input type="number" inputmode="decimal" id="kv-${kvKey}" value="${king.escapeHTML(data.kv[kvKey]?.value ?? "")}">`;
     const input = slot.querySelector("input");
     input.addEventListener("change", async () => {
       const value = parseFloat(input.value);
@@ -1322,7 +1359,7 @@
     const r = appendKVHeader(host, kvKey, label);
     const slot = r.querySelector(`[data-kv-host="${kvKey}"]`);
     const cur = data.kv[kvKey]?.value;
-    slot.innerHTML = `<select>${options.map(([v,l]) =>
+    slot.innerHTML = `<select id="kv-${kvKey}">${options.map(([v,l]) =>
       `<option value="${v}"${cur===v?" selected":""}>${king.escapeHTML(l)}</option>`).join("")}</select>`;
     const sel = slot.querySelector("select");
     sel.addEventListener("change", async () => {
@@ -1348,7 +1385,7 @@
   function renderKVBoolean(host, kvKey, label) {
     const row = appendKVHeader(host, kvKey, label);
     const slot = row.querySelector(`[data-kv-host="${kvKey}"]`);
-    slot.innerHTML = `<input type="checkbox"${data.kv[kvKey]?.value ? " checked" : ""}>`;
+    slot.innerHTML = `<input type="checkbox" role="switch" id="kv-${kvKey}"${data.kv[kvKey]?.value ? " checked" : ""}>`;
     const input = slot.querySelector("input");
     input.addEventListener("change", async () => {
       try {
@@ -1375,7 +1412,7 @@
   function renderKVText(host, kvKey, label) {
     const row = appendKVHeader(host, kvKey, label);
     const slot = row.querySelector(`[data-kv-host="${kvKey}"]`);
-    slot.innerHTML = `<input type="text" value="${king.escapeHTML(data.kv[kvKey]?.value || "")}">`;
+    slot.innerHTML = `<input type="text" id="kv-${kvKey}" value="${king.escapeHTML(data.kv[kvKey]?.value || "")}">`;
     const input = slot.querySelector("input");
     input.addEventListener("change", async () => {
       try {
@@ -1410,8 +1447,8 @@
   function renderPlannerSlots(host) {
     const kvKey = "planner_slots";
     const wrap = document.createElement("div");
-    const title = document.createElement("p");
-    title.className = "eyebrow";
+    const title = document.createElement("h3");
+    title.className = "settings-block-title";
     title.textContent = "Meals to plan";
     wrap.appendChild(title);
     const hint = document.createElement("p");
@@ -1422,14 +1459,13 @@
     wrap.appendChild(hint);
 
     const table = document.createElement("table");
-    table.style.borderCollapse = "collapse";
-    table.style.fontSize = "var(--fs-sm)";
+    table.className = "slot-table";
     const head = document.createElement("tr");
-    head.appendChild(document.createElement("th"));
+    const corner = document.createElement("td");
+    head.appendChild(corner);
     PLANNER_SLOTS.forEach(([, label]) => {
       const th = document.createElement("th");
       th.scope = "col";
-      th.style.padding = "4px 8px";
       th.textContent = label;
       head.appendChild(th);
     });
@@ -1442,34 +1478,36 @@
       const tr = document.createElement("tr");
       const th = document.createElement("th");
       th.scope = "row";
-      th.style.textAlign = "left";
-      th.style.padding = "4px 8px";
       th.textContent = dayLabel;
       tr.appendChild(th);
       PLANNER_SLOTS.forEach(([slot, slotLabel]) => {
         const td = document.createElement("td");
-        td.style.textAlign = "center";
-        td.style.padding = "4px 8px";
+        const cell = document.createElement("label");
+        cell.className = "check-cell";
         const box = document.createElement("input");
         box.type = "checkbox";
         box.dataset.day = day;
         box.dataset.slot = slot;
         box.setAttribute("aria-label", `${dayLabel} ${slotLabel}`);
-        td.appendChild(box);
+        cell.appendChild(box);
+        td.appendChild(cell);
         tr.appendChild(td);
         boxes.push(box);
       });
       tbody.appendChild(tr);
     });
     table.appendChild(tbody);
-    wrap.appendChild(table);
+    const frame = document.createElement("div");
+    frame.className = "slot-table-frame";
+    frame.appendChild(table);
+    wrap.appendChild(frame);
 
     const reset = document.createElement("button");
     reset.className = "btn";
     reset.type = "button";
     reset.textContent = "Reset";
     const actions = document.createElement("div");
-    actions.style.marginTop = "var(--sp-2)";
+    actions.className = "settings-actions";
     actions.appendChild(reset);
     wrap.appendChild(actions);
     host.appendChild(wrap);
@@ -1521,13 +1559,13 @@
   function renderKVNumberMap(host, kvKey, label, keys, toDisplay, fromDisplay) {
     const cur = data.kv[kvKey]?.value || {};
     const rows = keys.map((k) =>
-      `<div class="kv-row"><span class="key">${k}</span>` +
-      `<input type="number" data-mk="${k}" value="${toDisplay(cur[k])}">` +
+      `<div class="kv-row"><label class="key" for="kv-${kvKey}-${k}">${capital(k)}</label>` +
+      `<input type="number" inputmode="decimal" id="kv-${kvKey}-${k}" data-mk="${k}" value="${toDisplay(cur[k])}">` +
       `</div>`).join("");
     const wrap = document.createElement("div");
-    wrap.innerHTML = `<p class="eyebrow">${label}</p>${rows}` +
-      `<div style="margin-top: var(--sp-2);"><button class="btn btn-primary" data-act="kvmap-save">Save</button>` +
-      `<button class="btn" data-act="kvmap-reset">Reset</button></div>`;
+    wrap.innerHTML = `<h3 class="settings-block-title">${label}</h3><div class="kv-grid">${rows}</div>` +
+      `<div class="settings-actions"><button class="btn btn-primary" type="button" data-act="kvmap-save">Save</button>` +
+      `<button class="btn" type="button" data-act="kvmap-reset">Reset</button></div>`;
     host.appendChild(wrap);
     wrap.querySelector('[data-act="kvmap-save"]').addEventListener("click", async () => {
       const out = {};

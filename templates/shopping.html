@@ -1,11 +1,13 @@
 {% extends "_shell.html" %}
+{% from "_version.html" import asset, asset_version %}
 {% set active = "shop" %}
 {% block title %}Shopping — KING{% endblock %}
+{% block body_class %}has-action{% endblock %}
 {% block content %}
 <header class="page-head">
   <div>
     <h1 class="page-title">Shopping</h1>
-    <p class="page-sub" id="shopSub">Loading…</p>
+    <p class="page-sub" id="shopSub"><span class="sr-only">Loading…</span>&nbsp;</p>
   </div>
   <div class="page-head-actions">
     <button class="icon-btn" id="prevWeekBtn" aria-label="Previous week"><i data-lucide="chevron-left"></i></button>
@@ -15,13 +17,8 @@
   </div>
 </header>
 
-{# Sticky "done" bar on mobile so the user can hit it from the bottom of a
-   long list without scrolling back up. Audit M14: the header's button label
-   was overflowing on a 380px-wide phone. #}
-<div class="sticky-done mobile-only">
-  <button class="btn btn-primary" id="doneBtnMobile" type="button"><i data-lucide="package-plus"></i>Stock checked</button>
-</div>
+<button class="action-fab mobile-only" id="doneBtnMobile" type="button"><i data-lucide="package-plus"></i>Stock checked</button>
 
-<div id="shopRoot"><p class="dim">Loading…</p></div>
+<div id="shopRoot"><div class="skeleton-group"><span class="sr-only">Loading…</span><div class="skeleton skeleton-row" aria-hidden="true"></div><div class="skeleton skeleton-row" aria-hidden="true"></div><div class="skeleton skeleton-row" aria-hidden="true"></div></div></div>
 {% endblock %}
-{% block scripts %}<script src="/static/js/shopping.js"></script>{% endblock %}
+{% block scripts %}<script src="{{ asset("js/shopping.js") }}"></script>{% endblock %}

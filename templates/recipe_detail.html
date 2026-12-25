@@ -1,9 +1,9 @@
 {% extends "_shell.html" %}
+{% from "_version.html" import asset, asset_version %}
 {% set active = "recipes" %}
 {% block title %}Recipe — KING{% endblock %}
+{% block body_class %}has-action{% endblock %}
 {% block content %}
-<div id="recipeRoot" data-rid="{{ rid }}">
-  <p class="dim" style="text-align:center; padding: var(--sp-7);">Loading…</p>
-</div>
+<div id="recipeRoot" class="recipe-page" data-rid="{{ rid }}"><div class="skeleton-group"><span class="sr-only">Loading…</span><div class="skeleton skeleton-row" aria-hidden="true"></div><div class="skeleton skeleton-row" aria-hidden="true"></div><div class="skeleton skeleton-card" aria-hidden="true"></div></div></div>
 {% endblock %}
-{% block scripts %}<script src="/static/js/recipe_detail.js"></script>{% endblock %}
+{% block scripts %}<script src="{{ asset("js/recipe_detail.js") }}"></script>{% endblock %}

@@ -49,10 +49,28 @@
     }
     $("recipeCount").textContent = `${items.length} recipe${items.length === 1 ? "" : "s"}${activeFilter !== "all" ? ` · ${activeFilter}` : ""}`;
     if (!items.length) {
-      $("recipeList").innerHTML = `<p class="dim" style="text-align:center; padding: var(--sp-7);">No recipes yet. Click <strong>+ Recipe</strong> to add one.</p>`;
+      const none = !allItems.length;
+      $("recipeList").innerHTML = king.emptyStateHTML(none
+        ? { art: "book", title: "No recipes yet", text: "Add your first recipe by hand, from a link or from pasted text.",
+            actionHTML: '<button class="btn btn-primary" type="button" data-empty-add><i data-lucide="plus"></i>Recipe</button>' }
+        : { art: "book", title: "No recipe matches", text: "Try another search or filter." });
+      const add = $("recipeList").querySelector("[data-empty-add]");
+      if (add) add.addEventListener("click", openAdd);
       return;
     }
-    $("recipeList").innerHTML = items.map(rowHTML).join("<hr class='hr-dotted'>");
+    $("recipeList").innerHTML = items.map(rowHTML).join("");
+  }
+
+  const SLOT_ICONS = { breakfast: "coffee", lunch: "soup", dinner: "moon", snack: "apple" };
+
+  // "12 Dec", or "12 Dec 2025" for an earlier year; never the raw ISO date.
+  function lastCooked(iso) {
+    const day = new Date(String(iso).slice(0, 10) + "T00:00:00Z");
+    if (Number.isNaN(day.getTime())) return "";
+    const sameYear = day.getUTCFullYear() === new Date().getUTCFullYear();
+    return day.toLocaleDateString("en-IE", {
+      timeZone: "UTC", day: "numeric", month: "short", ...(sameYear ? {} : { year: "numeric" }),
+    });
   }
 
   function rowHTML(r) {
@@ -60,13 +78,13 @@
     // side / italian_only) flows through to the list, not just the detail
     // page. Audit H3: list previously hardcoded EN — IT regardless of mode.
     const titleHTML = king.renderRecipeTitle(r, translationMode);
-    const fav = r.favorite ? '<span aria-hidden="true" class="fav-mark">⚑</span>' : "";
+    const slot = SLOT_ICONS[r.meal_slot] ? r.meal_slot : "";
+    const fav = r.favorite
+      ? '<i data-lucide="bookmark" class="recipe-fav"></i><span class="sr-only">Favorite</span>' : "";
     const stats = [
       r.total_time_min ? `${r.total_time_min} min` : null,
-      r.kcal ? `${Math.round(r.kcal)} kcal` : null,
-      r.protein_g ? `${Math.round(r.protein_g)}g P` : null,
       r.cuisine || null,
-      r.meal_slot || null,
+      slot ? null : (r.meal_slot || null),
       r.preference === "avoid"
         ? "avoid"
         : r.rating
@@ -77,13 +95,23 @@
         ? "nutrition incomplete"
         : null,
     ].filter(Boolean).join(" · ");
-    const last = r.last_cooked_at ? `last ${r.last_cooked_at.slice(0, 10)}` : "never cooked";
+    const when = r.last_cooked_at ? lastCooked(r.last_cooked_at) : "";
+    const last = when ? `Last cooked ${when}` : "Never cooked";
     const prepared = Number(r.prepared_portions || 0) > 0
-      ? `<span class="prepared-chip"><i data-lucide="package-check"></i>${king.formatNumber(r.prepared_portions)} ready</span>`
+      ? `<span class="chip done"><i data-lucide="package-check"></i>${king.formatNumber(r.prepared_portions)} ready</span>`
       : "";
-    return `<a class="recipe-row" href="/recipes/${r.id}">
-      <div class="recipe-row-title">${titleHTML} ${fav} ${prepared}</div>
-      <div class="recipe-row-stats num"><span>${king.escapeHTML(stats)}</span><span class="dim">${last}</span></div>
+    const pills = [
+      r.kcal ? `<span class="pill kcal">${Math.round(r.kcal)} kcal</span>` : "",
+      r.protein_g ? `<span class="pill protein">${Math.round(r.protein_g)} g protein</span>` : "",
+    ].join("");
+    return `<a class="recipe-card${slot ? ` m-${slot}` : ""}" href="/recipes/${r.id}">
+      <span class="recipe-bubble"><span class="recipe-ico"><i data-lucide="${SLOT_ICONS[slot] || "utensils"}"></i></span>${slot ? `<span>${slot[0].toUpperCase() + slot.slice(1)}</span>` : ""}${fav}</span>
+      <span class="recipe-facts">
+        <span class="recipe-heading">${titleHTML}</span>
+        ${stats ? `<span class="recipe-meta">${king.escapeHTML(stats)}</span>` : ""}
+        <span class="recipe-meta">${king.escapeHTML(last)}</span>
+        ${pills || prepared ? `<span class="page-head-actions">${pills}${prepared}</span>` : ""}
+      </span>
     </a>`;
   }
 
@@ -391,7 +419,7 @@
                        data-ingredient-row="${index}"
                        data-ingredient-key="${king.escapeHTML(item.ingredient_key || "")}">
         <div class="ingredient-review-fields">
-          <input type="number" step="any" min="0.000001" data-ingredient-quantity
+          <input type="number" inputmode="decimal" step="any" min="0.000001" data-ingredient-quantity
                  aria-label="Ingredient amount" placeholder="Amount"
                  value="${item.quantity == null ? "" : king.escapeHTML(item.quantity)}">
           <input type="text" maxlength="30" data-ingredient-unit
@@ -754,8 +782,7 @@
     $("searchInput").addEventListener("input", render);
     document.querySelectorAll(".filter-chip").forEach((c) => {
       c.addEventListener("click", () => {
-        document.querySelectorAll(".filter-chip").forEach((x) => x.classList.remove("active"));
-        c.classList.add("active");
+        document.querySelectorAll(".filter-chip").forEach((x) => x.setAttribute("aria-pressed", String(x === c)));
         activeFilter = c.dataset.filter;
         render();
       });

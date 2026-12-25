@@ -21,58 +21,56 @@
     }
   }
 
+  const SLOT_ICONS = { breakfast: "coffee", lunch: "soup", dinner: "moon", snack: "apple" };
+
   function render() {
     const r = recipe;
     const titleHTML = renderTitle(r);
-    const macroStrip = renderMacroStrip(r);
+    const pillsHTML = renderMacroPills(r);
     const nutritionTrust = renderNutritionTrust(r);
     const ingredientsHTML = renderIngredients(r);
     const stepsHTML = renderSteps(r);
     const feedbackHTML = renderFeedback(r);
-    const notesHTML = r.notes ? `<div style="margin-top: var(--sp-4);"><p class="eyebrow">Notes</p><p class="dim">${king.escapeHTML(r.notes)}</p></div>` : "";
-    const sourceHTML = r.source_url ? `<p class="hint" style="margin-top: var(--sp-3);">Source: <a href="${king.escapeHTML(r.source_url)}" target="_blank" rel="noreferrer">${king.escapeHTML(r.source_url)}</a></p>` : "";
+    const slot = SLOT_ICONS[r.meal_slot] ? r.meal_slot : "";
+    const portions = Number(r.prepared_portions || 0);
+    const notesHTML = r.notes ? `<section class="card" aria-labelledby="recipeNotesTitle"><h2 id="recipeNotesTitle">Notes</h2><p>${king.escapeHTML(r.notes)}</p></section>` : "";
+    const sourceHTML = r.source_url ? `<section class="card recipe-source" aria-labelledby="recipeSourceTitle"><h2 id="recipeSourceTitle">Source</h2><p><a href="${king.escapeHTML(r.source_url)}" target="_blank" rel="noreferrer">${king.escapeHTML(r.source_url)}</a></p></section>` : "";
     const favHTML = `<button class="btn" id="favBtn" type="button"><i data-lucide="bookmark"></i>${r.favorite ? "Favorited" : "Favorite"}</button>`;
-    const preparedHTML = Number(r.prepared_portions || 0) > 0
-      ? `<div class="prepared-banner"><i data-lucide="package-check"></i><span><strong>${king.formatNumber(r.prepared_portions)} portion${Number(r.prepared_portions) === 1 ? "" : "s"} ready</strong><small>Use these before cooking another batch.</small></span></div>`
-      : "";
 
     root.innerHTML = `
-      <div class="recipe-detail-head">
-        <div>${titleHTML}</div>
+      <header class="recipe-detail-head${slot ? ` m-${slot}` : ""}">
+        ${slot ? `<span class="chip"><i data-lucide="${SLOT_ICONS[slot]}"></i>${slot[0].toUpperCase()}${slot.slice(1)}</span>` : ""}
+        ${titleHTML}
         <div class="page-head-actions">
           ${favHTML}
           <button class="btn" id="editBtn" type="button"><i data-lucide="pencil"></i>Edit</button>
           <button class="btn btn-danger" id="deleteBtn" type="button"><i data-lucide="archive"></i>Archive</button>
         </div>
-      </div>
-      <hr class="hr-dotted">
-      ${macroStrip}
-      ${nutritionTrust}
-      <div class="nutrition-ai" id="nutritionAi" hidden></div>
-      ${preparedHTML}
-      <div class="recipe-body">
-        <div>
-          <p class="section-eyebrow">Ingredients</p>
-          <hr class="hr-dotted">
-          ${ingredientsHTML}
-        </div>
-        <div>
-          <p class="section-eyebrow">Steps</p>
-          <hr class="hr-dotted">
-          ${stepsHTML}
-        </div>
-      </div>
-      ${notesHTML}
-      ${sourceHTML}
-      ${feedbackHTML}
-
-      <hr class="hr-dotted" style="margin-top: var(--sp-6);">
+      </header>
+      ${pillsHTML}
       <div class="recipe-cta">
         <button class="btn btn-primary" id="cookNowBtn" type="button"><i data-lucide="cooking-pot"></i>Start cooking</button>
-        ${Number(r.prepared_portions || 0) > 0
-          ? '<button class="btn" id="usePreparedBtn" type="button"><i data-lucide="package-check"></i>Use prepared</button>'
-          : ""}
         <button class="btn" id="planSlotBtn" type="button"><i data-lucide="calendar-plus"></i>Plan a meal</button>
+      </div>
+      ${portions > 0
+        ? `<div class="prepared-banner"><span class="banner-ico"><i data-lucide="package-check"></i></span><span class="banner-text"><strong>${king.formatNumber(portions)} portion${portions === 1 ? "" : "s"} ready</strong><small>Use these before cooking another batch.</small></span><button class="btn" id="usePreparedBtn" type="button">Use prepared</button></div>`
+        : ""}
+      ${nutritionTrust}
+      <div class="nutrition-ai" id="nutritionAi" hidden></div>
+      <div class="recipe-body">
+        <section class="card recipe-ingredients" tabindex="0" aria-labelledby="recipeIngredientsTitle">
+          <h2 id="recipeIngredientsTitle">Ingredients</h2>
+          ${ingredientsHTML}
+        </section>
+        <div class="recipe-stack">
+          <section class="card" aria-labelledby="recipeStepsTitle">
+            <h2 id="recipeStepsTitle">Steps</h2>
+            ${stepsHTML}
+          </section>
+          ${notesHTML}
+          ${sourceHTML}
+          ${feedbackHTML}
+        </div>
       </div>
 
       <!-- Plan-into-slot picker (small inline modal) -->
@@ -82,8 +80,8 @@
             <h2 id="planSlotTitle">Plan into a slot</h2>
             <button class="icon-btn modal-x" id="planSlotClose" type="button" aria-label="Close"><i data-lucide="x"></i></button>
           </div>
-          <p class="dim" style="font-size: var(--fs-sm);">When do you want to cook this?</p>
-          <div class="field-row" style="margin-top: var(--sp-3);">
+          <p class="dim">When do you want to cook this?</p>
+          <div class="field-row">
             <div class="field"><label for="planSlotDate">Day</label><input type="date" id="planSlotDate"></div>
             <div class="field">
               <label for="planSlotSlot">Slot</label>
@@ -94,13 +92,15 @@
                 <option value="snack">Snack</option>
               </select>
             </div>
-            <div class="field"><label for="planSlotServings">Portions</label><input type="number" id="planSlotServings" min="0.1" max="99" step="0.5" value="1"></div>
+            <div class="field"><label for="planSlotServings">Portions</label><input type="number" inputmode="decimal" id="planSlotServings" min="0.1" max="99" step="0.5" value="1"></div>
           </div>
-          <div class="page-head-actions" style="justify-content: flex-end; margin-top: var(--sp-3);">
-            <button class="btn btn-ghost" id="planSlotCancel">Cancel</button>
-            <button class="btn btn-primary" id="planSlotConfirm">Add to plan</button>
+          <div class="modal-foot">
+            <div class="result" id="planSlotResult"></div>
+            <div class="modal-actions">
+              <button class="btn" id="planSlotCancel" type="button">Cancel</button>
+              <button class="btn btn-primary" id="planSlotConfirm" type="button">Add to plan</button>
+            </div>
           </div>
-          <div class="result" id="planSlotResult"></div>
         </div>
       </div>
     `;
@@ -165,7 +165,7 @@
         : feedback.rating
           ? `Rated ${feedback.rating}/5`
           : "Not rated";
-    return `<section class="recipe-feedback-panel" aria-labelledby="recipeFeedbackTitle">
+    return `<section class="card recipe-feedback-panel" aria-labelledby="recipeFeedbackTitle">
       <div class="recipe-feedback-head">
         <div>
           <p class="section-eyebrow">Your take</p>
@@ -270,16 +270,16 @@
            (r.name_it ? `<p class="recipe-title-it" title="${king.escapeHTML(r.name_it)}">${king.escapeHTML(r.name_it)}</p>` : "");
   }
 
-  function renderMacroStrip(r) {
-    const cell = (label, num, unit = "") =>
-      `<div class="macro-cell"><span class="num">${num != null ? num : "—"}</span><span class="dim">${label}${unit ? " · " + unit : ""}</span></div>`;
-    return `<div class="macro-strip">
-      ${cell("kcal", r.kcal != null ? Math.round(r.kcal) : null)}
-      ${cell("protein", r.protein_g != null ? Math.round(r.protein_g) : null, "g")}
-      ${cell("carbs", r.carbs_g != null ? Math.round(r.carbs_g) : null, "g")}
-      ${cell("fat", r.fat_g != null ? Math.round(r.fat_g) : null, "g")}
-      ${cell("time", r.total_time_min != null ? r.total_time_min : null, "min")}
-      ${cell("servings", r.servings)}
+  function renderMacroPills(r) {
+    const pill = (num, text, cls = "") =>
+      `<span class="pill${cls}">${num != null ? king.formatNumber(Math.round(num)) : "—"} ${text}</span>`;
+    return `<div class="recipe-pills">
+      ${pill(r.kcal, "kcal", " kcal")}
+      ${pill(r.protein_g, "g protein")}
+      ${pill(r.carbs_g, "g carbs")}
+      ${pill(r.fat_g, "g fat")}
+      ${pill(r.total_time_min, "min")}
+      ${pill(r.servings, Number(r.servings) === 1 ? "serving" : "servings")}
     </div>`;
   }
 
@@ -324,7 +324,7 @@
     };
     if (summary.complete) {
       return `<div class="nutrition-trust-summary">
-        <span class="label-tag">Nutrition per serving</span>
+        <span class="section-eyebrow">Nutrition per serving</span>
         ${nutritionBadge({
           nutrition_source: "summary",
           nutrition_confidence: summary.confidence,
@@ -341,8 +341,8 @@
       summary.no_nutrition ? `${summary.no_nutrition} lack data` : null,
     ].filter(Boolean).join(" · ");
     return `<div class="nutrition-completion-banner">
-      <i data-lucide="triangle-alert"></i>
-      <span>
+      <span class="banner-ico"><i data-lucide="triangle-alert"></i></span>
+      <span class="banner-text">
         <strong>${summary.empty ? "Nutrition not calculated" : `${summary.counted}/${summary.total} ingredients counted`}</strong>
         <small>${king.escapeHTML(issueParts || "No ingredients have been added")}</small>
       </span>
@@ -354,7 +354,7 @@
 
   function renderIngredients(r) {
     if (!r.ingredients?.length) return '<p class="dim">No ingredients yet.</p>';
-    return r.ingredients.map((i, index) => renderIngredientLine(i, index)).join("");
+    return `<div class="ingredient-list">${r.ingredients.map((i, index) => renderIngredientLine(i, index)).join("")}</div>`;
   }
 
   function renderIngredientLine(i, index) {
@@ -366,15 +366,14 @@
     if (translationMode === "italian_only" && it) {
       label = `<span title="${king.escapeHTML(en)}">${king.escapeHTML(it)}</span>`;
     } else if (translationMode === "side_by_side" && it && it.toLowerCase() !== en.toLowerCase()) {
-      label = `<span>${king.escapeHTML(en)}</span><span class="dim" style="font-style: italic;"> / ${king.escapeHTML(it)}</span>`;
+      label = `<span>${king.escapeHTML(en)}</span><span class="dim"> / ${king.escapeHTML(it)}</span>`;
     } else if (it && it.toLowerCase() !== en.toLowerCase()) {
       label = `<span title="${king.escapeHTML(it)}" class="has-it">${king.escapeHTML(en)}</span>`;
     } else {
       label = king.escapeHTML(en);
     }
     return `<div class="ingredient-line${i.optional ? " optional" : ""}">
-      <span class="ing-qty num">${king.escapeHTML(qty)}</span>
-      <span class="ing-unit num dim">${king.escapeHTML(unit)}</span>
+      <span class="ing-amount num"><b class="ing-qty">${king.escapeHTML(qty)}</b> <small class="ing-unit">${king.escapeHTML(unit)}</small></span>
       <span class="ing-name">${label}</span>
       <span class="ing-trust" data-ing-trust="${index}"></span>
     </div>`;
@@ -525,7 +524,7 @@
 
   function renderSteps(r) {
     if (!r.steps?.length) return `<p class="dim">No steps yet.</p>`;
-    return `<ol class="recipe-steps num">${r.steps.map((s) =>
+    return `<ol class="recipe-steps">${r.steps.map((s) =>
       `<li>${king.escapeHTML(s)}</li>`).join("")}</ol>`;
   }
 

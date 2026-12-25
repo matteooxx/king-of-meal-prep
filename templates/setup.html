@@ -1,39 +1,51 @@
+{% from "_version.html" import asset, asset_version %}
 <!DOCTYPE html>
-<html lang="en" data-theme="dark">
+<html lang="en">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Setup — KING</title>
-<link rel="icon" type="image/svg+xml" href="/favicon.svg">
-<link rel="preload" href="/static/fonts/ibm-plex-sans-var.woff2" as="font" type="font/woff2" crossorigin>
-<link rel="preload" href="/static/fonts/jetbrains-mono-var.woff2" as="font" type="font/woff2" crossorigin>
-<link rel="stylesheet" href="/static/css/app.css">
+<link rel="icon" type="image/svg+xml" href="{{ asset('icons/favicon.svg') }}">
+<link rel="apple-touch-icon" href="{{ asset('icons/apple-touch-icon-180.png') }}">
+<meta name="theme-color" content="#FFFFFF" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#0A1B19" media="(prefers-color-scheme: dark)">
+<script>
+(() => {
+  const metas = document.querySelectorAll('meta[name="theme-color"]');
+  if (!CSS.supports("color", "light-dark(#000, #fff)")) { metas.forEach((m) => { m.content = "#FFFFFF"; }); return; }
+  let choice = null;
+  try { choice = localStorage.getItem("king-theme-choice"); } catch {}
+  if (choice !== "light" && choice !== "dark") return;
+  document.documentElement.dataset.theme = choice;
+  const ground = choice === "dark" ? "#0A1B19" : "#FFFFFF";
+  metas.forEach((m) => { m.content = ground; });
+})();
+</script>
+<link rel="preload" href="/static/fonts/nunito-latin-var.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="{{ asset("css/app.css") }}">
 </head>
 <body>
 <div class="wizard">
-  <div class="wizard-progress" aria-hidden="true">
-    <div class="wizard-progress-fill" id="wizProgress" style="width:0%"></div>
-  </div>
-  <div class="wizard-step-label">
-    <span>STEP <span class="num" id="wizStepNum">1</span> / 8</span>
-    <span id="wizStepName">WELCOME</span>
-  </div>
+  <div class="progress wizard-progress" aria-hidden="true"><i id="wizProgress"></i></div>
+  <p class="wizard-step-label"><span>Step <span class="num" id="wizStepNum">1</span> of 8</span> · <span id="wizStepName">Welcome</span></p>
 
   <!-- 1. WELCOME -->
-  <section class="wizard-step active" data-step="1" data-name="WELCOME">
-    <h1 class="wizard-title">The King of Meal Prep</h1>
+  <section class="wizard-step active" data-step="1" data-name="Welcome">
+    <h1 class="wizard-title" tabindex="-1">The King of Meal Prep</h1>
     <p class="wizard-help">Eight short steps. Most fields have sensible defaults — accept them now, tune later in Settings. Required fields are marked. The whole wizard takes about ten minutes.</p>
     <p class="wizard-help">Your data stays on this NAS. AI is optional: without it everything else works. If you set it up (last step), it generates recipes on request, reads recipe pages recipe-scrapers cannot, and translates ingredient names; none of these uses your meal log, pantry, or body stats. Household data can reach only a local AI you confirm later in Settings.</p>
   </section>
 
   <!-- 2. BODY -->
-  <section class="wizard-step" data-step="2" data-name="BODY">
-    <p class="eyebrow">Required</p>
-    <h1 class="wizard-title">Your body</h1>
+  <section class="wizard-step" data-step="2" data-name="Body">
+    <p class="chip wizard-required">Required</p>
+    <h1 class="wizard-title" tabindex="-1">Your body</h1>
     <p class="wizard-help">We compute your daily targets via Mifflin-St Jeor. You'll see them on the next step.</p>
-    <div class="field"><label for="weight_kg">Weight (kg)</label><input type="number" id="weight_kg" step="0.1" min="30" max="250"></div>
-    <div class="field"><label for="height_cm">Height (cm)</label><input type="number" id="height_cm" step="1" min="120" max="230"></div>
-    <div class="field"><label for="age_years">Age (years)</label><input type="number" id="age_years" step="1" min="13" max="100"></div>
+    <div class="field-row">
+      <div class="field"><label for="weight_kg">Weight (kg)</label><input type="number" inputmode="decimal" id="weight_kg" step="0.1" min="30" max="250"></div>
+      <div class="field"><label for="height_cm">Height (cm)</label><input type="number" inputmode="numeric" id="height_cm" step="1" min="120" max="230"></div>
+    </div>
+    <div class="field"><label for="age_years">Age (years)</label><input type="number" inputmode="numeric" id="age_years" step="1" min="13" max="100"></div>
     <div class="field">
       <span class="field-label" id="sexLabel">Sex</span>
       <div class="radio-row" data-bind="sex" role="radiogroup" aria-labelledby="sexLabel">
@@ -48,7 +60,7 @@
         <label><input type="radio" name="activity_level" value="light"><span>Light</span></label>
         <label><input type="radio" name="activity_level" value="moderate"><span>Moderate</span></label>
         <label><input type="radio" name="activity_level" value="active"><span>Active</span></label>
-        <label><input type="radio" name="activity_level" value="very_active"><span>V.Active</span></label>
+        <label><input type="radio" name="activity_level" value="very_active"><span>Very active</span></label>
       </div>
       <p class="hint">Sedentary = desk job, no training. Moderate = 3–5 sessions/week.</p>
     </div>
@@ -63,70 +75,74 @@
   </section>
 
   <!-- 3. EQUIPMENT -->
-  <section class="wizard-step" data-step="3" data-name="EQUIPMENT">
-    <p class="eyebrow">Required</p>
-    <h1 class="wizard-title">Your kitchen</h1>
+  <section class="wizard-step" data-step="3" data-name="Equipment">
+    <p class="chip wizard-required">Required</p>
+    <h1 class="wizard-title" tabindex="-1">Your kitchen</h1>
     <p class="wizard-help">Tap what you have. The planner skips recipes that need anything you don't.</p>
 
-    <p class="eyebrow" style="margin-top:1.5rem">Cooking surfaces</p>
+    <h2 class="wizard-sub">Cooking surfaces</h2>
     <div class="equip-grid" data-equip-group="surfaces"></div>
 
-    <p class="eyebrow" style="margin-top:1.5rem">Modern appliances</p>
+    <h2 class="wizard-sub">Modern appliances</h2>
     <div class="equip-grid" data-equip-group="appliances"></div>
 
-    <p class="eyebrow" style="margin-top:1.5rem">Small electrics</p>
+    <h2 class="wizard-sub">Small electrics</h2>
     <div class="equip-grid" data-equip-group="electrics"></div>
 
-    <p class="eyebrow" style="margin-top:1.5rem">Specialty</p>
+    <h2 class="wizard-sub">Specialty</h2>
     <div class="equip-grid" data-equip-group="specialty"></div>
 
-    <details class="equip-custom" style="margin-top:1.5rem">
+    <details class="equip-custom">
       <summary>Add a custom item</summary>
-      <div class="tag-input" id="equipmentTags" style="margin-top:.5rem"></div>
+      <div class="tag-field" id="equipmentTags"></div>
       <p class="hint">For anything not in the catalog above. Press Enter to add.</p>
     </details>
   </section>
 
   <!-- 4. ALLERGIES + DISLIKES -->
-  <section class="wizard-step" data-step="4" data-name="WHAT YOU AVOID">
-    <h1 class="wizard-title">Allergies + dislikes</h1>
+  <section class="wizard-step" data-step="4" data-name="What you avoid">
+    <h1 class="wizard-title" tabindex="-1">Allergies + dislikes</h1>
     <p class="wizard-help">Recipes that mention any of these will be excluded from suggestions. You can edit later.</p>
     <div class="field">
       <label for="allergiesTagsInput">Allergies</label>
-      <div class="tag-input" id="allergiesTags"></div>
+      <div class="tag-field" id="allergiesTags"></div>
     </div>
     <div class="field">
       <label for="dislikesTagsInput">Dislikes</label>
-      <div class="tag-input" id="dislikesTags"></div>
+      <div class="tag-field" id="dislikesTags"></div>
       <p class="hint">e.g. mushrooms, celery, blue cheese</p>
     </div>
   </section>
 
   <!-- 5. MEAL TIMING (was step 6; FAVORITES removed — informational only) -->
-  <section class="wizard-step" data-step="5" data-name="MEAL TIMING">
-    <h1 class="wizard-title">Meal timing</h1>
+  <section class="wizard-step" data-step="5" data-name="Meal timing">
+    <h1 class="wizard-title" tabindex="-1">Meal timing</h1>
     <p class="wizard-help">How many of your daily calories go into each meal, and how long you can cook on each day. Defaults are reasonable.</p>
-    <p class="eyebrow" style="margin-top:1rem">Slot kcal split (must add to 100%)</p>
-    <div class="field"><label for="kcal_breakfast">Breakfast %</label><input type="number" id="kcal_breakfast" min="0" max="100" step="5"></div>
-    <div class="field"><label for="kcal_lunch">Lunch %</label>    <input type="number" id="kcal_lunch"     min="0" max="100" step="5"></div>
-    <div class="field"><label for="kcal_dinner">Dinner %</label>   <input type="number" id="kcal_dinner"    min="0" max="100" step="5"></div>
-    <div class="field"><label for="kcal_snack">Snack %</label>    <input type="number" id="kcal_snack"     min="0" max="100" step="5"></div>
-    <p class="eyebrow" style="margin-top:1rem">Cook-time budget per day (minutes)</p>
-    <div class="field"><label for="ct_mon">Mon</label><input type="number" id="ct_mon" min="5" max="240" step="5"></div>
-    <div class="field"><label for="ct_tue">Tue</label><input type="number" id="ct_tue" min="5" max="240" step="5"></div>
-    <div class="field"><label for="ct_wed">Wed</label><input type="number" id="ct_wed" min="5" max="240" step="5"></div>
-    <div class="field"><label for="ct_thu">Thu</label><input type="number" id="ct_thu" min="5" max="240" step="5"></div>
-    <div class="field"><label for="ct_fri">Fri</label><input type="number" id="ct_fri" min="5" max="240" step="5"></div>
-    <div class="field"><label for="ct_sat">Sat</label><input type="number" id="ct_sat" min="5" max="240" step="5"></div>
-    <div class="field"><label for="ct_sun">Sun</label><input type="number" id="ct_sun" min="5" max="240" step="5"></div>
-    <div class="field"><label for="default_servings">Default servings</label><input type="number" id="default_servings" min="0.1" max="50" step="0.5"></div>
+    <h2 class="wizard-sub" id="kcalSplitLabel">Slot kcal split (must add to 100%)</h2>
+    <div class="field-row" role="group" aria-labelledby="kcalSplitLabel">
+      <div class="field"><label for="kcal_breakfast">Breakfast %</label><input type="number" inputmode="numeric" id="kcal_breakfast" min="0" max="100" step="5"></div>
+      <div class="field"><label for="kcal_lunch">Lunch %</label><input type="number" inputmode="numeric" id="kcal_lunch" min="0" max="100" step="5"></div>
+      <div class="field"><label for="kcal_dinner">Dinner %</label><input type="number" inputmode="numeric" id="kcal_dinner" min="0" max="100" step="5"></div>
+      <div class="field"><label for="kcal_snack">Snack %</label><input type="number" inputmode="numeric" id="kcal_snack" min="0" max="100" step="5"></div>
+    </div>
+    <h2 class="wizard-sub" id="cookTimeLabel">Cook-time budget per day (minutes)</h2>
+    <div class="field-row" role="group" aria-labelledby="cookTimeLabel">
+      <div class="field"><label for="ct_mon">Mon</label><input type="number" inputmode="numeric" id="ct_mon" min="5" max="240" step="5"></div>
+      <div class="field"><label for="ct_tue">Tue</label><input type="number" inputmode="numeric" id="ct_tue" min="5" max="240" step="5"></div>
+      <div class="field"><label for="ct_wed">Wed</label><input type="number" inputmode="numeric" id="ct_wed" min="5" max="240" step="5"></div>
+      <div class="field"><label for="ct_thu">Thu</label><input type="number" inputmode="numeric" id="ct_thu" min="5" max="240" step="5"></div>
+      <div class="field"><label for="ct_fri">Fri</label><input type="number" inputmode="numeric" id="ct_fri" min="5" max="240" step="5"></div>
+      <div class="field"><label for="ct_sat">Sat</label><input type="number" inputmode="numeric" id="ct_sat" min="5" max="240" step="5"></div>
+      <div class="field"><label for="ct_sun">Sun</label><input type="number" inputmode="numeric" id="ct_sun" min="5" max="240" step="5"></div>
+    </div>
+    <div class="field"><label for="default_servings">Default servings</label><input type="number" inputmode="decimal" id="default_servings" min="0.1" max="50" step="0.5"></div>
   </section>
 
   <!-- 6. ROTATION -->
-  <section class="wizard-step" data-step="6" data-name="ROTATION">
-    <h1 class="wizard-title">Repetition</h1>
+  <section class="wizard-step" data-step="6" data-name="Rotation">
+    <h1 class="wizard-title" tabindex="-1">Repetition</h1>
     <p class="wizard-help">No-repeat window: how many days before a recipe can come back to your plan.</p>
-    <div class="field"><label for="rotation_window_days">Window (days)</label><input type="number" id="rotation_window_days" min="1" max="60" step="1"></div>
+    <div class="field"><label for="rotation_window_days">Window (days)</label><input type="number" inputmode="numeric" id="rotation_window_days" min="1" max="60" step="1"></div>
     <div class="field">
       <span class="field-label" id="favoritesBypassLabel">Favorites bypass</span>
       <div class="radio-row" data-bind="favorites_bypass_mode" role="radiogroup" aria-labelledby="favoritesBypassLabel">
@@ -138,8 +154,8 @@
   </section>
 
   <!-- 7. TRANSLATIONS -->
-  <section class="wizard-step" data-step="7" data-name="TRANSLATIONS">
-    <h1 class="wizard-title">Italian translation</h1>
+  <section class="wizard-step" data-step="7" data-name="Translations">
+    <h1 class="wizard-title" tabindex="-1">Italian translation</h1>
     <p class="wizard-help">English UI throughout, with Italian for ingredient names. Pick how you want to see them.</p>
     <p class="hint">Italian names come from a built-in dictionary; names it does not know are translated by AI when AI is set up (last step), otherwise they stay in English.</p>
     <div class="field">
@@ -154,15 +170,14 @@
   <!-- 8. REVIEW, with the optional AI card (R2.6): no AI (the default:
        nothing fails without it), a local OpenAI-compatible server, or a
        hosted key (Gemini). -->
-  <section class="wizard-step" data-step="8" data-name="REVIEW">
-    <h1 class="wizard-title">Review + finish</h1>
+  <section class="wizard-step" data-step="8" data-name="Review">
+    <h1 class="wizard-title" tabindex="-1">Review + finish</h1>
     <p class="wizard-help">Quick summary. Anything wrong? Use Back. All of this is editable in Settings.</p>
-    <div id="reviewSummary" class="review-summary"></div>
+    <dl id="reviewSummary" class="review-summary"></dl>
 
-    <div class="optional-card" style="margin-top: var(--sp-5);">
-      <p class="section-eyebrow">Optional · AI</p>
-      <hr class="hr-dotted">
-      <p class="hint" style="margin-top: var(--sp-2);">AI generates recipes on request, reads recipe pages that recipe-scrapers cannot, and translates ingredient names. The app works without it, and you can set it up later in Settings → AI providers.</p>
+    <div class="card wizard-ai">
+      <p class="eyebrow">Optional · AI</p>
+      <p class="hint">AI generates recipes on request, reads recipe pages that recipe-scrapers cannot, and translates ingredient names. The app works without it, and you can set it up later in Settings → AI providers.</p>
       <div class="field">
         <div class="radio-row" data-bind="ai_choice" role="radiogroup" aria-label="AI">
           <label><input type="radio" name="ai_choice" value="none"><span>No AI</span></label>
@@ -186,17 +201,16 @@
         <div class="field"><label for="aiGeminiKey">Gemini API key</label><input type="password" id="aiGeminiKey" placeholder="AIza…" autocomplete="off"></div>
         <p class="hint">Get a free key at <a href="https://aistudio.google.com/apikey" target="_blank" rel="noreferrer">aistudio.google.com/apikey</a>.</p>
       </div>
-      <div class="page-head-actions" style="margin: var(--sp-2) 0;" id="aiTestRow" hidden>
+      <div class="page-head-actions" id="aiTestRow" hidden>
         <button class="btn" id="aiTestBtn" type="button">Save and test</button>
         <span class="result" id="aiTestResult" role="status"></span>
       </div>
     </div>
   </section>
 
+  <button class="btn btn-ghost wizard-defaults" id="wizDefaults" type="button">Use defaults</button>
   <div class="wizard-actions">
-    <button class="btn btn-ghost" id="wizBack" type="button">Back</button>
-    <button class="btn"        id="wizDefaults" type="button">Use defaults</button>
-    <span class="spacer"></span>
+    <button class="btn" id="wizBack" type="button">Back</button>
     <button class="btn btn-primary" id="wizNext" type="button">Next</button>
   </div>
 
@@ -208,7 +222,7 @@
      Without this, the DOMContentLoaded handler in wizard.js throws on the first
      `king.fetchJSON("/api/settings")` call and no buttons get their listeners
      wired, leaving Back / Use defaults / Next dead. -->
-<script src="/static/js/app.js"></script>
-<script src="/static/js/wizard.js"></script>
+<script src="{{ asset("js/app.js") }}"></script>
+<script src="{{ asset("js/wizard.js") }}"></script>
 </body>
 </html>

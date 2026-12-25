@@ -29,6 +29,8 @@
     unknown: "No source",
   };
 
+  const capitalize = (word) => word.charAt(0).toUpperCase() + word.slice(1);
+
   function confidenceBadge(confidence = "unknown", source = "unknown", basis = "") {
     const level = ["high", "medium", "low", "unknown"].includes(confidence)
       ? confidence
@@ -48,21 +50,21 @@
       nutrition.carbs_100g != null ? `${king.formatNumber(nutrition.carbs_100g)}g C` : null,
       nutrition.fat_100g != null ? `${king.formatNumber(nutrition.fat_100g)}g F` : null,
     ].filter(Boolean).join(" · ");
-    return `<span class="barcode-nutrition-summary">
+    return `<div class="nutrition-summary">
       ${confidenceBadge(
         nutrition.confidence,
         nutrition.source,
         nutrition.basis
       )}
-      ${values ? `<small class="num">${king.escapeHTML(values)} / 100 g</small>` : ""}
-    </span>`;
+      ${values ? `<span class="pantry-fact num">${king.escapeHTML(values)} / 100 g</span>` : ""}
+    </div>`;
   }
 
   function stateBadge(value) {
     const safe = ["review", "committed", "discarded", "open"].includes(value)
       ? value
       : "unknown";
-    return `<span class="state-badge state-${safe}">${king.escapeHTML(safe)}</span>`;
+    return `<span class="state-badge state-${safe}">${king.escapeHTML(capitalize(safe))}</span>`;
   }
 
   function formatMoney(value, currency = "EUR") {
@@ -76,6 +78,15 @@
     } catch {
       return `${amount.toFixed(2)} ${currency}`;
     }
+  }
+
+  // A date as a person writes it: "25 Dec", with the year when it is not this year's.
+  function dateLabel(iso) {
+    const d = new Date(`${String(iso).slice(0, 10)}T00:00:00Z`);
+    if (Number.isNaN(d.getTime())) return String(iso);
+    const options = { timeZone: "UTC", day: "numeric", month: "short" };
+    if (d.getUTCFullYear() !== Number(king.isoToday().slice(0, 4))) options.year = "numeric";
+    return d.toLocaleDateString("en-IE", options);
   }
 
   function updateBarcodePortionHint() {
@@ -114,7 +125,8 @@
       onCode,
       () => {}
     ).catch((error) => {
-      $("bcHint").textContent = "Camera unavailable: " + error.message;
+      const reason = String((error && error.message) || error).replace(/[.\s]+$/, "");
+      $("bcHint").textContent = `Camera unavailable: ${reason}. Type the barcode below instead.`;
     });
   }
 
@@ -312,8 +324,10 @@
       const result = await king.fetchJSON("/api/receipts?limit=30");
       renderReceiptHistory(result.receipts || []);
     } catch (error) {
-      $("receiptHistoryList").innerHTML =
-        `<p class="result err">${king.escapeHTML(error.message)}</p>`;
+      $("receiptHistoryList").innerHTML = king.emptyStateHTML({
+        art: "list", title: "Could not load receipts",
+        text: `${String(error.message).replace(/[.\s]+$/, "")}. Use Refresh to try again.`,
+      });
     }
   }
 
@@ -322,18 +336,21 @@
       `${receiptList.length} saved session${receiptList.length === 1 ? "" : "s"}`;
     if (!receiptList.length) {
       $("receiptHistoryList").innerHTML =
-        '<div class="empty-state compact"><i data-lucide="receipt"></i><strong>No receipts yet</strong></div>';
+        king.emptyStateHTML({
+          art: "list", title: "No receipts yet",
+          text: "Receipts you process show up here.",
+        });
       return;
     }
     $("receiptHistoryList").innerHTML = receiptList.map((receipt) => `
-      <button class="receipt-history-row" type="button" data-receipt-id="${receipt.id}">
-        <span class="receipt-history-main">
-          <strong>${king.escapeHTML(receipt.merchant || `Receipt #${receipt.id}`)}</strong>
-          <small>${king.escapeHTML(receipt.purchased_on || receipt.created_at.slice(0, 10))} · ${receipt.item_count} items</small>
+      <button class="list-row receipt-row" type="button" data-receipt-id="${receipt.id}">
+        <span class="pantry-main">
+          <strong class="pantry-name">${king.escapeHTML(receipt.merchant || `Receipt #${receipt.id}`)}</strong>
+          <span class="pantry-fact facts"><span class="nb">${king.escapeHTML(dateLabel(receipt.purchased_on || receipt.created_at))}</span><span class="nb">${receipt.item_count} item${receipt.item_count === 1 ? "" : "s"}</span></span>
         </span>
-        <span class="receipt-history-total num">${formatMoney(receipt.total, receipt.currency)}</span>
+        <span class="pantry-qty num nb">${king.escapeHTML(formatMoney(receipt.total, receipt.currency))}</span>
         ${stateBadge(receipt.status)}
-        <i data-lucide="chevron-right"></i>
+        <i data-lucide="chevron-right" class="prepared-row-chevron"></i>
       </button>
     `).join("");
     $("receiptHistoryList").querySelectorAll("[data-receipt-id]").forEach((row) => {
@@ -359,14 +376,17 @@
       0
     );
     $("receiptSummary").innerHTML =
-      `${stateBadge(receipt.status)} <span>${receipt.item_count} items · ` +
-      `${receipt.priced_count} priced · ${formatMoney(total, receipt.currency)}</span>`;
+      `${stateBadge(receipt.status)}<span class="nb">${receipt.item_count} items</span>` +
+      `<span class="nb">${receipt.priced_count} priced</span>` +
+      `<span class="nb">${king.escapeHTML(formatMoney(total, receipt.currency))}</span>`;
     $("receiptImageLink").hidden = !receipt.image_url;
     if (receipt.image_url) $("receiptImageLink").href = receipt.image_url;
 
     if (!receipt.items.length) {
-      $("receiptLines").innerHTML =
-        '<div class="empty-state compact"><i data-lucide="scan-text"></i><strong>No item lines detected</strong></div>';
+      $("receiptLines").innerHTML = king.emptyStateHTML({
+        art: "list", title: "No item lines detected",
+        text: "Try a sharper, well-lit photo of the receipt.",
+      });
     } else {
       $("receiptLines").innerHTML = receipt.items.map((item) => receiptLineHTML(
         item,
@@ -383,8 +403,8 @@
   function receiptLineHTML(item, currency, receiptStatus) {
     const editable = receiptStatus === "review";
     const matched = item.matched_pantry_item_id
-      ? `<span class="match-note"><i data-lucide="combine"></i>${king.escapeHTML(item.matched_pantry_name || "Matched pantry item")} · ` +
-        `${king.formatNumber(item.matched_pantry_quantity)} ${king.escapeHTML(item.matched_pantry_unit || "")}</span>`
+      ? `<span class="pantry-fact facts"><i data-lucide="combine"></i><span>Matches ${king.escapeHTML(item.matched_pantry_name || "a pantry item")}</span>` +
+        `<span class="nb">${king.formatNumber(item.matched_pantry_quantity)} ${king.escapeHTML(item.matched_pantry_unit || "")} in pantry</span></span>`
       : "";
     let priceNote = "";
     if (item.previous_price) {
@@ -397,10 +417,10 @@
         ? currentUnit - Number(previous.unit_price)
         : null;
       const change = Number.isFinite(difference)
-        ? ` · ${difference >= 0 ? "+" : ""}${formatMoney(difference, currency)} per ${king.escapeHTML(item.unit)}`
+        ? `<span class="nb">Change ${difference >= 0 ? "+" : ""}${king.escapeHTML(formatMoney(difference, currency))} per ${king.escapeHTML(item.unit)}</span>`
         : "";
       priceNote =
-        `<span class="price-note">Previous ${formatMoney(previous.unit_price, previous.currency)} per ${king.escapeHTML(previous.unit)}${change}</span>`;
+        `<span class="pantry-fact facts"><span class="nb">Previous ${king.escapeHTML(formatMoney(previous.unit_price, previous.currency))} per ${king.escapeHTML(previous.unit)}</span>${change}</span>`;
     }
     const flags = [
       item.duplicate ? '<span class="warning-badge">Possible duplicate</span>' : "",
@@ -428,7 +448,7 @@
           </div>
           <div class="field">
             <label for="receipt-qty-${item.id}">Qty</label>
-            <input id="receipt-qty-${item.id}" data-field="quantity" type="number"
+            <input id="receipt-qty-${item.id}" data-field="quantity" type="number" inputmode="decimal"
                    value="${king.escapeHTML(item.quantity)}" min="0.000001" step="any"${editable ? "" : " disabled"}>
           </div>
           <div class="field">
@@ -438,7 +458,7 @@
           </div>
           <div class="field">
             <label for="receipt-price-${item.id}">Line price</label>
-            <input id="receipt-price-${item.id}" data-field="price" type="number"
+            <input id="receipt-price-${item.id}" data-field="price" type="number" inputmode="decimal"
                    value="${item.line_total == null ? "" : king.escapeHTML(item.line_total)}"
                    min="0" step="0.01"${editable ? "" : " disabled"}>
           </div>
@@ -545,8 +565,10 @@
       const result = await king.fetchJSON("/api/recognition-inbox?status=open&limit=100");
       renderInbox(result.items || []);
     } catch (error) {
-      $("reviewList").innerHTML =
-        `<p class="result err">${king.escapeHTML(error.message)}</p>`;
+      $("reviewList").innerHTML = king.emptyStateHTML({
+        art: "list", title: "Could not load the review inbox",
+        text: `${String(error.message).replace(/[.\s]+$/, "")}. Use Refresh to try again.`,
+      });
     }
   }
 
@@ -556,8 +578,10 @@
     $("reviewSummary").textContent =
       `${items.length} item${items.length === 1 ? "" : "s"} waiting`;
     if (!items.length) {
-      $("reviewList").innerHTML =
-        '<div class="empty-state"><i data-lucide="inbox"></i><strong>Review inbox clear</strong></div>';
+      $("reviewList").innerHTML = king.emptyStateHTML({
+        art: "plate", title: "Review inbox clear",
+        text: "Unknown barcodes and product photos wait here until you name them.",
+      });
       return;
     }
     $("reviewList").innerHTML = items.map(reviewItemHTML).join("");
@@ -591,16 +615,16 @@
       : "";
     const addControl = item.kind === "receipt_line"
       ? ""
-      : `<label class="toggle-row compact">
+      : `<label class="check-row">
            <span><strong>Add to pantry</strong></span>
            <input type="checkbox" data-review-field="add" checked>
          </label>`;
     return `
-      <article class="review-item" data-review-item="${item.id}">
-        <header class="review-item-head">
+      <article class="card review-item" data-review-item="${item.id}">
+        <header class="card-head">
           <div>
-            <span class="label-tag">${king.escapeHTML(kindLabels[item.kind] || item.kind)}</span>
-            <h3>${king.escapeHTML(heading || `Review item #${item.id}`)}</h3>
+            <span class="eyebrow">${king.escapeHTML(kindLabels[item.kind] || item.kind)}</span>
+            <h3 class="card-title">${king.escapeHTML(heading || `Review item #${item.id}`)}</h3>
           </div>
           <div class="trust-flags" data-review-trust>
             ${confidenceBadge(item.nutrition_confidence, item.nutrition_source, item.nutrition_basis)}
@@ -617,7 +641,7 @@
           </div>
           <div class="field">
             <label for="review-qty-${item.id}">Qty</label>
-            <input id="review-qty-${item.id}" data-review-field="quantity" type="number"
+            <input id="review-qty-${item.id}" data-review-field="quantity" type="number" inputmode="decimal"
                    value="${king.escapeHTML(item.quantity || 1)}" min="0.000001" step="any">
           </div>
           <div class="field">
@@ -643,9 +667,8 @@
           <input id="review-attach-${item.id}" data-review-field="photo" type="file"
                  accept="image/jpeg,image/png,image/webp" capture="environment">
         </div>
-        <div class="review-item-actions">
-          ${addControl}
-          <span class="action-spacer"></span>
+        ${addControl}
+        <div class="card-foot">
           <button class="btn btn-ghost" type="button" data-review-action="dismiss">
             <i data-lucide="x"></i>Dismiss
           </button>
@@ -704,9 +727,9 @@
       const suggestions = result.suggestions || [];
       host.innerHTML = suggestions.length
         ? suggestions.map((suggestion, index) => `
-            <button class="review-suggestion" type="button" data-suggestion="${index}">
-              <span><strong>${king.escapeHTML(suggestion.display_name)}</strong>
-              <small>${king.escapeHTML(suggestion.ingredient_key)}</small></span>
+            <button class="list-row review-suggestion" type="button" data-suggestion="${index}">
+              <span class="pantry-main"><strong class="pantry-name">${king.escapeHTML(suggestion.display_name)}</strong>
+              <small class="pantry-fact">${king.escapeHTML(suggestion.ingredient_key)}</small></span>
               ${confidenceBadge(
                 suggestion.nutrition_confidence,
                 suggestion.nutrition_source,
@@ -714,7 +737,7 @@
               )}
             </button>
           `).join("")
-        : '<p class="dim">No nutrition match found.</p>';
+        : '<p class="dim">No nutrition match found. Try a shorter name.</p>';
       host.querySelectorAll("[data-suggestion]").forEach((button) => {
         button.addEventListener("click", () => {
           const selected = suggestions[Number(button.dataset.suggestion)];

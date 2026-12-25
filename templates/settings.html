@@ -1,43 +1,58 @@
 {% extends "_shell.html" %}
+{% from "_version.html" import asset, asset_version %}
 {% set active = "settings" %}
 {% block title %}Settings — KING{% endblock %}
 {% block content %}
+<div class="settings-page">
 <header class="page-head">
   <div>
     <h1 class="page-title">Settings</h1>
-    <p class="page-sub">Tune anything. Sections marked <span class="default-chip">default</span> haven't been customized yet.</p>
+    <p class="page-sub">Sections marked <span class="default-chip">default</span> have not been changed yet.</p>
   </div>
   <button class="btn" id="openAllBtn" type="button">Open all</button>
 </header>
 
+<fieldset class="card settings-theme">
+  <legend class="settings-theme-label">Theme</legend>
+  <div class="segmented">
+    <label><input type="radio" name="theme-settings" value="system" data-theme-choice="system"><span>System</span></label>
+    <label><input type="radio" name="theme-settings" value="light" data-theme-choice="light"><span>Light</span></label>
+    <label><input type="radio" name="theme-settings" value="dark" data-theme-choice="dark"><span>Dark</span></label>
+  </div>
+  <p class="hint">System follows the device.</p>
+</fieldset>
+
 <div class="settings-list" id="settingsList">
   {% for sec in [
-    {"id":"profile",   "label":"Body & Goals"},
+    {"id":"profile",   "label":"Body & goals"},
     {"id":"equipment", "label":"Equipment"},
-    {"id":"avoid",     "label":"Allergies & Dislikes"},
+    {"id":"avoid",     "label":"Allergies & dislikes"},
     {"id":"favorites", "label":"Favorites"},
-    {"id":"timing",    "label":"Meal Timing"},
+    {"id":"timing",    "label":"Meal timing"},
     {"id":"rotation",  "label":"Rotation"},
     {"id":"shopping",  "label":"Shopping"},
     {"id":"scanning",  "label":"Scanning"},
     {"id":"translations","label":"Translations"},
-    {"id":"data",      "label":"Data & Backup"},
+    {"id":"data",      "label":"Data & backup"},
     {"id":"ai-providers","label":"AI providers"},
     {"id":"ai-activity", "label":"AI activity"}
   ] %}
-  <div class="settings-section" data-section="{{ sec.id }}">
-    <button class="settings-section-head" type="button" aria-expanded="false">
-      <span class="label">{{ sec.label }}</span>
-      <span class="meta">
-        <span class="default-chip" hidden>default</span>
-        <svg class="chevron" viewBox="0 0 24 24"><polyline points="9 6 15 12 9 18"/></svg>
-      </span>
-    </button>
-    <div class="settings-body" data-section-body="{{ sec.id }}">
-      <p class="dim" style="font-size: var(--fs-sm);">Loading…</p>
+  <section class="settings-section" data-section="{{ sec.id }}">
+    <h2 class="settings-section-title">
+      <button class="settings-section-head" type="button" aria-expanded="false" aria-controls="section-{{ sec.id }}">
+        <span class="label">{{ sec.label }}</span>
+        <span class="meta">
+          <span class="default-chip" hidden>default</span>
+          <svg class="chevron" viewBox="0 0 24 24" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
+        </span>
+      </button>
+    </h2>
+    <div class="settings-body" id="section-{{ sec.id }}" data-section-body="{{ sec.id }}">
+      <div class="skeleton-group"><span class="sr-only">Loading…</span><div class="skeleton skeleton-row" aria-hidden="true"></div></div>
     </div>
-  </div>
+  </section>
   {% endfor %}
 </div>
+</div>
 {% endblock %}
-{% block scripts %}<script src="/static/js/settings.js"></script>{% endblock %}
+{% block scripts %}<script src="{{ asset("js/settings.js") }}"></script>{% endblock %}

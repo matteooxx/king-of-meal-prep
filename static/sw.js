@@ -1,17 +1,13 @@
-const CACHE = "king-static-v19";
+const VERSION = "5.0.0";
+const CACHE = "king-static-" + VERSION;
+const V = "?v=" + VERSION;
 const ASSETS = [
-  "/static/css/app.css",
-  "/static/js/app.js",
-  "/static/js/shell.js",
-  "/static/js/feedback.js",
-  "/static/js/cook.js",
-  "/static/js/guided_cook.js",
-  "/static/js/shopping.js",
-  "/static/js/vendor/lucide.min.js",
-  "/static/fonts/ibm-plex-sans-var.woff2",
-  "/static/fonts/jetbrains-mono-var.woff2",
-  "/static/manifest.webmanifest",
-  "/favicon.svg",
+  "/static/css/app.css" + V, "/static/js/vendor/lucide-icons.min.js" + V,
+  "/static/js/app.js" + V, "/static/js/shell.js" + V, "/static/js/feedback.js" + V,
+  "/static/js/cook.js" + V, "/static/js/guided_cook.js" + V, "/static/js/shopping.js" + V,
+  "/static/manifest.webmanifest" + V,
+  "/static/fonts/nunito-latin-var.woff2",
+  "/static/icons/favicon.svg" + V,
 ];
 
 self.addEventListener("install", (event) => {

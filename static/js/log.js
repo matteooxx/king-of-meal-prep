@@ -13,8 +13,13 @@
     return d.toISOString().slice(0, 10);
   }
 
+  const SLOT_ORDER = ["breakfast", "lunch", "dinner", "snack"];
+  const SLOT_LABELS = { breakfast: "Breakfast", lunch: "Lunch", dinner: "Dinner", snack: "Snack" };
+  const longDate = (iso) => new Date(iso + "T00:00:00Z").toLocaleDateString("en-IE", {
+    weekday: "long", day: "numeric", month: "long", timeZone: "UTC",
+  });
+
   async function load() {
-    $("logTitle").textContent = currentDate === king.isoToday() ? "Today" : currentDate;
     try {
       const d = await king.fetchJSON(`/api/log/${currentDate}`);
       render(d);
@@ -25,31 +30,36 @@
 
   function render(d) {
     currentLog = d;
-    $("logSub").textContent = d.date + (d.is_training_day ? " · training day" : " · rest day");
+    $("logSub").textContent = longDate(d.date) + (d.is_training_day ? " · training day" : " · rest day");
     document.querySelector('input[name="train"][value="0"]').checked = !d.is_training_day;
     document.querySelector('input[name="train"][value="1"]').checked = !!d.is_training_day;
 
-    // Macro rings
-    const macros = [
-      { key: "kcal",      label: "kcal",    color: "var(--macro-kcal)" },
-      { key: "protein_g", label: "protein", color: "var(--macro-protein)" },
-      { key: "carbs_g",   label: "carbs",   color: "var(--macro-carbs)" },
-      { key: "fat_g",     label: "fat",     color: "var(--macro-fat)" },
-    ];
-    // Compute "all 4 on target" so we can flag the day with a tiny celebration.
-    const allOn = macros.every(m => {
-      const cur = d.totals[m.key] || 0, tgt = d.target[m.key] || 1;
-      const pct = (cur / tgt) * 100;
+    // The rings are Today's: one helper draws all four.
+    const t = d.totals || {};
+    const g = d.target || {};
+    // "Day on target" when all four sit within 10 % of their targets.
+    const allOn = ["kcal", "protein_g", "carbs_g", "fat_g"].every(key => {
+      const pct = ((t[key] || 0) / (g[key] || 1)) * 100;
       return pct >= 90 && pct <= 110;
     });
-    $("macroRings").innerHTML = macros.map(m => ringHTML(m, d.totals[m.key], d.target[m.key])).join("")
-      + (allOn ? `<div class="day-on-target" role="status">✓ Day on target</div>` : "");
+    $("macroRings").innerHTML =
+      king.ringHTML({ label: "Calories", value: t.kcal, target: g.kcal, unit: "kcal", size: "kcal", colorVar: "--accent" }) +
+      `<div class="macro-rings">
+        ${king.ringHTML({ label: "Protein", value: t.protein_g, target: g.protein_g, unit: "g", size: "macro", colorVar: "--c-p" })}
+        ${king.ringHTML({ label: "Carbs", value: t.carbs_g, target: g.carbs_g, unit: "g", size: "macro", colorVar: "--c-c" })}
+        ${king.ringHTML({ label: "Fat", value: t.fat_g, target: g.fat_g, unit: "g", size: "macro", colorVar: "--c-f" })}
+      </div>` +
+      (allOn ? `<p class="log-status" role="status"><i data-lucide="check"></i>Day on target</p>` : "");
 
     // Planned
     if (!d.planned.length) {
-      $("plannedList").innerHTML = `<p class="dim" style="padding: var(--sp-3);">No planned meals for ${d.date}.</p>`;
+      $("plannedList").innerHTML = king.emptyStateHTML({
+        art: "plate", title: "Nothing planned",
+        text: `No meals are planned for ${longDate(d.date)}.`,
+        actionHTML: '<a class="btn" href="/week">Plan a meal</a>',
+      });
     } else {
-      $("plannedList").innerHTML = d.planned.map(plannedRow).join("");
+      $("plannedList").innerHTML = [...d.planned].sort((a, b) => (SLOT_ORDER.indexOf(a.slot) + 1 || 9) - (SLOT_ORDER.indexOf(b.slot) + 1 || 9)).map(plannedRow).join("");
       $("plannedList").querySelectorAll("[data-cook]").forEach(b =>
         b.addEventListener("click", () => cookSlot(b.dataset.cook))
       );
@@ -57,7 +67,9 @@
 
     // Ad-hoc
     if (!d.ad_hoc.length) {
-      $("adHocList").innerHTML = `<p class="dim" style="padding: var(--sp-3);">No foods logged.</p>`;
+      $("adHocList").innerHTML = king.emptyStateHTML({
+        art: "list", title: "No foods logged", text: "Log what you eat outside the plan.",
+      });
     } else {
       $("adHocList").innerHTML = d.ad_hoc.map(adHocRow).join("");
       $("adHocList").querySelectorAll("[data-del]").forEach(b =>
@@ -66,53 +78,31 @@
     }
   }
 
-  function ringHTML(m, current, target) {
-    // Four states (was binary): under / on-target ±10% / warn 10-30% over /
-    // urgent 30%+ over. The on-target state shows a small ✓ inside the ring
-    // so hitting a goal feels distinguishable from "almost there".
-    current = current || 0; target = target || 1;
-    const pct = (current / target) * 100;
-    const r = 36, c = 2 * Math.PI * r;
-    const dash = (Math.min(100, pct) / 100) * c;
-    let cls = "macro-ring";
-    let stroke = m.color;
-    if (pct >= 90 && pct <= 110)        cls += " on-target";
-    else if (pct > 110 && pct <= 130) { cls += " warn";    stroke = "var(--warn)"; }
-    else if (pct > 130)               { cls += " over";    stroke = "var(--urgent)"; }
-    else                                cls += " under";
-    const checkmark = (pct >= 90 && pct <= 110)
-      ? `<text x="40" y="60" text-anchor="middle" font-size="11" fill="var(--accent)">✓</text>`
-      : "";
-    return `<div class="${cls}">
-      <svg viewBox="0 0 80 80">
-        <circle class="ring-track" cx="40" cy="40" r="${r}"></circle>
-        <circle class="ring-fill" cx="40" cy="40" r="${r}" style="stroke:${stroke}; stroke-dasharray:${c}; stroke-dashoffset:${c-dash}; transform: rotate(-90deg); transform-origin: center;"></circle>
-        <text x="40" y="44" text-anchor="middle" class="num" font-size="14" fill="currentColor">${Math.round(current)}</text>
-        ${checkmark}
-      </svg>
-      <span class="ring-label">${m.label}</span>
-      <span class="num dim" style="font-size: var(--fs-xxs);">${Math.round(current)}/${Math.round(target)}</span>
-    </div>`;
-  }
-
   function plannedRow(p) {
+    const servings = Number(p.servings || 1);
     const action = p.status === "cooked"
-      ? `<span class="dim" style="font-size: var(--fs-xxs);">cooked</span>`
-      : `<button class="btn" data-cook="${p.slot}" type="button"><i data-lucide="${Number(p.prepared_portions || 0) >= Number(p.servings || 1) ? "package-check" : "cooking-pot"}"></i>Complete</button>`;
-    const name = p.name || `<span class="dim">— no recipe —</span>`;
-    return `<div class="recipe-row">
-      <div>
-        <div class="recipe-row-title"><span class="eyebrow" style="margin-right: 8px;">${p.slot}</span> ${king.escapeHTML(p.name||"—")}</div>
-        <div class="recipe-row-stats num"><span>${p.kcal ? Math.round(p.kcal * Number(p.servings || 1)) : "—"} kcal · ${p.protein_g ? Math.round(p.protein_g * Number(p.servings || 1)) : "—"}g P · ${king.formatNumber(p.servings || 1)} portion${Number(p.servings || 1) === 1 ? "" : "s"}</span><span>${action}</span></div>
+      ? `<span class="chip done"><i data-lucide="check"></i>${p.cook_mode === "prepared" ? "Prepared" : "Cooked"}</span>`
+      : `<button class="btn" data-cook="${p.slot}" type="button"><i data-lucide="${Number(p.prepared_portions || 0) >= servings ? "package-check" : "cooking-pot"}"></i>Complete</button>`;
+    const facts = [
+      p.kcal ? `${Math.round(p.kcal * servings)} kcal` : null,
+      p.protein_g ? `${Math.round(p.protein_g * servings)} g protein` : null,
+      `${king.formatNumber(p.servings || 1)}\u00A0portion${servings === 1 ? "" : "s"}`,
+    ].filter(Boolean).map(f => `<span>${f}</span>`).join(" ");
+    return `<div class="list-row log-row m-${p.slot}">
+      <div class="log-row-main">
+        <span class="log-row-slot">${SLOT_LABELS[p.slot] || king.escapeHTML(p.slot)}</span>
+        <strong class="log-row-name">${king.escapeHTML(p.name || "—")}</strong>
+        <span class="log-row-facts num">${facts}</span>
       </div>
+      ${action}
     </div>`;
   }
 
   function adHocRow(a) {
     const m = [
       a.est_kcal ? `${Math.round(a.est_kcal)} kcal` : null,
-      a.est_protein_g ? `${Math.round(a.est_protein_g)}g P` : null,
-    ].filter(Boolean).join(" · ");
+      a.est_protein_g ? `${Math.round(a.est_protein_g)} g protein` : null,
+    ].filter(Boolean);
     const amount = a.food_quantity != null
       ? `${king.formatNumber(a.food_quantity)} ${king.escapeHTML(a.food_unit || "")}`
       : null;
@@ -122,11 +112,13 @@
       user: "Manual",
     }[a.nutrition_source] || null;
     const ts = (a.logged_at || "").slice(11, 16);
-    return `<div class="recipe-row">
-      <div>
-        <div class="recipe-row-title"><span class="eyebrow" style="margin-right: 8px;">${ts}</span>${king.escapeHTML(a.free_text || "—")}</div>
-        <div class="recipe-row-stats num"><span>${[amount, m || "no macros", source].filter(Boolean).join(" · ")}</span><span><button class="icon-btn" data-del="${a.id}" type="button" aria-label="Delete entry" title="Delete entry"><i data-lucide="trash-2"></i></button></span></div>
+    return `<div class="list-row log-row">
+      <div class="log-row-main">
+        ${ts ? `<span class="log-row-slot num">${ts}</span>` : ""}
+        <strong class="log-row-name">${king.escapeHTML(a.free_text || "—")}</strong>
+        <span class="log-row-facts num">${[amount, ...(m.length ? m : ["no macros"]), source].filter(Boolean).map(f => `<span>${f}</span>`).join(" ")}</span>
       </div>
+      <button class="icon-btn" data-del="${a.id}" type="button" aria-label="Delete entry" title="Delete entry"><i data-lucide="trash-2"></i></button>
     </div>`;
   }
 

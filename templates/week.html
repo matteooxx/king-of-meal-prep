@@ -1,25 +1,28 @@
 {% extends "_shell.html" %}
+{% from "_version.html" import asset, asset_version %}
 {% set active = "week" %}
 {% block title %}Week — KING{% endblock %}
+{% block body_class %}has-action{% endblock %}
 {% block content %}
+<div class="week-page">
 <header class="page-head">
   <div>
     <h1 class="page-title">Week</h1>
-    <p class="page-sub" id="weekSub">Loading…</p>
+    <p class="page-sub" id="weekSub"><span class="sr-only">Loading…</span>&nbsp;</p>
   </div>
   <div class="page-head-actions">
-    <a class="btn btn-ghost" href="/today"><i data-lucide="arrow-left"></i>Today</a>
     <button class="icon-btn" id="prevWeekBtn" aria-label="Previous week"><i data-lucide="chevron-left"></i></button>
     <button class="btn" id="todayBtn">This week</button>
     <button class="icon-btn" id="nextWeekBtn" aria-label="Next week"><i data-lucide="chevron-right"></i></button>
-    <button class="btn btn-primary" id="planWeekBtn"><i data-lucide="wand-sparkles"></i>Review proposal</button>
+    <button class="action-fab" id="planWeekBtn"><i data-lucide="wand-sparkles"></i>Review proposal</button>
   </div>
 </header>
 
-<div id="weekRoot"><p class="dim">Loading…</p></div>
+<div id="weekRoot"><div class="skeleton-group"><span class="sr-only">Loading…</span><div class="skeleton skeleton-row" aria-hidden="true"></div><div class="skeleton skeleton-tile" aria-hidden="true"></div><div class="skeleton skeleton-card" aria-hidden="true"></div></div></div>
+</div>
 
 <div class="modal" id="cellActionModal" hidden role="dialog" aria-modal="true" aria-labelledby="cellActionTitle">
-  <div class="modal-card compact-modal">
+  <div class="modal-card">
     <div class="modal-head">
       <h2 id="cellActionTitle">Meal slot</h2>
       <button class="icon-btn modal-x" id="cellActionClose" type="button" aria-label="Close"><i data-lucide="x"></i></button>
@@ -28,7 +31,7 @@
     <div class="field servings-edit" id="cellServingsField">
       <label for="cellServings">Portions for this meal</label>
       <div class="inline-control">
-        <input id="cellServings" type="number" min="0.1" max="99" step="0.5">
+        <input id="cellServings" type="number" inputmode="decimal" min="0.1" max="99" step="0.5">
         <button class="btn" id="cellSaveServingsBtn" type="button">Update</button>
       </div>
     </div>
@@ -49,14 +52,16 @@
       <h2 id="recipePickerTitle">Choose recipe</h2>
       <button class="icon-btn modal-x" id="recipePickerClose" type="button" aria-label="Close"><i data-lucide="x"></i></button>
     </div>
-    <label for="recipePickerSearch">Search</label>
-    <input id="recipePickerSearch" type="search" autocomplete="off">
+    <div class="field">
+      <label for="recipePickerSearch">Search</label>
+      <input id="recipePickerSearch" type="search" autocomplete="off">
+    </div>
     <div class="recipe-picker-list" id="recipePickerList"></div>
   </div>
 </div>
 
 <div class="modal" id="swapModal" hidden role="dialog" aria-modal="true" aria-labelledby="swapTitle">
-  <div class="modal-card compact-modal">
+  <div class="modal-card">
     <div class="modal-head">
       <h2 id="swapTitle">Swap</h2>
       <button class="icon-btn modal-x" id="swapClose" type="button" aria-label="Close"><i data-lucide="x"></i></button>
@@ -75,11 +80,13 @@
     <p id="weekProposalSummary"></p>
     <p class="hint" id="weekProposalConflicts"></p>
     <div id="weekProposalPicks"></div>
-    <div class="page-head-actions" style="justify-content:flex-end; margin-top:var(--sp-4);">
-      <button class="btn btn-ghost" id="weekProposalCancel" type="button">Cancel</button>
-      <button class="btn btn-primary" id="weekProposalConfirm" type="button">Save proposal</button>
+    <div class="modal-foot">
+      <div class="modal-actions">
+        <button class="btn" id="weekProposalCancel" type="button">Cancel</button>
+        <button class="btn btn-primary" id="weekProposalConfirm" type="button">Save proposal</button>
+      </div>
     </div>
   </div>
 </div>
 {% endblock %}
-{% block scripts %}<script src="/static/js/week.js"></script>{% endblock %}
+{% block scripts %}<script src="{{ asset("js/week.js") }}"></script>{% endblock %}

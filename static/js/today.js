@@ -6,6 +6,7 @@
 
   const SLOTS = ["breakfast", "lunch", "dinner", "snack"];
   const SLOT_LABELS = { breakfast: "Breakfast", lunch: "Lunch", dinner: "Dinner", snack: "Snack" };
+  const SLOT_ICONS = { breakfast: "coffee", lunch: "soup", dinner: "moon", snack: "apple" };
   const DAY_NAMES = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 
   let currentDate = king.isoToday();
@@ -17,18 +18,17 @@
   // with a 3-step what-to-do-next panel until they're set up.
   function renderMomentum() {
     const root = $("todayRoot");
-    root.innerHTML = `
-      <section class="momentum">
-        <p class="section-eyebrow">Get started</p>
-        <hr class="hr-dotted">
-        <p class="dim" style="margin-bottom: var(--sp-4);">You're set up but the planner needs a few recipes before it can help. Here's the fastest path:</p>
-        <ol class="momentum-steps">
+    root.innerHTML = `<section class="momentum">` + king.emptyStateHTML({
+      art: "plate",
+      title: "Let's set up your first week",
+      text: "You're set up but the planner needs a few recipes before it can help. Here's the fastest path:",
+      actionHTML: `<ol class="momentum-steps">
           <li>
             <div class="momentum-num num">1</div>
             <div class="momentum-body">
               <strong>Add 5–10 recipes.</strong>
               <p class="dim">Paste a URL — recipe-scrapers handles ~500 cooking sites. Or type one in, or paste its text.<span id="momentumAI"></span></p>
-              <div class="page-head-actions" style="margin-top: var(--sp-2);">
+              <div class="page-head-actions">
                 <a class="btn btn-primary" href="/recipes">+ Add recipes</a>
               </div>
             </div>
@@ -47,8 +47,8 @@
               <p class="dim">Tap-to-cook deducts the pantry and counts toward your daily macros.</p>
             </div>
           </li>
-        </ol>
-      </section>`;
+        </ol>`,
+    }) + `</section>`;
     offerGeneration();
   }
 
@@ -69,18 +69,29 @@
       const d = king.addDays(monday, i);
       const isToday = d === today;
       const isCurrent = d === currentDate;
-      const cls = ["day-pill"];
-      if (isToday) cls.push("today");
-      if (isCurrent) cls.push("active");
-      items.push(`<button type="button" class="${cls.join(' ')}" data-day="${d}">
+      const label = new Date(d + "T00:00:00Z").toLocaleDateString("en-IE", {
+        weekday: "long", day: "numeric", month: "long", timeZone: "UTC",
+      });
+      items.push(`<button type="button" class="day-pill" data-day="${d}" aria-pressed="${isCurrent}"${isToday ? ' aria-current="date"' : ""} aria-label="${label}${isToday ? " (today)" : ""}">
         <span class="day-name">${DAY_NAMES[i]}</span>
         <span class="day-num num">${d.slice(8)}</span>
+        <span class="day-dot" aria-hidden="true"></span>
       </button>`);
     }
-    $("dayRibbon").innerHTML = items.join("");
-    $("dayRibbon").querySelectorAll(".day-pill").forEach(b =>
+    const strip = $("dayRibbon");
+    // The strip is drawn again on every pick: keep the keyboard on the same day.
+    const focused = document.activeElement && strip.contains(document.activeElement)
+      ? document.activeElement.dataset.day : null;
+    strip.innerHTML = items.join("");
+    if (focused) strip.querySelector(`[data-day="${focused}"]`)?.focus();
+    strip.querySelectorAll(".day-pill").forEach(b =>
       b.addEventListener("click", () => { currentDate = b.dataset.day; load(); })
     );
+    // A narrow strip scrolls sideways: bring the viewed day into view.
+    const on = strip.querySelector('[aria-pressed="true"]');
+    if (on && strip.scrollWidth > strip.clientWidth) {
+      strip.scrollLeft = on.offsetLeft - (strip.clientWidth - on.offsetWidth) / 2;
+    }
   }
 
   // ---- main load ----
@@ -124,62 +135,73 @@
     }
     $("todayTitle").textContent = label;
     $("todaySub").textContent =
-      `${d.date}` +
-      (d.is_training_day ? " · training day" : " · rest day");
+      new Date(d.date + "T00:00:00Z").toLocaleDateString("en-IE", {
+        weekday: "long", day: "numeric", month: "long", timeZone: "UTC",
+      }) + (d.is_training_day ? " · training day" : " · rest day");
 
-    // Build the four slot cards, full-width, tap-to-cook.
+    // The four meal tiles, then the day's rings and the quiet actions.
     const slotsHTML = SLOTS.map(slot => {
       const p = (d.planned || []).find(x => x.slot === slot);
       return slotCardHTML(slot, p, d.date);
     }).join("");
 
-    // Daily macro mini-strip below the slots
-    const macros = ["kcal", "protein_g", "carbs_g", "fat_g"];
-    const macroLabels = { kcal: "kcal", protein_g: "P", carbs_g: "C", fat_g: "F" };
-    const macroStrip = `
-      <div class="day-macro-strip">
-        ${macros.map(k => {
-          const cur = Math.round(d.totals[k] || 0);
-          const tgt = Math.round(d.target[k] || 0);
-          const pct = tgt ? Math.round((cur / tgt) * 100) : 0;
-          const cls = pct >= 90 && pct <= 110 ? "on" : pct > 130 ? "over" : pct > 110 ? "warn" : "under";
-          return `<div class="day-macro ${cls}">
-            <span class="num">${cur}<span class="dim">/${tgt}</span></span>
-            <span class="dim">${macroLabels[k]}</span>
-          </div>`;
-        }).join("")}
-      </div>`;
+    const t = d.totals || {};
+    const g = d.target || {};
+    const rings = `
+      <section class="today-nutri" aria-labelledby="todayNutriTitle">
+        <h2 id="todayNutriTitle">Nutrition today</h2>
+        ${king.ringHTML({ label: "Calories", value: t.kcal, target: g.kcal, unit: "kcal", size: "kcal", colorVar: "--accent" })}
+        <div class="macro-rings">
+          ${king.ringHTML({ label: "Protein", value: t.protein_g, target: g.protein_g, unit: "g", size: "macro", colorVar: "--c-p" })}
+          ${king.ringHTML({ label: "Carbs", value: t.carbs_g, target: g.carbs_g, unit: "g", size: "macro", colorVar: "--c-c" })}
+          ${king.ringHTML({ label: "Fat", value: t.fat_g, target: g.fat_g, unit: "g", size: "macro", colorVar: "--c-f" })}
+        </div>
+      </section>`;
 
     $("todayRoot").innerHTML = `
-      <section class="day-slots">${slotsHTML}</section>
-      ${macroStrip}
-      <div class="page-head-actions" style="justify-content: space-between; margin-top: var(--sp-5);">
+      <section class="today-meals" aria-label="Meals">${slotsHTML}</section>
+      ${rings}
+      <div class="today-quiet">
         <a class="btn btn-ghost" href="/log">See full log</a>
-        <button class="btn" id="trainingToggleBtn" type="button">${d.is_training_day ? "✓ Training day" : "Mark training day"}</button>
+        <button class="switch" id="trainingToggleBtn" type="button" role="switch" aria-checked="${d.is_training_day ? "true" : "false"}"><span class="tk"></span>Training day</button>
       </div>`;
     wireSlotActions();
-    $("trainingToggleBtn").addEventListener("click", () => toggleTraining(!d.is_training_day));
+    $("trainingToggleBtn").addEventListener("click", (e) => {
+      const next = e.currentTarget.getAttribute("aria-checked") !== "true";
+      e.currentTarget.setAttribute("aria-checked", String(next));
+      toggleTraining(next);
+    });
   }
 
   function slotCardHTML(slot, p, date) {
+    const icon = SLOT_ICONS[slot];
+    const slotChip = `<span class="chip"><i data-lucide="${icon}"></i>${SLOT_LABELS[slot]}</span>`;
     if (!p || !p.recipe_id) {
       // Empty slot — link to /week to plan it
-      return `<article class="day-slot empty">
-        <header><span class="slot-label">${SLOT_LABELS[slot]}</span></header>
-        <p class="dim" style="font-size: var(--fs-sm);">Nothing planned.</p>
-        <a class="btn btn-ghost" href="/week" style="align-self: flex-start;">Plan a meal</a>
+      return `<article class="meal-tile meal-empty m-${slot}">
+        <div class="meal-pic" aria-hidden="true"><i data-lucide="${icon}"></i></div>
+        <div class="meal-body">
+          <div class="meal-row">${slotChip}</div>
+          <h3 class="meal-name">Nothing planned</h3>
+        </div>
+        <div class="meal-acts"><a class="btn btn-primary" href="/week">Plan a meal</a></div>
       </article>`;
     }
     const cooked = p.status === "cooked";
     const skipped = p.status === "skipped";
-    const stats = [
-      p.kcal ? `${Math.round(p.kcal * Number(p.servings || 1))} kcal` : null,
-      p.protein_g ? `${Math.round(p.protein_g * Number(p.servings || 1))}g P` : null,
-      p.servings ? `${king.formatNumber(p.servings)} portion${Number(p.servings) === 1 ? "" : "s"}` : null,
-    ].filter(Boolean).join(" · ");
+    const servings = Number(p.servings || 1);
+    const facts = [
+      p.kcal ? `<span><b>${Math.round(p.kcal * servings)}</b> kcal</span>` : null,
+      p.protein_g ? `<span><b>${Math.round(p.protein_g * servings)}</b> g protein</span>` : null,
+      p.servings ? `<span>${king.formatNumber(p.servings)} portion${servings === 1 ? "" : "s"}</span>` : null,
+    ].filter(Boolean).join("");
     const prepared = Number(p.prepared_portions || 0);
-    const preparedBadge = prepared > 0
-      ? `<span class="prepared-chip"><i data-lucide="package-check"></i>${king.formatNumber(prepared)} ready</span>`
+    const status = cooked
+      ? `<span class="chip done"><i data-lucide="check"></i>${p.cook_mode === "prepared" ? "Prepared" : "Cooked"}</span>`
+      : skipped
+      ? '<span class="chip skipped">Skipped</span>'
+      : prepared > 0
+      ? `<span class="chip done"><i data-lucide="package-check"></i>${king.formatNumber(prepared)} ready</span>`
       : "";
     const action = cooked
       ? `<button class="btn btn-ghost slot-undo" data-slot="${slot}" data-date="${date}" type="button"><i data-lucide="undo-2"></i>Undo</button>`
@@ -194,17 +216,17 @@
           <i data-lucide="${prepared >= Number(p.servings || 1) ? "package-check" : "cooking-pot"}"></i>
           ${prepared >= Number(p.servings || 1) ? "Use prepared" : "Cook meal"}
         </button>`;
-    const cls = "day-slot" + (cooked ? " cooked" : "") + (skipped ? " skipped" : "");
+    const cls = "meal-tile m-" + slot + (cooked ? " is-cooked" : "") + (skipped ? " is-skipped" : "");
     return `<article class="${cls}">
-      <header>
-        <span class="slot-label">${SLOT_LABELS[slot]}</span>
-        ${cooked ? `<span class="slot-status">${p.cook_mode === "prepared" ? "prepared" : "cooked"}</span>` : skipped ? '<span class="slot-status">skipped</span>' : preparedBadge}
-      </header>
-      <a href="/recipes/${p.recipe_id}" class="slot-name">${king.escapeHTML(p.name || '—')}</a>
-      <p class="slot-stats num dim">${king.escapeHTML(stats)}</p>
-      <div class="slot-actions">
+      <div class="meal-pic" aria-hidden="true"><i data-lucide="${icon}"></i></div>
+      <div class="meal-body">
+        <div class="meal-row">${slotChip}${status}</div>
+        <h3 class="meal-name"><a href="/recipes/${p.recipe_id}" class="slot-name">${king.escapeHTML(p.name || '—')}</a></h3>
+        <div class="meal-facts num">${facts}</div>
+      </div>
+      <div class="meal-acts${cooked || skipped ? " is-quiet" : ""}">
         ${action}
-        ${!cooked && !skipped ? `<button class="btn btn-ghost slot-skip" data-slot="${slot}" data-date="${date}" type="button"><i data-lucide="forward"></i>Skip</button>` : ''}
+        ${!cooked && !skipped ? `<button class="btn slot-skip" data-slot="${slot}" data-date="${date}" type="button"><i data-lucide="forward"></i>Skip</button>` : ''}
       </div>
     </article>`;
   }
@@ -280,7 +302,10 @@
         }
       }
       load();
-    } catch (e) { king.toast(e.message, "error"); }
+    } catch (e) {
+      $("trainingToggleBtn")?.setAttribute("aria-checked", String(!on));
+      king.toast(e.message, "error");
+    }
   }
 
   // ---- plan-week preview (D5) ----

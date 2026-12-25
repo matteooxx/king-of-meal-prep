@@ -3,6 +3,129 @@
 All notable changes are documented here. The project follows semantic
 versioning from the first public release.
 
+## 5.0.0 - 2026-12-25
+
+A new look for every page, with no change to the data, the schema or the
+API.
+
+### Changed
+
+- **New look.** Every page is redrawn in one palette with a light and a dark
+  theme, one typeface (Nunito, bundled in the app), larger touch targets and
+  rounded cards. Body text is 16 px and captions are 14 px (the labels under
+  the navigation icons are 13 px).
+- **One navigation at every size.** Five destinations (Today, Week, Recipes,
+  Pantry, Shop) sit in a bar at the bottom on phones, a rail from 760 px and
+  a sidebar from 1200 px. The sidebar also lists Log, Scan, Prepared portions
+  and Settings.
+- **The theme follows the device.** With no choice made, the page is light or
+  dark as the device is. Light or Dark is chosen in the More panel or at the
+  top of Settings and kept in the browser under a new key
+  (`king-theme-choice`); System removes it. The first-run setup page follows
+  the same rule. The browser's address-bar colour matches the page in each
+  case. 4.3.0 showed the dark theme unless told otherwise.
+- **The More panel replaces the side drawer.** It holds Log, Scan, Prepared
+  portions, All settings, the theme choice and the connection state. It
+  keeps focus inside while open and closes with Close, Escape or a tap
+  outside. The drawer's "Today's macros" strip is gone; Today shows the
+  figures.
+- **Week is in the bar on phones** (4.3.0 showed it only on wider screens).
+  Under 1024 px the page is a strip of seven day links, a week total and one
+  card per day; each link scrolls to its day with room above it. The
+  seven-by-four grid starts at 1024 px (4.3.0: above 760 px).
+- **Scan is a button on the Pantry page at every size** (4.3.0: wider screens
+  only) and a link in the More panel and the sidebar.
+- **Log is out of the bar.** It is reached from the More panel and the
+  sidebar, and Today is the highlighted destination while you are on it.
+  The page is titled "Log" whatever the day (4.3.0: "Today" or the date,
+  the same title as the Today page); the day stays in the line under it.
+- **Today no longer has a "See week" button** and Week no longer has a
+  "Today" link back; the bar and the rail do that.
+- **Dialogs open on the first visible field**, else the first button other
+  than Close, else Close (4.3.0 focused the first focusable element, which
+  could be a hidden field). Escape, Close and a tap outside close a dialog
+  and return focus to what opened it, as before; the two dialogs of the
+  Recipes page gain a Close button. A dialog has a head and a foot that stay
+  in view while its content scrolls, with Cancel and the main action at the
+  foot. Under 760 px a dialog is a sheet from the bottom; from 760 px it is
+  a centred card.
+- **The wake button on the cooking page** always shows its label, on every
+  width. Its words: "Screen awake", "Allow sleep" and, when the browser has
+  no wake lock or the request failed, "Screen may turn off" (4.3.0 said
+  "Wake Lock unavailable" or "Keep screen awake", and hid the label at 820 px
+  and below). The wake logic is unchanged.
+- **Ingredients on the cooking page open from 760 px** (4.3.0: above 820 px)
+  and are a left column from 1024 px.
+- **Nutrition source badges explain themselves on touch.** On a touch
+  device a tap on a badge of the recipe page shows its explanation in a
+  toast, as a tap on an Italian name already did; the tap target is 44 px.
+- **Every number field asks for the numeric keypad** (`inputmode` whole or
+  decimal).
+- **The recipe page puts its actions first.** Start cooking and Plan a meal
+  follow the title and the facts and stay fixed above the bar on phones
+  (4.3.0: at the end of the page); Use prepared moved into the prepared
+  portions banner; Favorite, Edit and Archive stay in the head.
+- **First-run setup.** A refused step now marks each field it names with a
+  message next to it and puts focus on the first one; one plain message at
+  the top replaces the earlier one on a new try. The review step shows the
+  labels you picked, not the stored keys.
+- **The page head no longer moves while data loads.** The title block keeps
+  its width, so a subtitle that arrives late does not push the head's
+  buttons or the page down.
+- **Icons: 68, not the whole library.** Pages load a 16 KB file with the 68
+  icons they draw (4.3.0 loaded all of Lucide, 357,796 bytes). The new app
+  icon and the manifest colours follow the new look.
+
+### Fixed
+
+- **Backup buttons stayed disabled after one use.** In Settings > Backup,
+  "Create backup" and "Validate" stayed disabled after one run until the
+  page was reloaded: the handler read its button after the first `await`,
+  where it was no longer available. This was so in 4.3.0 too.
+
+### Upgrade, what you will notice
+
+- The theme follows the device. A Light or Dark choice made in 4.x is not
+  carried over; choose again in the More panel or in Settings.
+- The first load after the update fetches the new files: every `/static/`
+  URL now carries the release (`?v=5.0.0`), and the font file has a new name.
+- The old service worker. The worker file changes with the release and its
+  cache is named after it (`king-static-5.0.0`; 4.3.0 used `king-static-v19`).
+  When a browser installs the new worker it takes over at once and, on
+  activating, deletes every cache with another name, which removes the 4.x
+  one. Pages register it only over HTTPS or on localhost.
+- iPhones and iPads below iOS 17.5 get the light theme only (the dark theme
+  needs the CSS `light-dark()` function, which Safari has from 17.5).
+- No data, schema or API change. The schema stays 10: no migration, so
+  rolling back is the 4.3.0 image.
+
+### Developers
+
+- The version lives in `templates/_version.html` and on line 1 of
+  `static/sw.js`; a test keeps the two equal, and a release edits both.
+- Every `/static/` URL in a template goes through the `asset()` macro and
+  carries `?v=<version>`. The font is the exception: a changed font ships
+  under a new file name.
+- The stylesheet is one file in four cascade layers (design values first,
+  then `base`, `components` and `pages`); colours are written once with
+  `light-dark()`.
+  `scripts/build-icon-subset.sh` rebuilds the icon file from
+  `static/js/vendor/lucide-icons.txt`.
+
+### Performance
+
+Measured in Chromium on a 390x844 phone viewport with the network and the
+processor slowed, three runs per page, the median of the three.
+
+- Largest contentful paint: 1.5 to 2.1 s on every page.
+- Layout shift: 0.00 to 0.05.
+- Interaction delay: 16 to 24 ms. The recipe form and the first-run setup
+  page have no interaction figure.
+- Static bytes a page loads: 229 to 298 KB, against 557 to 624 KB at 4.3.0.
+  The scan page loads 632 KB against 960 KB. The first-run setup page loads
+  220 KB against 204 KB at 4.3.0: the one page that grew, because it now
+  uses the app's font and stylesheet.
+
 ## 4.3.0 - 2026-12-24
 
 ### Added

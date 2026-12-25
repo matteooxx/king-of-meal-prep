@@ -5,6 +5,7 @@
   const SLOT_LABELS = {
     breakfast: "Breakfast", lunch: "Lunch", dinner: "Dinner", snack: "Snack",
   };
+  const SLOT_ICONS = { breakfast: "coffee", lunch: "soup", dinner: "moon", snack: "apple" };
   const DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 
   let currentStart = null;
@@ -28,43 +29,73 @@
     }
   }
 
+  // One total against its target: a line of text and a bar; no target, no fill.
+  function barHTML(name, value, target, unit, known, count, tone) {
+    const has = (v) => v !== null && v !== undefined && Number.isFinite(Number(v));
+    const fmt = (v) => Number(v).toLocaleString("en-US", { maximumFractionDigits: 0 });
+    const goal = has(target) && Number(target) > 0;
+    const got = has(value) ? fmt(value) : "—";
+    let text = goal ? `${got} / ${fmt(target)} ${unit}` : `${got} ${unit} · No target`;
+    if (has(value) && known < count) text += ` (${known} of ${count} known)`;
+    const fill = goal && has(value)
+      ? `<i style="--v:${Math.round(Math.min(100, (Number(value) / Number(target)) * 100) * 10) / 10}%"></i>` : "";
+    return `<div class="week-bar"><span>${name} <span>${king.escapeHTML(text)}</span></span><div class="progress${tone}" aria-hidden="true">${fill}</div></div>`;
+  }
+
+  function barsHTML(t) {
+    t = t || {};
+    return `<div class="week-bars">${barHTML("Calories", t.kcal, t.target_kcal, "kcal", t.kcal_known, t.count, "")}` +
+      `${barHTML("Protein", t.protein_g, t.target_protein_g, "g", t.protein_known, t.count, " progress-p")}</div>`;
+  }
+
   function render(data) {
     const today = king.isoToday();
     const days = Array.from({ length: 7 }, (_, index) => king.addDays(data.start, index));
-    $("weekSub").textContent = `Week of ${data.start} to ${king.addDays(data.start, 6)}`;
+    const part = (iso, opts) => new Date(iso + "T00:00:00Z").toLocaleDateString("en-IE", { timeZone: "UTC", ...opts });
+    const end = king.addDays(data.start, 6);
+    const sameMonth = data.start.slice(0, 7) === end.slice(0, 7);
+    $("weekSub").textContent = sameMonth
+      ? `${part(data.start, { day: "numeric" })} \u2013 ${part(end, { day: "numeric", month: "long" })}`
+      : `${part(data.start, { day: "numeric", month: "long" })} \u2013 ${part(end, { day: "numeric", month: "long" })}`;
 
     const totals = data.totals || {};
-    const dayTotal = (day) => king.escapeHTML(king.nutritionTotalsText(totals.days?.[day]));
+    const dayLabel = (day) => new Date(day + "T00:00:00Z").toLocaleDateString("en-IE", {
+      weekday: "long", day: "numeric", month: "long", timeZone: "UTC",
+    });
 
-    let grid = `<div class="week-grid desktop-only"><div class="week-slot-head"></div>`;
+    const strip = `<nav class="week-strip" aria-label="Days of this week">${days.map((day, index) =>
+      `<a class="day-pill" href="#day-${day}"${day === today ? ' aria-current="date"' : ""} ` +
+      `aria-label="${dayLabel(day)}${day === today ? " (today)" : ""}">` +
+      `<span class="day-name">${DAYS[index]}</span><span class="day-num num">${day.slice(8)}</span>` +
+      '<span class="day-dot" aria-hidden="true"></span></a>').join("")}</nav>`;
+
+    const weekTotal = totals.week
+      ? `<section class="week-total card"><h2>Week total</h2>${barsHTML(totals.week)}</section>`
+      : "";
+
+    let grid = '<div class="week-grid"><div class="week-slot-head"></div>';
     days.forEach((day, index) => {
-      const current = day === today ? " today" : "";
-      grid += `<div class="week-day-head${current}">${DAYS[index]} ${day.slice(8)}</div>`;
+      grid += `<div class="week-day-head${day === today ? " today" : ""}"><span>${DAYS[index]}</span><b class="num">${day.slice(8)}</b></div>`;
     });
     SLOTS.forEach((slot) => {
-      grid += `<div class="week-slot-head">${SLOT_LABELS[slot]}</div>`;
+      grid += `<div class="week-slot-head m-${slot}"><i data-lucide="${SLOT_ICONS[slot]}"></i>${SLOT_LABELS[slot]}</div>`;
       days.forEach((day) => {
         grid += cellHTML(day, slot, data.plan[day]?.[slot] || null);
       });
     });
     grid += `<div class="week-slot-head">Total</div>${days.map((day) =>
-      `<div class="week-total-cell num">${dayTotal(day)}</div>`).join("")}`;
-    grid += "</div>";
+      `<div class="week-total-cell">${barsHTML(totals.days?.[day])}</div>`).join("")}</div>`;
 
-    const mobile = `<div class="week-day-list mobile-only">${days.map((day, index) => `
-      <section class="week-day-section${day === today ? " today" : ""}">
-        <h2>${DAYS[index]} <span class="num">${day.slice(8)}</span></h2>
-        <p class="week-total-line num">${dayTotal(day)}</p>
+    const list = `<div class="week-day-list">${days.map((day, index) => `
+      <section class="week-day-section card" id="day-${day}">
+        <h2>${DAYS[index]} <span class="num">${day.slice(8)}</span>${day === today ? '<span class="chip done">Today</span>' : ""}</h2>
         ${SLOTS.map((slot) => mobileCellHTML(
           day, slot, data.plan[day]?.[slot] || null
         )).join("")}
+        ${barsHTML(totals.days?.[day])}
       </section>`).join("")}</div>`;
 
-    const weekLine = totals.week
-      ? `<p class="week-total-line num"><strong>Week</strong> ${king.escapeHTML(king.nutritionTotalsText(totals.week))}</p>`
-      : "";
-
-    $("weekRoot").innerHTML = weekLine + grid + mobile;
+    $("weekRoot").innerHTML = strip + weekTotal + grid + list;
     $("weekRoot").querySelectorAll("[data-week-cell]").forEach((button) => {
       button.addEventListener("click", () => openActions(button));
     });
@@ -81,7 +112,7 @@
 
   function swapButtonHTML(date, slot, cell) {
     if (!swappable(date, cell)) return "";
-    return `<button type="button" class="week-swap-btn" data-week-swap ` +
+    return `<button type="button" class="btn week-swap-btn" data-week-swap ` +
       `data-date="${king.escapeHTML(date)}" data-slot="${king.escapeHTML(slot)}" ` +
       `aria-label="${king.escapeHTML(`Swap ${date} ${SLOT_LABELS[slot]}: ${cell.name || "recipe"}`)}">Swap</button>`;
   }
@@ -106,23 +137,22 @@
   function cellHTML(date, slot, cell) {
     const classes = [
       "week-cell",
-      !cell ? "empty" : "",
       cell?.status === "cooked" ? "cooked" : "",
       cell?.locked ? "locked" : "",
     ].filter(Boolean).join(" ");
     const swap = swapButtonHTML(date, slot, cell);
-    return `<div class="week-cell-wrap${swap ? " has-swap" : ""}"><button type="button" class="${classes}" ${cellAttrs(date, slot, cell)}
+    return `<div class="week-cell-wrap m-${slot}${cell ? "" : " meal-empty"}"><button type="button" class="${classes}" ${cellAttrs(date, slot, cell)}
       aria-label="${king.escapeHTML(`${date} ${SLOT_LABELS[slot]}: ${cell?.name || "empty"}`)}">
-      <span class="recipe-name">${king.escapeHTML(cell?.name || "Choose")}</span>
-      <span class="kcal">${king.escapeHTML(statusText(cell))}</span>
+      <span class="recipe-name">${king.escapeHTML(cell?.name || "Choose recipe")}</span>
+      ${cell ? `<span class="kcal">${king.escapeHTML(statusText(cell))}</span>` : ""}
     </button>${swap}</div>`;
   }
 
   function mobileCellHTML(date, slot, cell) {
-    return `<div class="week-mobile-row"><button type="button" class="week-mobile-cell" ${cellAttrs(date, slot, cell)}>
-      <span class="slot-label">${SLOT_LABELS[slot]}</span>
-      <span class="week-mobile-meal">${king.escapeHTML(cell?.name || "Choose recipe")}</span>
-      <span class="dim">${king.escapeHTML(statusText(cell))}</span>
+    return `<div class="week-mobile-row m-${slot}${cell ? "" : " meal-empty"}"><button type="button" class="week-mobile-cell" ${cellAttrs(date, slot, cell)}>
+      <span class="week-ico" aria-hidden="true"><i data-lucide="${SLOT_ICONS[slot]}"></i></span>
+      <span><small>${SLOT_LABELS[slot]}${cell ? ` · ${king.escapeHTML(statusText(cell))}` : ""}</small>
+      <span class="week-mobile-meal">${king.escapeHTML(cell?.name || "Choose recipe")}</span></span>
     </button>${swapButtonHTML(date, slot, cell)}</div>`;
   }
 

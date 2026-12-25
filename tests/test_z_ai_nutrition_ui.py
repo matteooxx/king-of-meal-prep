@@ -1142,7 +1142,7 @@ class StaticSourceTests(unittest.TestCase):
         self.assertIn('nutrition_pick: "Food table matching"', js)
 
     def test_the_service_worker_cache_is_bumped(self):
-        self.assertRegex(source("static/sw.js"), r'^const CACHE = "king-static-v19";')
+        self.assertRegex(source("static/sw.js"), r'^const VERSION = "5\.0\.0";\nconst CACHE = "king-static-" \+ VERSION;')
 
 
 if __name__ == "__main__":

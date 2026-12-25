@@ -990,7 +990,7 @@ Every test module also fences its own database (`tests/_db_guard.py`).
 Neither the guard nor the Makefile clears `GEMINI_API_KEY`: a test run with it exported
 could reach Google through background translations, so unset it first.
 
-Expected tail: `Ran 1620 tests`, `OK`, `API smoke test passed`, exit `0`.
+Expected tail: `Ran 1723 tests`, `OK`, `API smoke test passed`, exit `0`.
 `AI-HANDBOOK.md` records the two disposable container paths that validate a
 published snapshot.
 
@@ -1016,6 +1016,31 @@ the recognition inbox, Data & Backup settings, guided cooking, feedback, and
 both inventory cooking modes. Check timers, progress resume, Wake Lock
 fallback, console errors, horizontal overflow, focus behavior,
 fixed-navigation clearance, modal framing, and offline shopping state.
+
+### Front End
+
+The version lives in two places, `templates/_version.html` and line 1 of
+`static/sw.js`; a test keeps them equal and a release edits both. Templates
+ask for every `/static/` file through the `asset()` macro, so each URL
+carries `?v=<version>`; the font is the exception, because a changed font
+ships under a new file name.
+
+`static/css/app.css` is one file in four cascade layers, ordered by its
+`@layer` statement: the design values (custom properties:
+colours written once with `light-dark()`, the type scale as size,
+line-height and weight triplets, spacing, radii, motion and the safe-area
+values), `base` (the few element rules), `components` (shared classes such
+as `.btn`, `.modal`, `.field`, `.chip`) and `pages` (the rules of each
+page). The layout breakpoints are 760, 1024 and 1200 px, with the phone
+queries written at 759.98 px and 379.98 px. The theme follows the
+device; `data-theme` is set on `<html>` only when Light or Dark is chosen
+(stored under `king-theme-choice`). Icons come from a subset of Lucide
+rebuilt by `scripts/build-icon-subset.sh` from the names in
+`static/js/vendor/lucide-icons.txt`; the navigation icons are inline SVG
+symbols in `templates/_shell.html`.
+
+The browser checks used for release are not part of this repository and are
+not required to contribute; `make check` is the gate.
 
 ## 9. Docker Operation
 
@@ -1343,12 +1368,21 @@ detected item lines remains available for inspection or discard.
 
 ### The recipe page looks like the previous release after an update
 
-The service worker serves `/static/` from its cache first, so the first page
-load after a deploy can still run the previous release's JavaScript; the new
-worker then replaces the cache and a reload shows the new page. The 4.1.1
-edit form is harmless against a 4.2.0 server: its review may list
-AI-filled lines as not counted and ask for "Save with gaps", but the save
-is accepted and keeps those lines' AI values (Nutrition Provenance).
+Every `/static/` URL a page asks for ends in `?v=<version>`, and Flask serves
+the static files with `Cache-Control: no-cache` and an ETag, so a browser
+checks them again on each load. Open the page source and read the stylesheet
+URL. If it carries an older version, the HTML itself came from a cache (the
+browser's or a proxy's): reload the page and make sure the proxy does not
+cache pages. If it carries the current version and the page still looks old,
+a proxy in front of the app is serving `/static/` files without regard to
+the query string; fix that proxy.
+
+The service worker does not serve the pages' files: it is registered as
+`/static/sw.js` with no wider scope, so it controls no page (see Known
+Limits). The 4.1.1 edit form is harmless against a 4.2.0 server: its
+review may list AI-filled lines as not counted and ask for "Save with
+gaps", but the save is accepted and keeps those lines' AI values
+(Nutrition Provenance).
 
 ### Restore staging refuses the destination
 
@@ -1382,8 +1416,17 @@ unsafe Git history remain.
 - Portable exports have no automatic import path in this release
 - Encrypted full backups require a separately retained passphrase and a manual,
   stopped final-restore step
-- Offline support is intentionally limited to the shopping workflow and cached
-  static shell
+- Offline support is intentionally limited. The shopping list page is not
+  available offline: the service worker is registered with the `/static/`
+  scope and controls no page, so opening `/shopping` without a connection
+  fails. A page that stays open keeps working: checks made on the shopping
+  list while offline are queued in the browser and sync when the connection
+  returns
+- The interface needs a browser with the CSS `light-dark()` function: iOS and
+  iPadOS Safari 17.5 and later, and current Chrome, Edge and Firefox. Older
+  devices get the light theme only
+- The `/favicon.svg` route still answers the previous mark (a yellow K on a
+  black square). No page links to it: pages use `/static/icons/favicon.svg`
 - Allergy and dislike matching is text-based (see Planner): it does not
   understand synonyms, other languages, or hidden ingredients, and allergy
   substring matching can over-block. It is a planning filter, not a medical

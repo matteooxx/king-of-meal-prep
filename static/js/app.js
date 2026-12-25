@@ -171,7 +171,7 @@ king.icons = () => {
 // the title via a quick toast on mobile so taps reveal the translation
 // instead of doing nothing. Audit L10.
 document.addEventListener("click", (e) => {
-  const el = e.target.closest(".has-it[title], .recipe-title-it[title]");
+  const el = e.target.closest(".has-it[title], .recipe-title-it[title], .confidence-badge[title]");
   if (!el) return;
   const it = el.getAttribute("title");
   if (!it) return;
@@ -212,19 +212,40 @@ king.renderRecipeTitle = (r, mode) => {
 };
 
 // ---- Modal helpers (consistent body-overflow handling across pages) ----
+// The control a dialog opens on: its first visible field, else its first
+// visible enabled button other than Close, else Close. A hidden field (a
+// mode's block the dialog is not showing) never takes the focus.
+king.firstFocus = (modal) => {
+  const visible = (node) => (
+    typeof node.checkVisibility === "function"
+      ? node.checkVisibility({ checkVisibilityCSS: true })
+      : node.offsetParent !== null
+  );
+  const pick = (selector) => [...modal.querySelectorAll(selector)].find(visible) || null;
+  return pick("input:not([type=hidden]):not([disabled]), select:not([disabled]), textarea:not([disabled])")
+    || pick("button:not([disabled]):not(.modal-x)")
+    || pick(".modal-x");
+};
+// Focus goes back to the control that opened a dialog. A busy opener that
+// disables itself loses the focus before the dialog opens, so the last
+// control focused outside a dialog stands in for it.
+let lastFocusOutside = null;
+document.addEventListener("focusin", (event) => {
+  if (!event.target.closest?.(".modal, dialog")) lastFocusOutside = event.target;
+});
 king.openModal = (id) => {
   const el = document.getElementById(id);
   if (!el) return;
-  el._returnFocus = document.activeElement;
+  const active = document.activeElement;
+  el._returnFocus = active && active !== document.body ? active : lastFocusOutside;
   el.setAttribute("role", el.getAttribute("role") || "dialog");
   el.setAttribute("aria-modal", "true");
   el.hidden = false;
   document.body.style.overflow = "hidden";
-  const focusable = el.querySelector(
-    "button:not([disabled]), input:not([disabled]), select:not([disabled]), " +
-    "textarea:not([disabled]), a[href], [tabindex]:not([tabindex='-1'])"
-  );
-  if (focusable) requestAnimationFrame(() => focusable.focus());
+  requestAnimationFrame(() => {
+    const target = king.firstFocus(el);
+    if (target) target.focus();
+  });
 };
 king.closeModal = (id) => {
   const el = document.getElementById(id);
@@ -267,7 +288,12 @@ document.addEventListener("keydown", (event) => {
 document.addEventListener("click", (event) => {
   if (event.target.classList?.contains("modal") && event.target.id) {
     king.closeModal(event.target.id);
+    return;
   }
+  // A Close button that has no handler of its own closes its dialog.
+  const close = event.target.closest?.("[data-modal-close]");
+  const modal = close?.closest(".modal");
+  if (modal?.id) king.closeModal(modal.id);
 });
 
 king.idempotencyKey = () => (
@@ -288,6 +314,76 @@ king.toast = (msg, kind = "info") => {
   region.appendChild(t);
   if (kind !== "error") setTimeout(() => t.remove(), 3500);
   else t.addEventListener("click", () => t.remove());
+};
+
+// Empty states and loading placeholders shared by the pages. `art` is
+// "plate", "list" or "book"; the drawings are decorative (aria-hidden).
+const EMPTY_ART = {
+  plate: '<ellipse class="o" cx="100" cy="74" rx="62" ry="50"/><ellipse class="a" cx="100" cy="74" rx="44" ry="34" stroke-dasharray="6 8"/>' +
+    '<path class="b" d="M22 34v30M16 34v14a6 6 0 0 0 12 0V34M22 64v52"/><path class="d" d="M178 34c-8 4-10 16-10 28h10v54"/>' +
+    '<path class="c" d="M92 82c2-12 12-18 24-18 0 10-8 18-24 18zM92 82c6-6 12-10 18-12"/>',
+  list: '<rect class="o" x="52" y="14" width="96" height="116" rx="14"/><path class="o" d="M82 14v-4h36v4"/>' +
+    '<path class="a" d="M70 46l6 6 10-12"/><path class="o" d="M96 46h36"/><path class="b" d="M70 76h16"/><path class="o" d="M96 76h36"/>' +
+    '<path class="c" d="M70 104h16"/><path class="o" d="M96 104h24"/><path class="d" d="M160 96c8-10 24-6 24 6s-14 18-24 8"/>',
+  book: '<path class="o" d="M100 32c-18-12-44-14-64-8v92c20-6 46-4 64 8 18-12 44-14 64-8V24c-20-6-46-4-64 8zM100 32v92"/>' +
+    '<path class="a" d="M50 50c12-3 26-2 36 3M50 70c12-3 26-2 36 3"/><path class="b" d="M114 53c10-5 24-6 36-3"/>' +
+    '<path class="c" d="M132 76v24M120 88h24"/>',
+};
+king.emptyStateHTML = ({ art = "plate", title = "", text = "", actionHTML = "" } = {}) => (
+  '<div class="empty-state"><svg class="il empty-art" viewBox="0 0 200 140" aria-hidden="true">' +
+  `${EMPTY_ART[art] || ""}</svg><strong>${king.escapeHTML(title)}</strong>` +
+  `${text ? `<p>${king.escapeHTML(text)}</p>` : ""}${actionHTML}</div>`
+);
+king.skeletonHTML = (kind = "row", count = 3) => (
+  '<div class="skeleton-group"><span class="sr-only">Loading…</span>' +
+  `<div class="skeleton skeleton-${kind}" aria-hidden="true"></div>`.repeat(count) + "</div>"
+);
+
+// A progress ring: consumed against a target. `size` is "kcal" (the big
+// ring, with its caption in the centre) or "macro". The arc is drawn on a
+// circle with pathLength 100, so its length is just the percentage in --v
+// (capped at 100); with no target there is a track only. State words follow
+// the old log thresholds: under 90 % none, to 110 % "On target", to 130 %
+// "Slightly over", above "Over target".
+king.ringHTML = ({ label = "", value = 0, target = 0, unit = "", size = "macro", colorVar = "--accent" } = {}) => {
+  const fmt = (n) => Math.round(Number(n) || 0).toLocaleString("en-US");
+  const current = Number(value) || 0;
+  const goal = Number(target) || 0;
+  const hasGoal = goal > 0;
+  const pct = hasGoal ? (current / goal) * 100 : 0;
+  let state = "";
+  let tone = "";
+  if (pct > 130) { state = "Over target"; tone = "over"; }
+  else if (pct > 110) { state = "Slightly over"; tone = "warn"; }
+  else if (hasGoal && pct >= 90) { state = "On target"; tone = "on"; }
+  const arc = Math.round(Math.min(100, pct) * 100) / 100;
+  const u = unit ? ` ${unit}` : "";
+  const aria = hasGoal
+    ? `${label}: ${fmt(current)} of ${fmt(goal)}${u}${state ? `, ${state.toLowerCase()}` : ""}`
+    : `${label}: ${fmt(current)}${u}, no target set`;
+  const big = size === "kcal";
+  const r = big ? 42 : 41;
+  const sw = big ? 11 : 13;
+  const centre = big
+    ? `<b>${fmt(current)}</b><span class="ring-caption">${hasGoal ? `of ${fmt(goal)}${u}` : "No target set"}</span>`
+    : `<b>${fmt(current)}</b>`;
+  let caption;
+  if (big) {
+    const left = Math.max(0, Math.round(goal - current));
+    caption = !hasGoal ? "" : state
+      ? `<strong class="ring-state">${state}</strong><span>${tone === "on" ? "within 10% of your target" : `by ${fmt(current - goal)}${u}`}</span>`
+      : `<strong>${fmt(left)} to go</strong><span>${unit || "units"} to your target</span>`;
+  } else {
+    caption = `<strong>${king.escapeHTML(label)}</strong>` +
+      `<span>${hasGoal ? `${fmt(current)} / ${fmt(goal)}${u}` : "No target set"}</span>` +
+      (state ? `<span class="ring-state">${state}</span>` : "");
+  }
+  return `<figure class="ring ring-${size}${tone ? ` is-${tone}` : ""}" role="img" aria-label="${king.escapeHTML(aria)}" style="--ring: var(${king.escapeHTML(colorVar)})">
+    <div class="ring-dial">
+      <svg viewBox="0 0 100 100" aria-hidden="true"><circle class="tr" cx="50" cy="50" r="${r}" stroke-width="${sw}"/>${hasGoal && arc > 0 ? `<circle class="arc" cx="50" cy="50" r="${r}" pathLength="100" stroke-width="${sw}" style="--v:${arc}"/>` : ""}</svg>
+      <div class="ring-in">${centre}</div>
+    </div>${caption ? `<figcaption class="ring-cap">${caption}</figcaption>` : ""}
+  </figure>`;
 };
 
 // CSRF token: fetched once via /api/csrf-token on first state-changing call,
